@@ -1,5 +1,9 @@
 # Dependabot coverage for engram's full dependency surface:
 #   - Go modules (go.mod)
+#   - Go tool dependencies (tools/go.mod `tool` directives: golangci-lint,
+#     kubeconform, svu) — covered by the gomod ecosystem once the directory
+#     is listed; this replaces the untrackable `with: version:` action pins
+#     and `@latest` installs that used to drift independently of go.mod.
 #   - GitHub Actions (workflow `uses:`)
 #   - Dockerfile base images (digest + tag updates — FROMs are digest-pinned)
 #   - compose/compose.yml service images (pgvector)
@@ -8,8 +12,9 @@
 # NOT covered by dependabot (no ecosystem for raw k8s manifests):
 #   - kube/engram.yaml — its pgvector image must be kept in sync with
 #     compose/compose.yml by hand when a compose PR lands.
-#   - `with: version:` pins inside workflow steps (e.g. the golangci-lint
-#     binary version) — dependabot bumps the *action* ref only.
+#   - `with: version:` pins inside workflow steps (e.g. goreleaser-action's
+#     `version: "~> v2"`) — dependabot bumps the *action* ref only. Tool
+#     binaries that can be Go modules belong in tools/go.mod instead.
 #   - the `go` directive in go.mod (toolchain) — tracked via the golang
 #     builder image bump in the Dockerfile instead.
 #
@@ -65,6 +70,27 @@ updates:
       prefix: "chore"
       include: "scope"
     labels: ["deps", "docker"]
+
+  # CI/release tool binaries (golangci-lint, kubeconform, svu). They are
+  # declared as Go 1.24+ `tool` directives in tools/go.mod, which the gomod
+  # ecosystem tracks as first-class dependencies. This is what makes the
+  # versions visible to Dependabot at all — it cannot see `with: version:`
+  # action inputs or `go install ...@latest` in workflow YAML. Kept in a
+  # separate module so tool deps never perturb the app's go.mod graph.
+  # Workflows consume them via `go tool -modfile=tools/go.mod <name>`.
+  - package-ecosystem: gomod
+    directory: /tools
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Detroit
+    cooldown:
+      default-days: 5
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels: ["deps", "ci"]
 
   # Vendored web assets (htmx, alpine) — package.json is the version
   # manifest; internal/web/static holds the actual embedded files. After a

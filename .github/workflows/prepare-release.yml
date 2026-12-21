@@ -63,11 +63,9 @@ jobs:
         if: ${{ inputs.version == '' }}
         with:
           go-version-file: "go.mod"
-          cache: true
-
-      - name: install svu
-        if: ${{ inputs.version == '' }}
-        run: go install github.com/caarlos0/svu/v3@latest
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
 
       - name: compute next version
         id: next
@@ -78,8 +76,11 @@ jobs:
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not semver: $v" >&2; exit 1; }
             tag="v${v}"
           else
-            current="$(svu current)"
-            tag="$(svu next)"
+            # svu's version is pinned in tools/go.mod (Dependabot-managed).
+            # This replaces `go install ...@latest`, whose unpinned "latest"
+            # broke this workflow when svu raised its minimum Go version.
+            current="$(go tool -modfile=tools/go.mod svu current)"
+            tag="$(go tool -modfile=tools/go.mod svu next)"
             if [[ "$tag" == "$current" ]]; then
               echo "no release-worthy commits since ${current} — nothing to do"
               echo "skip=true" >> "$GITHUB_OUTPUT"

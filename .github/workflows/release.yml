@@ -19,16 +19,16 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
       # govet, gofmt, goimports all run via golangci-lint —
-      # no standalone steps, one source of truth (.golangci.yml).
+      # no standalone steps, one source of truth (.golangci.yml). The
+      # golangci-lint version itself is pinned in tools/go.mod (Dependabot-
+      # managed) rather than a `with: version:` input, which Dependabot
+      # cannot see.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.16.0
-          # setup-go above already caches modules/build artifacts;
-          # avoid the action double-caching the same dirs.
-          skip-cache: true
+        run: go tool -modfile=tools/go.mod golangci-lint run ./...
       - name: unit tests
         run: go test -race -cover ./...
       # Integration tests spin up a real pgvector container via testcontainers.
