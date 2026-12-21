@@ -106,3 +106,37 @@ func TestConfigured(t *testing.T) {
 		t.Fatal("nil *Client should not report Configured")
 	}
 }
+
+func TestComplete_APIKey(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m", WithAPIKey("  secret-key  "))
+	if _, err := c.Complete(context.Background(), "x"); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if gotAuth != "Bearer secret-key" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer secret-key")
+	}
+}
+
+func TestComplete_NoAPIKeyByDefault(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	if _, err := c.Complete(context.Background(), "x"); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("Authorization = %q, want no header", gotAuth)
+	}
+}

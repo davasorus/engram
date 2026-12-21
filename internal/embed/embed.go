@@ -21,18 +21,42 @@ import (
 // stand in when the primary is unreachable (for example, LM Studio
 // restarting). All configured endpoints must serve the same model.
 type Client struct {
-	baseURLs []string
-	model    string
-	http     *http.Client
+	baseURLs   []string
+	model      string
+	apiKey     string
+	dimensions int
+	http       *http.Client
 
 	mu       sync.Mutex
 	lastGood int // index into baseURLs most recently used with success
 }
 
+// Option configures optional client behavior.
+type Option func(*Client)
+
+// WithAPIKey sets a Bearer token for providers that require authentication.
+// An empty token leaves requests unauthenticated.
+func WithAPIKey(apiKey string) Option {
+	return func(c *Client) {
+		c.apiKey = strings.TrimSpace(apiKey)
+	}
+}
+
+// WithDimensions requests a provider-side embedding width. Values less than
+// one omit the dimensions field so providers that do not support it keep
+// their default behavior.
+func WithDimensions(dimensions int) Option {
+	return func(c *Client) {
+		if dimensions > 0 {
+			c.dimensions = dimensions
+		}
+	}
+}
+
 // New builds an embeddings client for a single endpoint. baseURL is e.g.
 // "http://172.22.208.1:1235" (LM Studio); the /v1/embeddings path is appended.
-func New(baseURL, model string) *Client {
-	return NewWithFallback([]string{baseURL}, model)
+func New(baseURL, model string, opts ...Option) *Client {
+	return NewWithFallback([]string{baseURL}, model, opts...)
 }
 
 // NewWithFallback builds an embeddings client backed by an ordered list of
@@ -40,7 +64,7 @@ func New(baseURL, model string) *Client {
 // the rest in the given order, and returns the first successful result.
 // Empty entries are ignored, so callers can pass a raw split of a
 // comma-separated config value.
-func NewWithFallback(baseURLs []string, model string) *Client {
+func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
 	cleaned := make([]string, 0, len(baseURLs))
 	for _, u := range baseURLs {
 		u = strings.TrimSpace(u)
@@ -49,18 +73,23 @@ func NewWithFallback(baseURLs []string, model string) *Client {
 		}
 		cleaned = append(cleaned, strings.TrimRight(u, "/"))
 	}
-	return &Client{
+	c := &Client{
 		baseURLs: cleaned,
 		model:    model,
 		http:     &http.Client{Timeout: 60 * time.Second},
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 func (c *Client) Model() string { return c.model }
 
 type embedReq struct {
-	Model string `json:"model"`
-	Input string `json:"input"`
+	Model      string `json:"model"`
+	Input      string `json:"input"`
+	Dimensions int    `json:"dimensions,omitempty"`
 }
 
 type embedResp struct {
@@ -103,12 +132,15 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 }
 
 func (c *Client) embedOne(ctx context.Context, baseURL, text string) ([]float32, error) {
-	body, _ := json.Marshal(embedReq{Model: c.model, Input: text})
+	body, _ := json.Marshal(embedReq{Model: c.model, Input: text, Dimensions: c.dimensions})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {

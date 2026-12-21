@@ -481,3 +481,43 @@ func TestDefineFlagsWithEnvDefaults(t *testing.T) {
 		t.Errorf("ConnMaxIdleTime = %v; want 30m", c.ConnMaxIdleTime)
 	}
 }
+
+func TestResolveProviderAuthAndDimensions(t *testing.T) {
+	t.Setenv("ENGRAM_API_KEY", "shared-key")
+	t.Setenv("ENGRAM_EMBED_API_KEY", "embed-key")
+	t.Setenv("ENGRAM_COMPLETE_API_KEY", "")
+	t.Setenv("ENGRAM_EMBED_DIMENSIONS", "1024")
+
+	c := &Config{}
+	c.Resolve()
+
+	if c.APIKey != "shared-key" {
+		t.Errorf("APIKey = %q, want shared-key", c.APIKey)
+	}
+	if c.EmbedAPIKey != "embed-key" {
+		t.Errorf("EmbedAPIKey = %q, want provider override", c.EmbedAPIKey)
+	}
+	if c.CompleteAPIKey != "shared-key" {
+		t.Errorf("CompleteAPIKey = %q, want shared fallback", c.CompleteAPIKey)
+	}
+	if c.EmbedDimensions != 1024 {
+		t.Errorf("EmbedDimensions = %d, want 1024", c.EmbedDimensions)
+	}
+}
+
+func TestResolveProviderAuthDefaults(t *testing.T) {
+	t.Setenv("ENGRAM_API_KEY", "")
+	t.Setenv("ENGRAM_EMBED_API_KEY", "")
+	t.Setenv("ENGRAM_COMPLETE_API_KEY", "")
+	t.Setenv("ENGRAM_EMBED_DIMENSIONS", "")
+
+	c := &Config{}
+	c.Resolve()
+
+	if c.APIKey != "" || c.EmbedAPIKey != "" || c.CompleteAPIKey != "" {
+		t.Errorf("provider keys = %q/%q/%q, want all empty", c.APIKey, c.EmbedAPIKey, c.CompleteAPIKey)
+	}
+	if c.EmbedDimensions != 0 {
+		t.Errorf("EmbedDimensions = %d, want 0", c.EmbedDimensions)
+	}
+}

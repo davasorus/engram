@@ -9,7 +9,7 @@
 #   Run:    podman run --rm --network host ghcr.io/davasorus/engram-migrate:dev \
 #             --url=jdbc:postgresql://localhost:5432/engram \
 #             --username=engram --password=... \
-#             --changelog-parameters=dims:768 update
+#             update -Ddims=768
 FROM docker.io/liquibase/liquibase:4.29
 
 # The changelog lives at the Liquibase default search path (/liquibase/changelog).

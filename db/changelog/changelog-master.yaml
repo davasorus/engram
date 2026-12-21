@@ -15,3 +15,6 @@ databaseChangeLog:
   - include:
       file: changes/002-add-project.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/003-embedding-dimensions.yaml
+      relativeToChangelogFile: true

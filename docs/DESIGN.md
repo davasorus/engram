@@ -84,7 +84,11 @@ edges. The store computes backlinks by reverse lookup.
 - **Embeddings** come from an OpenAI-compatible embeddings endpoint. By
   default this is the user's local LM Studio instance
   (`text-embedding-nomic-embed-text-v1.5`), so the whole system stays local.
-  You can configure a different endpoint.
+  You can configure a different endpoint. `ENGRAM_API_KEY` sets a Bearer token
+  for authenticated embedding and completion endpoints. The provider-specific
+  `ENGRAM_EMBED_API_KEY` and `ENGRAM_COMPLETE_API_KEY` values override it.
+  `ENGRAM_EMBED_DIMENSIONS` requests an output width when the provider
+  supports the OpenAI `dimensions` field.
 - **Embedding fallback**: `ENGRAM_EMBED_URL` accepts a comma-separated list
   of base URLs. The client tries them in order and falls back to the next
   one when a call fails. It remembers the last endpoint that worked and

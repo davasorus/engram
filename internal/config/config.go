@@ -20,8 +20,12 @@ type Config struct {
 	Addr            string
 	EmbedURLs       []string
 	EmbedModel      string
+	EmbedDimensions int
 	CompleteURLs    []string
 	CompleteModel   string
+	APIKey          string
+	EmbedAPIKey     string
+	CompleteAPIKey  string
 	MCPTools        []string // MCP tool allowlist (empty = all)
 	Stdio           bool
 	Healthcheck     bool
@@ -41,6 +45,7 @@ func DefineFlags(fs *flag.FlagSet) *Config {
 	fs.IntVar(&c.Dims, "dims", envInt("ENGRAM_DIMS", 768), "embedding vector dimensionality")
 	fs.StringVar(&c.Addr, "addr", env("ENGRAM_ADDR", ":8088"), "HTTP listen address")
 	fs.StringVar(&c.EmbedModel, "embed-model", env("ENGRAM_EMBED_MODEL", "text-embedding-nomic-embed-text-v1.5"), "embedding model id")
+	fs.IntVar(&c.EmbedDimensions, "embed-dimensions", envInt("ENGRAM_EMBED_DIMENSIONS", 0), "optional provider-side embedding width")
 	fs.StringVar(&c.CompleteModel, "complete-model", env("ENGRAM_COMPLETE_MODEL", ""), "chat-completion model id")
 	fs.BoolVar(&c.Stdio, "stdio", false, "run MCP over stdio")
 	fs.BoolVar(&c.Healthcheck, "healthcheck", false, "probe /api/health and exit")
@@ -70,8 +75,14 @@ func (c *Config) Resolve() {
 	if c.CompleteModel == "" {
 		c.CompleteModel = env("ENGRAM_COMPLETE_MODEL", "")
 	}
+	if c.EmbedDimensions == 0 {
+		c.EmbedDimensions = envInt("ENGRAM_EMBED_DIMENSIONS", 0)
+	}
 	c.EmbedURLs = splitCSV(env("ENGRAM_EMBED_URL", "http://127.0.0.1:1234"))
 	c.CompleteURLs = splitCSV(env("ENGRAM_COMPLETE_URL", ""))
+	c.APIKey = env("ENGRAM_API_KEY", "")
+	c.EmbedAPIKey = env("ENGRAM_EMBED_API_KEY", c.APIKey)
+	c.CompleteAPIKey = env("ENGRAM_COMPLETE_API_KEY", c.APIKey)
 	c.MCPTools = splitCSV(env("ENGRAM_MCP_TOOLS", ""))
 	// Apply pool settings from parsed flags (env fallback already in defaults)
 	c.MaxConns = int32(c._maxConns)
