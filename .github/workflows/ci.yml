@@ -23,13 +23,19 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          # Cache module/build artifacts for both modules. The tools
+          # module's graph is separate from the app's, so cache-dependency-path
+          # must list both go.sum files.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
 
+      # Tool binaries come from the tools/ module (Go 1.24+ tool directives),
+      # not from `with: version:` action inputs. Dependabot's gomod ecosystem
+      # bumps those directives; the app's own go.mod/go.sum are untouched.
+      # `go tool -modfile` resolves each tool's version from tools/go.mod.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.16.0
-          skip-cache: true
+        run: go tool -modfile=tools/go.mod golangci-lint run ./...
 
       - name: vendored asset drift check
         run: sh scripts/check-asset-drift.sh
@@ -44,19 +50,11 @@ jobs:
             esac
           done < compose/.env.example
 
-      - name: cache kubeconform
-        id: cache-kubeconform
-        uses: actions/cache@v6
-        with:
-          path: ~/go/bin/kubeconform
-          key: kubeconform-v0.6.4-${{ runner.os }}
-
-      - name: install kubeconform
-        if: steps.cache-kubeconform.outputs.cache-hit != 'true'
-        run: go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.4
-
+      # kubeconform's version is pinned in tools/go.mod (Dependabot-managed)
+      # and runs through the tools module, so there's one source of truth.
+      # `go tool` builds into GOCACHE, which setup-go already caches.
       - name: validate k8s manifest
-        run: ~/go/bin/kubeconform -strict kube/
+        run: go tool -modfile=tools/go.mod kubeconform -strict kube/
 
       - name: validate compose manifest
         run: docker compose -f compose/compose.yml config --quiet

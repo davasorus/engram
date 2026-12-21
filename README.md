@@ -159,9 +159,15 @@ offline [gemma-4-12B](https://huggingface.co/google/gemma-4-12B).
 ```bash
 go test ./...                                   # unit tests (no container needed)
 go test -tags=integration ./internal/store/...  # store tests (spins up pgvector via testcontainers; needs Docker/Podman)
-golangci-lint run                               # lint
+golangci-lint run                               # lint (version pinned in tools/go.mod)
 gofmt -l .                                      # format check
 ```
+
+`tools/go.mod` holds the CI/release tool binaries (golangci-lint, kubeconform,
+svu) as Go 1.24+ `tool` directives, so Dependabot's `gomod` ecosystem bumps
+them like any other dependency. Run them with `go tool -modfile=tools/go.mod
+<tool>`, e.g. `go tool -modfile=tools/go.mod golangci-lint run ./...`
+(or `make lint`).
 
 The CI workflow (`.github/workflows/ci.yml`) runs the build, vet,
 golangci-lint, the gofmt check, unit tests, and the pgvector integration
