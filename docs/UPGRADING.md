@@ -54,6 +54,20 @@ curl -s localhost:8088/api/health                # {"status":"ok",...}
 podman logs engram-migrate                        # Liquibase "Update successful"
 ```
 
+### Change the embedding width
+
+Set `ENGRAM_DIMS` to the new output width before you run `up`. The migration
+changes the `vector(N)` column and clears the existing vectors. It keeps the
+notes and their metadata. Set `ENGRAM_EMBED_DIMENSIONS` to the same value when
+the provider supports the `dimensions` request field.
+
+After the upgrade, run a full re-embed:
+
+```bash
+curl -X POST 'http://localhost:8088/api/reembed?full=1'
+# Or: engram reembed -full
+```
+
 ## Development upgrade (build from source)
 
 When you work on engram itself, use the dev overlay to build both images

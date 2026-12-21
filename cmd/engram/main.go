@@ -180,9 +180,18 @@ func openStoreWithRetry(ctx context.Context, d deps, cfg *config.Config) (closab
 // newEngine builds the core engine, enabling summarization when a
 // completion endpoint is configured.
 func newEngine(st core.Store, cfg *config.Config) *core.Engine {
-	eng := core.NewEngine(st, embed.NewWithFallback(cfg.EmbedURLs, cfg.EmbedModel))
+	eng := core.NewEngine(st, embed.NewWithFallback(
+		cfg.EmbedURLs,
+		cfg.EmbedModel,
+		embed.WithAPIKey(cfg.EmbedAPIKey),
+		embed.WithDimensions(cfg.EmbedDimensions),
+	))
 	if len(cfg.CompleteURLs) > 0 {
-		eng = eng.WithSummarizer(complete.NewWithFallback(cfg.CompleteURLs, cfg.CompleteModel))
+		eng = eng.WithSummarizer(complete.NewWithFallback(
+			cfg.CompleteURLs,
+			cfg.CompleteModel,
+			complete.WithAPIKey(cfg.CompleteAPIKey),
+		))
 		log.Printf("engram: summarization enabled (complete=%s model=%s)", strings.Join(cfg.CompleteURLs, ","), cfg.CompleteModel)
 	}
 	return eng

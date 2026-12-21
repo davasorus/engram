@@ -64,6 +64,7 @@ services:
       - --password=${POSTGRES_PASSWORD:-engram}
       - --changelog-file=changelog/changelog-master.yaml
       - update
+      - -Ddims=${ENGRAM_DIMS:-768}
     restart: "no"
 
   engram:
@@ -92,6 +93,10 @@ services:
       ENGRAM_DIMS: "${ENGRAM_DIMS:-768}"
       ENGRAM_EMBED_URL: "${ENGRAM_EMBED_URL:-http://localhost:1234}"
       ENGRAM_EMBED_MODEL: "${ENGRAM_EMBED_MODEL:-text-embedding-nomic-embed-text-v1.5}"
+      ENGRAM_EMBED_DIMENSIONS: "${ENGRAM_EMBED_DIMENSIONS:-}"
+      ENGRAM_API_KEY: "${ENGRAM_API_KEY:-}"
+      ENGRAM_EMBED_API_KEY: "${ENGRAM_EMBED_API_KEY:-}"
+      ENGRAM_COMPLETE_API_KEY: "${ENGRAM_COMPLETE_API_KEY:-}"
       ENGRAM_MCP_TOOLS: "${ENGRAM_MCP_TOOLS:-}"
       ENGRAM_DB_MAX_CONNS: "${ENGRAM_DB_MAX_CONNS:-}"
       ENGRAM_DB_MIN_CONNS: "${ENGRAM_DB_MIN_CONNS:-}"

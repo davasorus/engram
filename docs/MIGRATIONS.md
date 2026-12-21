@@ -52,12 +52,12 @@ object:
 changeset as applied and move on. This setting lets Liquibase adopt an
 existing database cleanly, instead of raising an error.
 
-The embedding width is hardcoded as `vector(768)` in changeset
-`002-notes-table`. It is not parameterized. The embed model fixes the
-dimension (nomic-embed-text-v1.5 = 768), and the dimension changes only
-when you swap models. A model swap requires re-embedding every note in any
-case. `ENGRAM_DIMS`, the app-side setting, must match this value.
-`checkSchema` verifies the column exists at startup.
+The initial embedding width is `vector(768)` in changeset
+`002-notes-table`. Changeset `020-embedding-dimensions` changes the width
+when `ENGRAM_DIMS` differs. It uses `runOnChange` and a precondition, so it
+runs only after a width change. The migration clears vectors because vectors
+from different models or widths cannot be compared. It keeps all note text
+and metadata. Run `engram reembed -full` after the migration.
 
 ## Migrations run automatically, everywhere
 
@@ -100,9 +100,8 @@ podman run --rm --network host engram-migrate:local \
   update
 ```
 
-Note the explicit `--changelog-file` flag; the image does not rely on a
-defaults file. There is no `--changelog-parameters` flag, because the
-dimension is hardcoded in the changeset, not passed in.
+Note the explicit `--changelog-file` flag. Pass the width as a
+command-scoped property after `update`, for example `update -Ddims=1024`.
 
 ## Add a migration
 

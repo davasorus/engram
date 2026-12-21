@@ -1,0 +1,42 @@
+# Change the embedding width when ENGRAM_DIMS changes.
+#
+# Liquibase receives dims from the deployment (update -Ddims=${ENGRAM_DIMS}).
+# The precondition makes this changeset a no-op when the column already has
+# that width. A width change
+# clears vectors because vectors from a different model or width cannot be
+# compared. The note text and metadata stay intact. Re-embed after the
+# migration with `engram reembed -full` or POST /api/reembed?full=1.
+databaseChangeLog:
+  - property:
+      name: dims
+      value: 768
+  - changeSet:
+      id: 020-embedding-dimensions
+      author: engram
+      comment: align notes.embedding with the configured ENGRAM_DIMS value
+      runOnChange: true
+      preConditions:
+        - onFail: MARK_RAN
+        - sqlCheck:
+            expectedResult: "1"
+            sql: >
+              SELECT count(*) FROM pg_attribute
+              WHERE attrelid = 'notes'::regclass
+                AND attname = 'embedding'
+                AND atttypmod <> ${dims}
+      changes:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_notes_embedding;
+              ALTER TABLE notes ALTER COLUMN embedding TYPE vector(${dims}) USING NULL;
+              CREATE INDEX idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops);
+      rollback:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_notes_embedding;
+              ALTER TABLE notes ALTER COLUMN embedding TYPE vector(768) USING NULL;
+              CREATE INDEX idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops);

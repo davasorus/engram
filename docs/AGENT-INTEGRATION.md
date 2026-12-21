@@ -18,9 +18,12 @@ Follow these rules when writing notes to engram.
 
 ## 0. Prerequisites (once)
 
-- An embedding model that supports 768-dimensional output (for example,
-  nomic-embed-text-v1.5). The model must be reachable at the URL set in
-  `ENGRAM_EMBED_URL`.
+- An embedding model that is reachable at the URL set in
+  `ENGRAM_EMBED_URL`. Set `ENGRAM_DIMS` to the model's output width. Set
+  `ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports the
+  `dimensions` request field. Set `ENGRAM_API_KEY` when the provider requires
+  Bearer authentication. Use `ENGRAM_EMBED_API_KEY` or
+  `ENGRAM_COMPLETE_API_KEY` when the endpoints use different credentials.
 
 ## 1. Deploy
 

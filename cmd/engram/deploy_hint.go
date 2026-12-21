@@ -17,6 +17,10 @@ engram needs a pgvector-enabled Postgres. This image does not bundle one.
   Plus:
     ENGRAM_EMBED_URL     OpenAI-compatible embeddings endpoint (e.g. LM Studio).
                          Accepts a comma-separated list for fallback.
+  Optional authentication:
+    ENGRAM_API_KEY       Bearer token shared by embedding and completion.
+    ENGRAM_EMBED_API_KEY / ENGRAM_COMPLETE_API_KEY override that token.
+    ENGRAM_EMBED_DIMENSIONS requests a provider-side vector width.
 
   Kube deploy, no clone (secret is generated locally, never committed;
   all tunables live in the ConfigMap at the top of the manifest):

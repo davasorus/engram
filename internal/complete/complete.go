@@ -25,15 +25,27 @@ import (
 type Client struct {
 	baseURLs []string
 	model    string
+	apiKey   string
 	http     *http.Client
 
 	mu       sync.Mutex
 	lastGood int
 }
 
+// Option configures optional client behavior.
+type Option func(*Client)
+
+// WithAPIKey sets a Bearer token for providers that require authentication.
+// An empty token leaves requests unauthenticated.
+func WithAPIKey(apiKey string) Option {
+	return func(c *Client) {
+		c.apiKey = strings.TrimSpace(apiKey)
+	}
+}
+
 // New builds a completion client for a single endpoint.
-func New(baseURL, model string) *Client {
-	return NewWithFallback([]string{baseURL}, model)
+func New(baseURL, model string, opts ...Option) *Client {
+	return NewWithFallback([]string{baseURL}, model, opts...)
 }
 
 // NewWithFallback builds a completion client backed by an ordered list of
@@ -41,7 +53,7 @@ func New(baseURL, model string) *Client {
 // are ignored, so callers can pass a raw split of a comma-separated config
 // value. A nil/empty list is valid; Complete then always reports an error,
 // since a Client instance without any endpoint carries no capability.
-func NewWithFallback(baseURLs []string, model string) *Client {
+func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
 	cleaned := make([]string, 0, len(baseURLs))
 	for _, u := range baseURLs {
 		u = strings.TrimSpace(u)
@@ -50,11 +62,15 @@ func NewWithFallback(baseURLs []string, model string) *Client {
 		}
 		cleaned = append(cleaned, strings.TrimRight(u, "/"))
 	}
-	return &Client{
+	c := &Client{
 		baseURLs: cleaned,
 		model:    model,
 		http:     &http.Client{Timeout: 120 * time.Second},
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 func (c *Client) Model() string { return c.model }
@@ -120,6 +136,9 @@ func (c *Client) completeOne(ctx context.Context, baseURL, prompt string) (strin
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {

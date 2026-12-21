@@ -64,9 +64,11 @@ podman-compose -f compose.yml up -d  # pulls engram + engram-migrate from GHCR
 # REST: http://localhost:8088/api/
 ```
 
-`ENGRAM_DIMS` is app-side only. It does not resize the DB column. The
-dimension is hardcoded as `vector(768)` in the migration changelog.
-`ENGRAM_DIMS` must match 768. A mismatch breaks the service.
+`ENGRAM_DIMS` sets the database vector width. The migration changes the
+column when this value differs. A change clears the existing vectors but
+keeps the notes. Run `engram reembed -full` after a change. Set
+`ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports a
+`dimensions` request field.
 
 ## Quick start (Kubernetes-shaped)
 

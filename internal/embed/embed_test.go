@@ -274,3 +274,47 @@ func TestFallback_NoEndpointsConfiguredIsAnError(t *testing.T) {
 		t.Fatal("expected an error with no base URLs configured")
 	}
 }
+
+func TestEmbed_APIKeyAndDimensions(t *testing.T) {
+	var gotAuth string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1,0.2,0.3]}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m", WithAPIKey("  secret-key  "), WithDimensions(1024))
+	if _, err := c.Embed(context.Background(), "x"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if gotAuth != "Bearer secret-key" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer secret-key")
+	}
+	if gotBody["dimensions"] != float64(1024) {
+		t.Fatalf("dimensions = %v, want 1024", gotBody["dimensions"])
+	}
+}
+
+func TestEmbed_NoAPIKeyOrDimensionsByDefault(t *testing.T) {
+	var gotAuth string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1]}]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	if _, err := c.Embed(context.Background(), "x"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("Authorization = %q, want no header", gotAuth)
+	}
+	if _, ok := gotBody["dimensions"]; ok {
+		t.Fatalf("dimensions present in request body: %v", gotBody["dimensions"])
+	}
+}
