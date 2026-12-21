@@ -3,7 +3,7 @@
 # Image names are fully qualified so they resolve regardless of a host's
 # unqualified-search-registries configuration.
 
-FROM docker.io/library/golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c AS build
+FROM docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 # Cache deps first.
 COPY go.mod go.sum ./
