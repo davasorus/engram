@@ -836,6 +836,35 @@ func TestBodyDecodeErrInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestRESTInternalErrorsDoNotLeakDetails(t *testing.T) {
+	const secret = "store error: Upsert"
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+		fail string
+	}{
+		{"health", httptest.NewRequest(http.MethodGet, "/api/health", nil), "Count"},
+		{"stats", httptest.NewRequest(http.MethodGet, "/api/stats", nil), "Stats"},
+		{"write", httptest.NewRequest(http.MethodPost, "/api/notes", strings.NewReader(`{"title":"x"}`)), "Get"},
+		{"list", httptest.NewRequest(http.MethodGet, "/api/notes", nil), "List"},
+		{"search", httptest.NewRequest(http.MethodGet, "/api/search?q=x", nil), "SearchSemantic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMem()
+			st.setFail(tc.fail)
+			api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, tc.req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), secret) || !strings.Contains(rec.Body.String(), "internal server error") {
+				t.Fatalf("internal detail leaked in response: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
 // --- Phase 5: health error path ---
 
 // TestHealthStoreError confirms a store failure in Count returns 500.
