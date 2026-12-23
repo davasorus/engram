@@ -216,6 +216,13 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 		return nil, err
 	}
 
+	// All HTTP surfaces share one browser boundary. CrossOriginProtection
+	// rejects cross-site non-safe browser requests (including form posts that
+	// evade JSON CORS preflight) while leaving non-browser MCP/REST/CLI clients
+	// untouched. MCP already carries its own protection; applying the same
+	// policy at the root keeps REST and the web UI consistent.
+	csrf := http.NewCrossOriginProtection()
+
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpAdapter.HTTPHandler())
 	root.Handle("/mcp/", mcpAdapter.HTTPHandler())
@@ -223,7 +230,7 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 	// MCP is excluded because its SSE streams are intentionally long-lived.
 	root.Handle("/api/", http.TimeoutHandler(rest.New(eng).Routes(), 60*time.Second, `{"error":"request timeout"}`))
 	root.Handle("/", http.TimeoutHandler(webUI.Routes(), 60*time.Second, "request timeout"))
-	return securityHeaders(root), nil
+	return securityHeaders(csrf.Handler(root)), nil
 }
 
 // contentSecurityPolicy is the browser security boundary for the web UI.

@@ -62,11 +62,10 @@ func (a *Adapter) Server() *mcp.Server { return a.server }
 // HTTPHandler returns a streamable-HTTP handler serving this MCP server.
 //
 // Idle sessions expire so abandoned clients cannot accumulate forever. The
-// handler's built-in localhost protection stays on. CrossOriginProtection
-// rejects browser-driven cross-site requests: with no auth on the server, a
-// malicious page must not be able to drive memory writes through a victim's
-// browser. Non-browser MCP clients send neither Sec-Fetch-Site nor Origin and
-// are unaffected.
+// handler's built-in localhost protection and cross-origin protection stay on
+// so this adapter is safe even when mounted outside the root CSRF wrapper.
+// Non-browser MCP clients send neither Sec-Fetch-Site nor Origin and are
+// unaffected.
 func (a *Adapter) HTTPHandler() http.Handler {
 	return mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return a.server },
