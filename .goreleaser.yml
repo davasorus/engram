@@ -26,16 +26,43 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
-# Release notes are generated from git commits since the previous tag, grouped
-# into sections and with noise filtered out. Grouping keys off conventional
-# commit prefixes (feat:, fix:, etc.); commits without a recognized prefix fall
-# into "Other". Writing commit subjects as "feat: ...", "fix: ...", "docs: ..."
-# produces the cleanest notes, but this degrades gracefully without them.
+# Release notes are generated from commits since the previous tag, grouped by
+# conventional-commit prefix. Unprefixed commits fall into "Other".
+# Group regexps match "<sha> <subject>", so each starts with ^.*? to skip the hash.
 changelog:
-  use: git
+  use: github
   sort: asc
+  groups:
+    - title: "Breaking changes"
+      regexp: '^.*?[a-z]+(\(.+\))?!:.+$'
+      order: 0
+    - title: "Features"
+      regexp: '(?i)^.*?feat(\(.+\))?:.+$'
+      order: 1
+    - title: "Bug fixes"
+      regexp: '(?i)^.*?fix(\(.+\))?:.+$'
+      order: 2
+    - title: "Schema / migrations"
+      regexp: '(?i)^.*?(migrations?|schema|db)(\(.+\))?:.+$'
+      order: 3
+    - title: "Performance"
+      regexp: '(?i)^.*?perf(\(.+\))?:.+$'
+      order: 4
+    - title: "Refactors"
+      regexp: '(?i)^.*?refactor(\(.+\))?:.+$'
+      order: 5
+    - title: "Documentation"
+      regexp: '(?i)^.*?docs(\(.+\))?:.+$'
+      order: 6
+    - title: "Tests"
+      regexp: '(?i)^.*?test(\(.+\))?:.+$'
+      order: 7
+    - title: "Build / CI / deps"
+      regexp: '(?i)^.*?(build|ci|deps|chore)(\(.+\))?:.+$'
+      order: 8
+    - title: "Other changes"
+      order: 999
   filters:
-    # Drop low-signal commits from the notes entirely.
     exclude:
       - "^wip"
       - "^WIP"
@@ -43,26 +70,6 @@ changelog:
       - "^Merge pull request"
       - "^chore\\(release\\)"
       - "typo"
-      - "^\\s*$"
-  groups:
-    - title: "Features"
-      regexp: '(?i)^feat(\(.+\))?:'
-      order: 0
-    - title: "Bug fixes"
-      regexp: '(?i)^fix(\(.+\))?:'
-      order: 1
-    - title: "Schema / migrations"
-      regexp: '(?i)^(migrat|schema|db)(\(.+\))?:'
-      order: 2
-    - title: "Documentation"
-      regexp: '(?i)^docs(\(.+\))?:'
-      order: 3
-    - title: "Build / CI / deps"
-      regexp: '(?i)^(build|ci|deps|chore)(\(.+\))?:'
-      order: 4
-    - title: "Other changes"
-      order: 999
-
 dockers:
   - image_templates:
       - "ghcr.io/davasorus/engram:{{ .Version }}-amd64"
