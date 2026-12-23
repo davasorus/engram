@@ -244,7 +244,78 @@ func TestHTTPHandler_PostRequest(t *testing.T) {
 	// Just verify no panic.
 }
 
+func TestHTTPHandler_RejectsCrossOriginBrowserRequests(t *testing.T) {
+	eng := core.NewEngine(newFakeStore(), fakeEmbedder{})
+	h := emcp.New(eng, nil).HTTPHandler()
+
+	// A malicious web page POSTing from another origin must be rejected.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("cross-site POST status = %d, want 403", rec.Code)
+	}
+
+	// Old-browser variant: Origin without Sec-Fetch-Site must also be rejected.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("cross-origin POST without Sec-Fetch-Site status = %d, want 403", rec.Code)
+	}
+
+	// Non-browser MCP clients send neither header and must still be served.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	if rec.Code == 403 {
+		t.Fatal("non-browser MCP request must not be blocked by cross-origin protection")
+	}
+}
+
 // --- Phase 5: error-returning tool handlers (5.9) ---
+
+// TestErrResult_Mapping pins the stable error codes and the information
+// boundary: callers get invalid/not-found/not-configured detail, while
+// unexpected store/driver failures must never leak internal text.
+func TestErrResult_Mapping(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"invalid", core.ErrInvalidInput, "ERROR [invalid_input]: invalid input"},
+		{"not found", core.ErrNotFound, "ERROR [not_found]: not found"},
+		{"not configured", core.ErrNotConfigured, "ERROR [not_configured]: not configured"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := emcp.ErrorResultForTest(tc.err)
+			if !res.IsError {
+				t.Fatal("expected IsError")
+			}
+			text := res.Content[0].(*mcp.TextContent).Text
+			if text != tc.want {
+				t.Fatalf("text = %q, want %q", text, tc.want)
+			}
+		})
+	}
+
+	res := emcp.ErrorResultForTest(fmt.Errorf("pq: password authentication failed for host db.internal"))
+	text := res.Content[0].(*mcp.TextContent).Text
+	if text != "ERROR [internal]: internal error" {
+		t.Fatalf("internal error text = %q", text)
+	}
+	if strings.Contains(text, "password") || strings.Contains(text, "db.internal") {
+		t.Fatalf("internal detail leaked: %q", text)
+	}
+}
 
 // TestMemRead_MissingNote returns an error result when reading a note
 // that does not exist.
