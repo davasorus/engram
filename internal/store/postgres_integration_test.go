@@ -84,8 +84,11 @@ func startPG(t *testing.T) (*store.Postgres, func()) {
 		t.Fatalf("open store: %v", err)
 	}
 	cleanup := func() {
-		st.Close()
+		// Terminate the database first. If a failed test leaves a checked-out
+		// connection behind, closing the pool first can block forever waiting
+		// for that connection; terminating the server releases it.
 		_ = ctr.Terminate(ctx)
+		st.Close()
 	}
 	return st, cleanup
 }
@@ -496,8 +499,10 @@ func TestPostgresBeginTxAndUpsertTx(t *testing.T) {
 	if tx == nil {
 		t.Fatal("expected non-nil transaction")
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Upsert via the transaction
+	// Upsert via the transaction. The caller owns the transaction lifecycle,
+	// so nothing is visible outside it until Commit.
 	n := core.Note{
 		ID: "tx-note", Title: "Tx Note", Body: "created via transaction",
 		Vector: []float32{1, 0, 0, 0},
@@ -505,12 +510,18 @@ func TestPostgresBeginTxAndUpsertTx(t *testing.T) {
 	if err := st.UpsertTx(ctx, tx, n); err != nil {
 		t.Fatalf("UpsertTx: %v", err)
 	}
+	if got, err := st.Get(ctx, "tx-note"); err != nil {
+		t.Fatalf("Get before commit: %v", err)
+	} else if got != nil {
+		t.Fatal("uncommitted note visible outside transaction")
+	}
 
-	// The note should be visible (pgx pool auto-commits on connection close
-	// in tests, but we verify the path is exercised).
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
 	got, err := st.Get(ctx, "tx-note")
 	if err != nil {
-		t.Fatalf("Get after UpsertTx: %v", err)
+		t.Fatalf("Get after commit: %v", err)
 	}
 	if got == nil || got.Title != "Tx Note" {
 		t.Fatalf("expected 'Tx Note', got %+v", got)
@@ -604,6 +615,7 @@ func TestPostgresExecViaTx(t *testing.T) {
 	if tx == nil {
 		t.Fatal("expected non-nil transaction")
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Exercise core.Tx.Exec directly: insert a note via raw SQL through the
 	// pgTx.Exec wrapper (which returns only error, unlike pgx.Tx.Exec).
@@ -625,6 +637,11 @@ ON CONFLICT DO NOTHING`, "raw-sql-note", "Raw Sql Note", "raw body")
 	}
 	if err := st.UpsertTx(ctx, tx, n2); err != nil {
 		t.Fatalf("UpsertTx (inner Exec): %v", err)
+	}
+
+	// Commit the caller-owned transaction before reading through the pool.
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 
 	// Verify both notes exist.
@@ -727,6 +744,7 @@ func TestPostgresUpsertTxRollbackAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	n := core.Note{ID: "tx-rollback", Title: "Tx Rollback", Body: "body", Vector: []float32{1, 0, 0, 0}}
 	if err := st.UpsertTx(ctx, tx, n); err != nil {
 		t.Fatalf("UpsertTx: %v", err)
