@@ -62,18 +62,18 @@ func (a *Adapter) Server() *mcp.Server { return a.server }
 // HTTPHandler returns a streamable-HTTP handler serving this MCP server.
 //
 // Idle sessions expire so abandoned clients cannot accumulate forever. The
-// handler's built-in localhost protection and cross-origin protection stay on
-// so this adapter is safe even when mounted outside the root CSRF wrapper.
-// Non-browser MCP clients send neither Sec-Fetch-Site nor Origin and are
-// unaffected.
+// handler's built-in localhost protection stays on, and the handler is wrapped
+// with cross-origin protection so this adapter is safe even when mounted
+// outside the root CSRF wrapper. Non-browser MCP clients send neither
+// Sec-Fetch-Site nor Origin and are unaffected.
 func (a *Adapter) HTTPHandler() http.Handler {
-	return mcp.NewStreamableHTTPHandler(
+	h := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return a.server },
 		&mcp.StreamableHTTPOptions{
-			SessionTimeout:        30 * time.Minute,
-			CrossOriginProtection: http.NewCrossOriginProtection(),
+			SessionTimeout: 30 * time.Minute,
 		},
 	)
+	return http.NewCrossOriginProtection().Handler(h)
 }
 
 // --- tool input types (the SDK derives JSON schemas from these) ------------

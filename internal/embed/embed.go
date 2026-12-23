@@ -8,12 +8,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/davasorus/engram/internal/httpx"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/davasorus/engram/internal/httpx"
 )
 
 // Client calls one or more OpenAI-compatible /v1/embeddings endpoints. When
