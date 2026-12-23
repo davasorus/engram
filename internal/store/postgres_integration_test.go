@@ -717,3 +717,84 @@ func TestPostgresStatsCoveredPaths(t *testing.T) {
 		t.Fatalf("UpdatedLast7Days: expected 6 (all notes get updated=now() during Upsert), got %d", s.UpdatedLast7Days)
 	}
 }
+
+func TestPostgresUpsertTxRollbackAndIsolation(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	tx, err := st.BeginTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := core.Note{ID: "tx-rollback", Title: "Tx Rollback", Body: "body", Vector: []float32{1, 0, 0, 0}}
+	if err := st.UpsertTx(ctx, tx, n); err != nil {
+		t.Fatalf("UpsertTx: %v", err)
+	}
+	// The caller owns the transaction: UpsertTx must not make the row visible
+	// before commit.
+	if got, _ := st.Get(ctx, n.ID); got != nil {
+		t.Fatal("uncommitted row visible outside transaction")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if got, _ := st.Get(ctx, n.ID); got != nil {
+		t.Fatal("rolled-back row still present")
+	}
+}
+
+func TestPostgresUpsertTxRejectsNilTransaction(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+	if err := st.UpsertTx(ctx, nil, core.Note{ID: "bad-tx", Title: "Bad"}); err == nil {
+		t.Fatal("expected nil transaction to be rejected")
+	}
+}
+
+func TestPostgresUpsertPreservesEmbeddingWhenOmitted(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep", Body: "body", Vector: []float32{1, 0, 0, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep Updated", Body: "body", Vector: nil}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := st.MissingVectorIDs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if id == "keep-vector" {
+			t.Fatal("upsert with nil vector cleared the existing embedding")
+		}
+	}
+}
+
+func TestPostgresBacklinksTitleHintAndNoDuplicates(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	notes := []core.Note{
+		{ID: "target", Title: "Target Title", Body: "body", Vector: []float32{1, 0, 0, 0}},
+		{ID: "src1", Title: "Source One", Body: "body", Links: []string{"target title", "target title"}, Vector: []float32{1, 0, 0, 0}},
+		{ID: "src2", Title: "Source Two", Body: "body", Links: []string{"target"}, Vector: []float32{1, 0, 0, 0}},
+	}
+	for _, n := range notes {
+		if err := st.Upsert(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bl, err := st.Backlinks(ctx, "target", "Target Title")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bl) != 2 {
+		t.Fatalf("backlinks = %+v, want 2 distinct sources", bl)
+	}
+}
