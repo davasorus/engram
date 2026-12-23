@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,6 +101,11 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		return runHealthcheck(cfg.Addr)
 	}
 
+	if err := cfg.Validate(); err != nil {
+		log.Printf("engram: invalid configuration: %v", err)
+		return 2
+	}
+
 	// Log the effective config up front (no secrets) so a misconfigured
 	// container explains itself instead of just dialing the wrong address.
 	log.Printf("engram starting: db=%s embed=%s model=%s dims=%d addr=%s",
@@ -136,6 +142,12 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		Addr:              cfg.Addr,
 		Handler:           logRequests(handler),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		// WriteTimeout stays zero: MCP streamable HTTP holds long-lived SSE
+		// streams that a global write deadline would kill. Non-streaming
+		// routes are bounded individually in buildHandler.
 	}
 	log.Printf("engram %s (%s): listening on %s  (dsn set, embed=%s/%s)", version, commit, cfg.Addr, strings.Join(cfg.EmbedURLs, ","), cfg.EmbedModel)
 	log.Printf("  UI:   http://localhost%s/", cfg.Addr)
@@ -203,21 +215,47 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 	if err != nil {
 		return nil, err
 	}
+
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpAdapter.HTTPHandler())
 	root.Handle("/mcp/", mcpAdapter.HTTPHandler())
-	root.Handle("/api/", rest.New(eng).Routes())
-	root.Handle("/", webUI.Routes())
-	return root, nil
+	// Bound request handling/writes on ordinary request/response routes.
+	// MCP is excluded because its SSE streams are intentionally long-lived.
+	root.Handle("/api/", http.TimeoutHandler(rest.New(eng).Routes(), 60*time.Second, `{"error":"request timeout"}`))
+	root.Handle("/", http.TimeoutHandler(webUI.Routes(), 60*time.Second, "request timeout"))
+	return securityHeaders(root), nil
+}
+
+// contentSecurityPolicy is the browser security boundary for the web UI.
+// Alpine and htmx compile their expressions with Function(), so 'unsafe-eval'
+// is required; injected inline script is still blocked because 'unsafe-inline'
+// is absent. cdn.jsdelivr.net is allowed for the pinned mermaid/KaTeX assets.
+const contentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self' 'unsafe-eval' https://cdn.jsdelivr.net; " +
+	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; " +
+	"img-src 'self' data:; " +
+	"font-src 'self' data: https://cdn.jsdelivr.net; " +
+	"connect-src 'self'; " +
+	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+// securityHeaders hardens every HTTP surface (UI, REST, and MCP) against
+// framing, MIME sniffing, and referrer leakage. CSP blocks inline script so a
+// rendering regression cannot become stored XSS.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // runHealthcheck probes the local health endpoint; used as the container
 // HEALTHCHECK since the distroless image has no shell or curl.
 func runHealthcheck(addr string) int {
-	host := addr
-	if len(host) > 0 && host[0] == ':' {
-		host = "127.0.0.1" + host
-	}
+	host := healthcheckHost(addr)
 	c := &http.Client{Timeout: 3 * time.Second}
 	resp, err := c.Get("http://" + host + "/api/health")
 	if err != nil {
@@ -228,6 +266,27 @@ func runHealthcheck(addr string) int {
 		return 1
 	}
 	return 0
+}
+
+// healthcheckHost turns a listen address into a dependable loopback probe
+// target. Wildcard/unspecified hosts (":8088", "0.0.0.0:8088", "[::]:8088")
+// are replaced with 127.0.0.1; an explicit host is preserved.
+func healthcheckHost(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		// Not host:port (unexpected for -addr); fall back to the old behavior
+		// of prepending loopback only when the value is a bare :port.
+		if strings.HasPrefix(addr, ":") {
+			return "127.0.0.1" + addr
+		}
+		return addr
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // logRequests logs each request method, path, and duration. It uses a
@@ -243,13 +302,24 @@ func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		msg := fmt.Sprintf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+		msg := fmt.Sprintf("%s %s (%s)", sanitizeLog(r.Method), sanitizeLog(r.URL.EscapedPath()), time.Since(start).Round(time.Millisecond))
 		select {
 		case ch <- msg:
 		default:
 			// Channel full — drop the log entry rather than block.
 		}
 	})
+}
+
+// sanitizeLog neutralizes control characters so a request target cannot forge
+// log lines (r.URL.Path is already decoded and may contain newlines).
+func sanitizeLog(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // redactDSN hides the password in a postgres URL for logging.

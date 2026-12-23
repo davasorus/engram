@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,7 +26,11 @@ type API struct {
 
 func New(eng *core.Engine) *API { return &API{eng: eng} }
 
-// Routes returns a mux with the REST endpoints mounted under /api/.
+// Routes returns a mux with the REST endpoints mounted under /api/. Note
+// IDs may be project-scoped ("project/slug"); callers must URL-escape the
+// slash (for example "project%2Fslug"). Go's ServeMux decodes the escaped
+// slash into the single {id} path value, so a raw "/project/slug" path
+// does not match these routes.
 func (a *API) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/search", a.search)
@@ -89,10 +94,27 @@ type writeBody struct {
 	Tags    []string `json:"tags"`
 }
 
-func (a *API) write(w http.ResponseWriter, r *http.Request) {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Reject trailing data: a valid object followed by junk is a client bug
+	// and silently accepting it hides protocol mismatches.
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *API) write(w http.ResponseWriter, r *http.Request) {
 	var b writeBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := decodeJSONBody(w, r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
@@ -123,9 +145,8 @@ type patchBody struct {
 }
 
 func (a *API) patch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var b patchBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := decodeJSONBody(w, r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}

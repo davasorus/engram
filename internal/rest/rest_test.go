@@ -430,6 +430,47 @@ func TestWriteBodyTooLarge(t *testing.T) {
 	}
 }
 
+func TestWriteRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"unknown field", `{"title":"T","body":"b","bogus":1}`},
+		{"trailing garbage", `{"title":"T","body":"b"} xyz`},
+		{"trailing value", `{"title":"T","body":"b"} {"title":"U"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			newAPI().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["error"] != "invalid JSON body" {
+				t.Fatalf("error = %q, want invalid JSON body", body["error"])
+			}
+		})
+	}
+}
+
+func TestPatchRejectsUnknownFields(t *testing.T) {
+	api := newAPI()
+	_, _ = writeNote(api, "Doc", "hello")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("PATCH", "/api/notes/doc", strings.NewReader(`{"old_str":"hello","new_str":"world","extra":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // --- List endpoint ---
 
 func TestListEndpoint(t *testing.T) {

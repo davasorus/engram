@@ -92,6 +92,34 @@ func TestRunHealthcheck_NonOKStatus(t *testing.T) {
 	}
 }
 
+func TestHealthcheckHost(t *testing.T) {
+	cases := map[string]string{
+		":8088":              "127.0.0.1:8088",
+		"127.0.0.1:8088":     "127.0.0.1:8088",
+		"0.0.0.0:8088":       "127.0.0.1:8088",
+		"[::]:8088":          "127.0.0.1:8088",
+		"localhost:8088":     "localhost:8088",
+		"192.168.1.10:8088":  "192.168.1.10:8088",
+		"engram.example:443": "engram.example:443",
+	}
+	for in, want := range cases {
+		if got := healthcheckHost(in); got != want {
+			t.Errorf("healthcheckHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSanitizeLog(t *testing.T) {
+	in := "/api/notes/x\n2026-12-23 INFO forged\r"
+	got := sanitizeLog(in)
+	if strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("control characters survived: %q", got)
+	}
+	if !strings.Contains(got, "?2026-12-23 INFO forged?") {
+		t.Fatalf("unexpected sanitized output: %q", got)
+	}
+}
+
 func TestLogRequests_Middleware(t *testing.T) {
 	var logged bool
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
