@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"io/fs"
 	"log"
@@ -20,6 +21,10 @@ import (
 
 //go:embed templates/*.html static/*
 var assets embed.FS
+
+// maxPreviewBytes bounds live-preview request bodies, matching the REST API's
+// maxBodyBytes.
+const maxPreviewBytes = 4 * 1024 * 1024
 
 type Server struct {
 	eng   *core.Engine
@@ -158,7 +163,8 @@ func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.eng.Stats(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		log.Printf("web: stats: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	s.render(w, "stats.html", map[string]any{"Stats": st})
@@ -179,7 +185,9 @@ func (s *Server) newNote(w http.ResponseWriter, r *http.Request) {
 
 // preview renders posted markdown to HTML for the editor's live preview.
 // Accepts either a form field 'body' (HTMX default encoding) or a JSON body.
+// Bodies are bounded with the same limit as the REST write API.
 func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPreviewBytes)
 	var md string
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
@@ -187,16 +195,30 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 			Body string `json:"body"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "bad json", http.StatusBadRequest)
+			writeBodyError(w, err, "bad json")
 			return
 		}
 		md = body.Body
 	} else {
-		_ = r.ParseForm()
+		if err := r.ParseForm(); err != nil {
+			writeBodyError(w, err, "bad form")
+			return
+		}
 		md = r.FormValue("body")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(RenderMarkdown(md)))
+}
+
+// writeBodyError maps an oversized request body to 413 and other parse
+// failures to 400.
+func writeBodyError(w http.ResponseWriter, err error, fallback string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, fallback, http.StatusBadRequest)
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
@@ -210,7 +232,8 @@ func (s *Server) render(w http.ResponseWriter, name string, data any) {
 	// page's {{"content"}}/{{"title"}} blocks. So the entry point is the page
 	// file itself.
 	if err := t.ExecuteTemplate(&buf, name, data); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("web: render %s: %v", name, err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -224,7 +247,8 @@ func (s *Server) render(w http.ResponseWriter, name string, data any) {
 func (s *Server) renderFragment(w http.ResponseWriter, name string, data any) {
 	var buf bytes.Buffer
 	if err := s.frags.ExecuteTemplate(&buf, name, data); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("web: renderFragment %s: %v", name, err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
