@@ -24,6 +24,15 @@ func TestValidate(t *testing.T) {
 		{"embed dimensions mismatch", func(c *Config) { c.EmbedDimensions = 1024 }, "must equal ENGRAM_DIMS"},
 		{"embed url bad scheme", func(c *Config) { c.EmbedURLs = []string{"file:///etc/passwd"} }, "scheme must be http or https"},
 		{"embed url missing host", func(c *Config) { c.EmbedURLs = []string{"http://"} }, "missing host"},
+		{"embed key count mismatch", func(c *Config) {
+			c.EmbedURLs = []string{"http://a", "http://b"}
+			c.EmbedAPIKeys = []string{"only-one"}
+		}, "ENGRAM_EMBED_API_KEYS"},
+		{"complete key count mismatch", func(c *Config) {
+			c.CompleteURLs = []string{"http://a", "http://b"}
+			c.CompleteModel = "m"
+			c.CompleteAPIKeys = []string{"a", "b", "c"}
+		}, "ENGRAM_COMPLETE_API_KEYS"},
 		{"complete url malformed", func(c *Config) {
 			c.CompleteURLs = []string{"http://127.0.0.1:1234"}
 			c.CompleteModel = "m"
@@ -46,5 +55,35 @@ func TestValidateAllowsMatchingEmbedDimensions(t *testing.T) {
 	c := Config{Dims: 1024, EmbedDimensions: 1024, EmbedURLs: []string{"https://embed.example"}}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("matching dimensions rejected: %v", err)
+	}
+}
+
+func TestSplitKeyListPreservesEmptyPositions(t *testing.T) {
+	got := splitKeyList(" first , , third ")
+	want := []string{"first", "", "third"}
+	if len(got) != len(want) {
+		t.Fatalf("splitKeyList = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("splitKeyList = %q, want %q", got, want)
+		}
+	}
+	if splitKeyList("") != nil {
+		t.Fatal("empty key list should be nil")
+	}
+}
+
+func TestValidateAllowsPerEndpointKeys(t *testing.T) {
+	c := Config{
+		Dims:            768,
+		EmbedURLs:       []string{"http://a", "http://b"},
+		EmbedAPIKeys:    []string{"a-key", ""},
+		CompleteURLs:    []string{"http://c", "http://d"},
+		CompleteModel:   "m",
+		CompleteAPIKeys: []string{"", "d-key"},
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("per-endpoint keys rejected: %v", err)
 	}
 }

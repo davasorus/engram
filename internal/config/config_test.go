@@ -515,6 +515,8 @@ func TestResolveProviderAuthAndDimensions(t *testing.T) {
 	t.Setenv("ENGRAM_API_KEY", "shared-key")
 	t.Setenv("ENGRAM_EMBED_API_KEY", "embed-key")
 	t.Setenv("ENGRAM_COMPLETE_API_KEY", "")
+	t.Setenv("ENGRAM_EMBED_API_KEYS", "embed-1,,embed-3")
+	t.Setenv("ENGRAM_COMPLETE_API_KEYS", "complete-1, complete-2 ")
 	t.Setenv("ENGRAM_EMBED_DIMENSIONS", "1024")
 
 	c := &Config{}
@@ -531,6 +533,12 @@ func TestResolveProviderAuthAndDimensions(t *testing.T) {
 	}
 	if c.EmbedDimensions != 1024 {
 		t.Errorf("EmbedDimensions = %d, want 1024", c.EmbedDimensions)
+	}
+	if len(c.EmbedAPIKeys) != 3 || c.EmbedAPIKeys[0] != "embed-1" || c.EmbedAPIKeys[1] != "" || c.EmbedAPIKeys[2] != "embed-3" {
+		t.Errorf("EmbedAPIKeys = %q, want positional keys with empty fallback", c.EmbedAPIKeys)
+	}
+	if len(c.CompleteAPIKeys) != 2 || c.CompleteAPIKeys[0] != "complete-1" || c.CompleteAPIKeys[1] != "complete-2" {
+		t.Errorf("CompleteAPIKeys = %q, want trimmed positional keys", c.CompleteAPIKeys)
 	}
 }
 

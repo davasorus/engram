@@ -25,6 +25,7 @@ type Client struct {
 	baseURLs   []string
 	model      string
 	apiKey     string
+	apiKeys    []string // positional per baseURLs entry; empty falls back to apiKey
 	dimensions int
 	http       *http.Client
 
@@ -112,7 +113,45 @@ func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.apiKeys = alignKeys(cleaned, baseURLs, c.apiKeys)
 	return c
+}
+
+// WithAPIKeys sets positional Bearer tokens for multiple endpoints. Keys are
+// aligned to the non-empty URLs passed to NewWithFallback; an empty key means
+// "use the shared WithAPIKey value". If fewer keys than URLs are supplied,
+// the remaining endpoints use the shared key.
+func WithAPIKeys(apiKeys []string) Option {
+	return func(c *Client) {
+		c.apiKeys = append([]string(nil), apiKeys...)
+	}
+}
+
+// alignKeys maps raw positional keys to the cleaned endpoint list. Empty URL
+// entries are skipped and do not consume a key.
+func alignKeys(cleaned, rawURLs, keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cleaned))
+	for i, raw := range rawURLs {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		key := ""
+		if i < len(keys) {
+			key = strings.TrimSpace(keys[i])
+		}
+		out = append(out, key)
+	}
+	return out
+}
+
+func (c *Client) keyFor(idx int) string {
+	if idx >= 0 && idx < len(c.apiKeys) && c.apiKeys[idx] != "" {
+		return c.apiKeys[idx]
+	}
+	return c.apiKey
 }
 
 func (c *Client) Model() string { return c.model }
@@ -150,7 +189,7 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 	var errs []string
 	for i := 0; i < len(c.baseURLs); i++ {
 		idx := (start + i) % len(c.baseURLs)
-		v, err := c.embedOne(ctx, c.baseURLs[idx], text)
+		v, err := c.embedOne(ctx, c.baseURLs[idx], c.keyFor(idx), text)
 		if err == nil {
 			c.mu.Lock()
 			c.lastGood = idx
@@ -162,15 +201,15 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 	return nil, fmt.Errorf("embeddings: all endpoints failed: %s", strings.Join(errs, "; "))
 }
 
-func (c *Client) embedOne(ctx context.Context, baseURL, text string) ([]float32, error) {
+func (c *Client) embedOne(ctx context.Context, baseURL, apiKey, text string) ([]float32, error) {
 	body, _ := json.Marshal(embedReq{Model: c.model, Input: text, Dimensions: c.dimensions})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
 	resp, err := c.http.Do(req)

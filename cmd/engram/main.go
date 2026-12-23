@@ -196,6 +196,7 @@ func newEngine(st core.Store, cfg *config.Config) *core.Engine {
 		cfg.EmbedURLs,
 		cfg.EmbedModel,
 		embed.WithAPIKey(cfg.EmbedAPIKey),
+		embed.WithAPIKeys(cfg.EmbedAPIKeys),
 		embed.WithDimensions(cfg.EmbedDimensions),
 	))
 	if len(cfg.CompleteURLs) > 0 {
@@ -203,6 +204,7 @@ func newEngine(st core.Store, cfg *config.Config) *core.Engine {
 			cfg.CompleteURLs,
 			cfg.CompleteModel,
 			complete.WithAPIKey(cfg.CompleteAPIKey),
+			complete.WithAPIKeys(cfg.CompleteAPIKeys),
 		))
 		log.Printf("engram: summarization enabled (complete=%s model=%s)", strings.Join(cfg.CompleteURLs, ","), cfg.CompleteModel)
 	}

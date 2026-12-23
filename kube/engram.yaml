@@ -195,6 +195,24 @@ spec:
             - name: ENGRAM_DB_PASSWORD
               valueFrom:
                 { secretKeyRef: { name: engram-db, key: POSTGRES_PASSWORD } }
+            # Optional provider credentials. The secret is optional so the
+            # default unauthenticated local-LM-Studio deployment works without
+            # creating engram-provider.
+            - name: ENGRAM_API_KEY
+              valueFrom:
+                { secretKeyRef: { name: engram-provider, key: ENGRAM_API_KEY, optional: true } }
+            - name: ENGRAM_EMBED_API_KEY
+              valueFrom:
+                { secretKeyRef: { name: engram-provider, key: ENGRAM_EMBED_API_KEY, optional: true } }
+            - name: ENGRAM_COMPLETE_API_KEY
+              valueFrom:
+                { secretKeyRef: { name: engram-provider, key: ENGRAM_COMPLETE_API_KEY, optional: true } }
+            - name: ENGRAM_EMBED_API_KEYS
+              valueFrom:
+                { secretKeyRef: { name: engram-provider, key: ENGRAM_EMBED_API_KEYS, optional: true } }
+            - name: ENGRAM_COMPLETE_API_KEYS
+              valueFrom:
+                { secretKeyRef: { name: engram-provider, key: ENGRAM_COMPLETE_API_KEYS, optional: true } }
           ports:
             - containerPort: 8088
               # With hostNetwork: true, this binds directly to the host's

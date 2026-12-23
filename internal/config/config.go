@@ -27,6 +27,8 @@ type Config struct {
 	APIKey          string
 	EmbedAPIKey     string
 	CompleteAPIKey  string
+	EmbedAPIKeys    []string // positional per EmbedURLs entry; empty = shared fallback
+	CompleteAPIKeys []string // positional per CompleteURLs entry; empty = shared fallback
 	MCPTools        []string // MCP tool allowlist (empty = all)
 	Stdio           bool
 	Healthcheck     bool
@@ -84,6 +86,8 @@ func (c *Config) Resolve() {
 	c.APIKey = env("ENGRAM_API_KEY", "")
 	c.EmbedAPIKey = env("ENGRAM_EMBED_API_KEY", c.APIKey)
 	c.CompleteAPIKey = env("ENGRAM_COMPLETE_API_KEY", c.APIKey)
+	c.EmbedAPIKeys = splitKeyList(env("ENGRAM_EMBED_API_KEYS", ""))
+	c.CompleteAPIKeys = splitKeyList(env("ENGRAM_COMPLETE_API_KEYS", ""))
 	c.MCPTools = splitCSV(env("ENGRAM_MCP_TOOLS", ""))
 	// Apply pool settings from parsed flags (env fallback already in defaults)
 	c.MaxConns = int32(c._maxConns)
@@ -123,7 +127,22 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if err := validateKeyList("ENGRAM_EMBED_API_KEYS", c.EmbedAPIKeys, len(c.EmbedURLs)); err != nil {
+		return err
+	}
+	if err := validateKeyList("ENGRAM_COMPLETE_API_KEYS", c.CompleteAPIKeys, len(c.CompleteURLs)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateKeyList ensures per-endpoint credentials stay aligned with the
+// positional URL list. An empty list means "use the shared/provider key".
+func validateKeyList(name string, keys []string, urlCount int) error {
+	if len(keys) == 0 || len(keys) == urlCount {
+		return nil
+	}
+	return fmt.Errorf("%s has %d entries but %d provider URLs are configured; use one key per URL (empty entries use the shared key)", name, len(keys), urlCount)
 }
 
 // validateProviderURL requires an absolute http(s) URL. The HTTP transport
@@ -178,6 +197,21 @@ func splitCSV(s string) []string {
 		if v = strings.TrimSpace(v); v != "" {
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+// splitKeyList preserves empty positions so a per-endpoint key list can use
+// "key1,,key3" to mean "endpoint 2 uses the shared fallback". The split is
+// only used for secrets, never logged.
+func splitKeyList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, len(parts))
+	for i, v := range parts {
+		out[i] = strings.TrimSpace(v)
 	}
 	return out
 }
