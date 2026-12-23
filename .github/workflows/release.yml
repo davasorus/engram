@@ -6,6 +6,7 @@ on:
 permissions:
   contents: write # create GitHub Releases
   packages: write # push images to GHCR
+  pull-requests: read # read original commits of squash-merged PRs
 concurrency:
   group: release-${{ github.ref }}
 jobs:
@@ -45,11 +46,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: generate release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          scripts/release-plan.sh analyze \
+            --current "$GITHUB_REF_NAME" \
+            --branch live \
+            --require-api \
+            > release-plan.json
+          scripts/release-plan.sh notes < release-plan.json > release-notes.md
+          TAG="$GITHUB_REF_NAME" scripts/release-plan.sh summary < release-plan.json >> "$GITHUB_STEP_SUMMARY"
+
       - name: GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: "~> v2" # latest GoReleaser v2.x, won't jump majors
-          args: release --clean
+          args: release --clean --release-notes=release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Migration image: Liquibase + the changelog (db/Dockerfile). Published

@@ -170,9 +170,9 @@ golangci-lint run                               # lint (version pinned in tools/
 gofmt -l .                                      # format check
 ```
 
-`tools/go.mod` holds the CI/release tool binaries (golangci-lint, kubeconform,
-svu) as Go 1.24+ `tool` directives, so Dependabot's `gomod` ecosystem bumps
-them like any other dependency. Run them with `go tool -modfile=tools/go.mod
+`tools/go.mod` holds the CI/release tool binaries (golangci-lint and
+kubeconform) as Go 1.24+ `tool` directives, so Dependabot's `gomod` ecosystem
+bumps them like any other dependency. Run them with `go tool -modfile=tools/go.mod
 <tool>`, e.g. `go tool -modfile=tools/go.mod golangci-lint run ./...`
 (or `make lint`).
 
@@ -186,19 +186,22 @@ Releases are automatic. Write commits on `live` with the [Conventional
 Commits](https://www.conventionalcommits.org/) format (`feat:`, `fix:`,
 `feat!:`, and so on).
 
-A push to `live` triggers `.github/workflows/prepare-release.yml`. This
-workflow runs semantic-release in dry-run mode. semantic-release reads the
-commits since the last tag and picks the next version: `feat` bumps minor,
-`fix` bumps patch, and a `!` or `BREAKING CHANGE` bumps major. The workflow
-then creates and pushes that tag. It skips the run when no commit warrants a
-release.
+A push to `live` triggers `.github/workflows/prepare-release.yml`. It runs
+`scripts/release-plan.sh analyze`, which picks the next version from
+Conventional Commits since the last tag: `feat` bumps minor, `fix` bumps
+patch, and a `!` or `BREAKING CHANGE` bumps major. A push with no
+release-worthy commits is skipped.
 
-The pushed tag triggers `.github/workflows/release.yml`. This workflow
-builds and publishes multi-arch binaries and a GitHub release through
-GoReleaser. GoReleaser groups the same Conventional Commits into sections
-in the release notes (Features, Bug fixes, and so on). It also builds and
-publishes two multi-arch container images to GHCR, tagged `X.Y.Z` (no
-leading `v`) and `latest`:
+The analyzer reads commits through the GitHub API as well as git history, so
+original commits from squash-merged PRs are not lost. The proposed version,
+its bump reason, and the exact triggering commit/PR are written to the
+workflow run summary for review before the release is approved.
+
+The pushed tag triggers `.github/workflows/release.yml`. This workflow builds
+and publishes multi-arch binaries and a GitHub release through GoReleaser.
+The same analyzer renders the changelog, so the released notes match the
+commits that selected the version. It also builds and publishes two multi-arch
+container images to GHCR, tagged `X.Y.Z` (no leading `v`) and `latest`:
 
 - `ghcr.io/davasorus/engram` — the service.
 - `ghcr.io/davasorus/engram-migrate` — Liquibase and the schema changelog.

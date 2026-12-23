@@ -1,7 +1,7 @@
 # Dependabot coverage for engram's full dependency surface:
 #   - Go modules (go.mod)
 #   - Go tool dependencies (tools/go.mod `tool` directives: golangci-lint,
-#     kubeconform, svu) — covered by the gomod ecosystem once the directory
+#     kubeconform) — covered by the gomod ecosystem once the directory
 #     is listed; this replaces the untrackable `with: version:` action pins
 #     and `@latest` installs that used to drift independently of go.mod.
 #   - GitHub Actions (workflow `uses:`)
@@ -71,7 +71,7 @@ updates:
       include: "scope"
     labels: ["deps", "docker"]
 
-  # CI/release tool binaries (golangci-lint, kubeconform, svu). They are
+  # CI/release tool binaries (golangci-lint, kubeconform). They are
   # declared as Go 1.24+ `tool` directives in tools/go.mod, which the gomod
   # ecosystem tracks as first-class dependencies. This is what makes the
   # versions visible to Dependabot at all — it cannot see `with: version:`
