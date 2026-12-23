@@ -5,22 +5,19 @@ name: prepare-release
 # and can also run manually (Actions tab -> prepare-release -> Run workflow)
 # to force a specific version.
 #
-# In automatic mode, svu (github.com/caarlos0/svu) inspects Conventional
-# Commits since the last tag to decide whether a release is warranted and,
-# if so, the next version: feat -> minor, fix -> patch, "!"/BREAKING CHANGE
-# -> major, anything else -> no bump. If there is nothing release-worthy,
-# the workflow exits quietly (see the `propose` job).
+# In automatic mode, scripts/release-plan.sh analyzes Conventional Commits
+# since the last tag to decide whether a release is warranted: feat -> minor,
+# fix -> patch, "!"/BREAKING CHANGE -> major, anything else -> no bump. It
+# reads original commits of squash-merged PRs through the GitHub API, so a
+# squash merge cannot hide release-worthy commits. The same analyzer supplies
+# the release notes later, so version selection and the changelog agree.
 #
 # Before the tag is created, the `gate` job requires manual approval via the
-# `release` GitHub Environment. This mirrors gitmate's build pipeline gate,
-# applied here to the (much cheaper) tagging step: nothing is pushed until a
-# human reviews the proposed version and approves.
+# `release` GitHub Environment. Nothing is pushed until a human reviews the
+# proposed version and the bump reason, then approves.
 #
-# svu only DECIDES the version here. Once the tag is pushed, the repo's
-# `release` workflow (GoReleaser) builds artifacts, container images, and
-# writes GitHub Release notes, grouping the same Conventional Commits into
-# sections (Features, Bug fixes, ...). One tool per job: svu picks the
-# version, GoReleaser organizes the changelog.
+# Once the tag is pushed, the `release` workflow (GoReleaser) builds artifacts,
+# container images, and a GitHub Release using the analyzer's notes.
 #
 # Requires a repo secret RELEASE_PAT (contents: read/write on this repo) so
 # the push authenticates as a real account rather than github-actions[bot]
@@ -37,63 +34,77 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read # recover commits from squash-merged PRs
 
 concurrency:
   group: prepare-release
   cancel-in-progress: false
 
 jobs:
-  # ---- PROPOSE: compute the next tag. Creates nothing. ----
+  # ---- PROPOSE: compute the next tag and explain why. Creates nothing. ----
   propose:
     runs-on: ubuntu-latest
-    # The tag/bump commit is pushed with RELEASE_PAT below, which re-triggers
-    # this workflow's `push` event. Skip that second run instead of letting
-    # svu re-evaluate an already-tagged commit.
-    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release)') || github.event_name == 'workflow_dispatch' }}
     outputs:
       skip: ${{ steps.next.outputs.skip }}
       tag: ${{ steps.next.outputs.tag }}
+      bump: ${{ steps.plan.outputs.bump }}
+      reason: ${{ steps.plan.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: live
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
-        if: ${{ inputs.version == '' }}
-        with:
-          go-version-file: "go.mod"
-          cache-dependency-path: |
-            go.sum
-            tools/go.sum
+      - name: analyze release range
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/release-plan.sh analyze \
+            --current HEAD \
+            --branch live \
+            --require-api \
+            > release-plan.json
+          {
+            echo "bump=$(jq -r '.bump' release-plan.json)"
+            echo "reason=$(jq -r '.reason' release-plan.json)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: compute next version
         id: next
         run: |
           set -euo pipefail
+          auto_tag="$(jq -r '.tag' release-plan.json)"
+          auto_bump="$(jq -r '.bump' release-plan.json)"
           if [[ -n "${{ inputs.version }}" ]]; then
             v="${{ inputs.version }}"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not semver: $v" >&2; exit 1; }
             tag="v${v}"
           else
-            # svu's version is pinned in tools/go.mod (Dependabot-managed).
-            # This replaces `go install ...@latest`, whose unpinned "latest"
-            # broke this workflow when svu raised its minimum Go version.
-            current="$(go tool -modfile=tools/go.mod svu current)"
-            tag="$(go tool -modfile=tools/go.mod svu next)"
-            if [[ "$tag" == "$current" ]]; then
-              echo "no release-worthy commits since ${current} — nothing to do"
+            if [[ "$auto_bump" == "none" ]]; then
+              echo "no release-worthy commits since $(jq -r '.previous' release-plan.json) — nothing to do"
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            tag="$auto_tag"
           fi
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "tag $tag already exists" >&2
-            exit 1
+          # Check the remote, not just the local checkout: a failed earlier run
+          # may have pushed the tag without completing the rest of the release.
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "tag $tag already exists"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "### Proposed release: ${tag}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: summarize release decision
+        if: ${{ always() && steps.plan.outcome == 'success' }}
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          scripts/release-plan.sh summary < release-plan.json >> "$GITHUB_STEP_SUMMARY"
 
   # ---- GATE: a human reviews the proposal above and approves. Nothing tagged yet. ----
   gate:
@@ -103,12 +114,15 @@ jobs:
     environment: release # required reviewer here -> pauses for approval
     steps:
       - run: |
-          echo "## Gate approved" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Proposed version:** ${{ needs.propose.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "[View proposal →](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" >> "$GITHUB_STEP_SUMMARY"
-        if: ${{ needs.propose.outputs.tag != '' }}
+          {
+            echo "## Gate approved"
+            echo ""
+            echo "**Proposed version:** ${{ needs.propose.outputs.tag }}"
+            echo "**Bump type:** ${{ needs.propose.outputs.bump }}"
+            echo "**Reason:** ${{ needs.propose.outputs.reason }}"
+            echo ""
+            echo "[View proposal →](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ---- TAG: only after approval. Pushing the tag triggers the `release` workflow. ----
   tag:
@@ -134,8 +148,24 @@ jobs:
           else
             git add compose/.env.example
             git commit -m "chore(release): ${tag}"
-            git push origin live
           fi
-          git tag -a "$tag" -m "Release ${tag}"
-          git push origin "$tag"
+          # Create the tag locally first, then publish branch and tag atomically.
+          # An atomic push prevents a failed tag push from leaving a release
+          # commit on live with no tag (which would be skipped by the analyzer
+          # on the next run).
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tagged_commit="$(git rev-list -n1 "$tag")"
+            if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
+              echo "local tag ${tag} points at ${tagged_commit}, not HEAD" >&2
+              exit 1
+            fi
+            echo "tag ${tag} already exists at HEAD"
+          else
+            git tag -a "$tag" -m "Release ${tag}"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "tag ${tag} already exists on origin"
+          else
+            git push --atomic origin HEAD:live "refs/tags/${tag}"
+          fi
           echo "### Released ${tag}" >> "$GITHUB_STEP_SUMMARY"

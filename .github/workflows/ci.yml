@@ -40,6 +40,9 @@ jobs:
       - name: vendored asset drift check
         run: sh scripts/check-asset-drift.sh
 
+      - name: release script fixture tests
+        run: bash scripts/test-release-plan.sh
+
       - name: lint .env.example
         run: |
           while IFS= read -r line; do
