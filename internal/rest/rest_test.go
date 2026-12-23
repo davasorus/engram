@@ -430,6 +430,47 @@ func TestWriteBodyTooLarge(t *testing.T) {
 	}
 }
 
+func TestWriteRejectsUnknownFieldsAndTrailingData(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"unknown field", `{"title":"T","body":"b","bogus":1}`},
+		{"trailing garbage", `{"title":"T","body":"b"} xyz`},
+		{"trailing value", `{"title":"T","body":"b"} {"title":"U"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			newAPI().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["error"] != "invalid JSON body" {
+				t.Fatalf("error = %q, want invalid JSON body", body["error"])
+			}
+		})
+	}
+}
+
+func TestPatchRejectsUnknownFields(t *testing.T) {
+	api := newAPI()
+	_, _ = writeNote(api, "Doc", "hello")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("PATCH", "/api/notes/doc", strings.NewReader(`{"old_str":"hello","new_str":"world","extra":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // --- List endpoint ---
 
 func TestListEndpoint(t *testing.T) {
@@ -792,6 +833,35 @@ func TestBodyDecodeErrInvalidJSON(t *testing.T) {
 	}
 	if body["error"] != "invalid JSON body" {
 		t.Fatalf("expected 'invalid JSON body', got %q", body["error"])
+	}
+}
+
+func TestRESTInternalErrorsDoNotLeakDetails(t *testing.T) {
+	const secret = "store error: Upsert"
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+		fail string
+	}{
+		{"health", httptest.NewRequest(http.MethodGet, "/api/health", nil), "Count"},
+		{"stats", httptest.NewRequest(http.MethodGet, "/api/stats", nil), "Stats"},
+		{"write", httptest.NewRequest(http.MethodPost, "/api/notes", strings.NewReader(`{"title":"x"}`)), "Get"},
+		{"list", httptest.NewRequest(http.MethodGet, "/api/notes", nil), "List"},
+		{"search", httptest.NewRequest(http.MethodGet, "/api/search?q=x", nil), "SearchSemantic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMem()
+			st.setFail(tc.fail)
+			api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, tc.req)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), secret) || !strings.Contains(rec.Body.String(), "internal server error") {
+				t.Fatalf("internal detail leaked in response: %s", rec.Body.String())
+			}
+		})
 	}
 }
 

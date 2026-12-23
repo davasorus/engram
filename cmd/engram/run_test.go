@@ -182,6 +182,15 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 	if srv.ReadHeaderTimeout == 0 {
 		t.Fatal("server must set ReadHeaderTimeout")
 	}
+	if srv.ReadTimeout == 0 {
+		t.Fatal("server must set ReadTimeout")
+	}
+	if srv.IdleTimeout == 0 {
+		t.Fatal("server must set IdleTimeout")
+	}
+	if srv.MaxHeaderBytes == 0 {
+		t.Fatal("server must set MaxHeaderBytes")
+	}
 
 	for _, tc := range []struct {
 		path string
@@ -205,6 +214,81 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		if rec.Code == http.StatusOK || rec.Code == http.StatusNotFound {
 			t.Errorf("GET %s = %d, want an MCP-handler rejection", p, rec.Code)
+		}
+	}
+}
+
+func TestRun_RejectsCrossOriginBrowserWrites(t *testing.T) {
+	td := newTestDeps(0)
+	if code := run(context.Background(), []string{"-addr", ":0"}, &bytes.Buffer{}, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	h := (*td.servedSrv).Handler
+
+	// A cross-site form/fetch POST must not reach REST, web preview, or MCP.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/notes", `{"title":"x"}`},
+		{"/preview", `{"body":"x"}`},
+		{"/mcp", `{}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("cross-site POST %s = %d, want %d", tc.path, rec.Code, http.StatusForbidden)
+		}
+	}
+
+	// Same-origin browser requests and non-browser API clients remain allowed.
+	for _, tc := range []struct {
+		name   string
+		origin string
+		fetch  string
+	}{
+		{"same-origin", "http://example.com", "same-origin"},
+		{"non-browser", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/notes", strings.NewReader(`{"title":"`+tc.name+`"}`))
+			req.Host = "example.com"
+			req.Header.Set("Content-Type", "application/json")
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetch)
+			}
+			h.ServeHTTP(rec, req)
+			if rec.Code == http.StatusForbidden {
+				t.Fatalf("POST /api/notes = %d, want not forbidden", rec.Code)
+			}
+		})
+	}
+}
+
+func TestRun_HTTPRoutesSetSecurityHeaders(t *testing.T) {
+	td := newTestDeps(0)
+	if code := run(context.Background(), []string{"-addr", ":0"}, &bytes.Buffer{}, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, p := range []string{"/", "/api/health", "/static/app.js"} {
+		rec := httptest.NewRecorder()
+		(*td.servedSrv).Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") || !strings.Contains(got, "object-src 'none'") {
+			t.Errorf("GET %s CSP = %q", p, got)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("GET %s missing X-Content-Type-Options", p)
+		}
+		if rec.Header().Get("X-Frame-Options") != "DENY" {
+			t.Errorf("GET %s missing X-Frame-Options", p)
 		}
 	}
 }

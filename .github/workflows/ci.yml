@@ -61,6 +61,10 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    # A test that leaks a checked-out DB connection used to hang the job
+    # forever because stdout was buffered until go test exited. Bound it so
+    # future hangs fail visibly instead of burning the workflow timeout.
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: write
@@ -82,11 +86,15 @@ jobs:
         shell: bash
         run: |
           set +e
-          go test -race -covermode=atomic -tags=integration -coverprofile=cover.out -json ./... > test.json
-          echo "exit=$?" >> "$GITHUB_OUTPUT"
-          echo "::group::go test output"
-          jq -j 'select(.Action=="output") | .Output' test.json
-          echo "::endgroup::"
+          set -o pipefail
+          # Stream decoded output as tests run instead of buffering everything
+          # until go test exits. The JSON copy still feeds the report below.
+          # -timeout makes a hung test binary dump goroutine stacks before the
+          # job-level timeout kills it.
+          go test -race -timeout=8m -covermode=atomic -tags=integration -coverprofile=cover.out -json ./... \
+            | tee test.json \
+            | jq -j 'select(.Action=="output") | .Output'
+          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Build report
         id: report

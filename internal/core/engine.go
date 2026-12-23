@@ -56,20 +56,21 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	}
 	id := in.ID
 	if id == "" {
-		id = slug(in.Title)
-		// Namespace the ID by project so the same title in different projects
-		// does not collide (e.g. "engram/code-conventions").
-		if in.Project != "" {
-			id = in.Project + "/" + id
-		}
+		id = deriveID(in.Title, in.Project)
 	}
 	hash := hashBody(in.Body)
 
-	// Reuse the existing vector if the body is byte-identical (avoids a
-	// needless embed round-trip on metadata-only edits).
+	// Reuse the existing vector when the embedding input is unchanged. The
+	// hash covers the body and the title check covers title-only edits; this
+	// avoids a needless embed round-trip on metadata-only edits.
 	var vector []float32
-	existing, _ := e.store.Get(ctx, id)
-	if existing != nil && existing.ContentHash == hash && len(existing.Vector) > 0 {
+	existing, err := e.store.Get(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("get existing note: %w", err)
+	}
+	// The embedding input includes the title, so a title-only edit must not
+	// reuse the old vector even though the body hash is unchanged.
+	if existing != nil && existing.Title == in.Title && existing.ContentHash == hash && len(existing.Vector) > 0 {
 		vector = existing.Vector
 	} else {
 		v, err := e.embedder.Embed(ctx, embedText(in.Title, in.Body))
@@ -131,7 +132,7 @@ func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, e
 	}
 	newBody := strings.Replace(n.Body, oldStr, newStr, 1)
 	return e.Write(ctx, WriteInput{
-		ID: n.ID, Title: n.Title, Body: newBody,
+		ID: n.ID, Project: n.Project, Title: n.Title, Body: newBody,
 		Frontmatter: n.Frontmatter, Tags: n.Tags,
 	})
 }
@@ -555,6 +556,29 @@ func slug(title string) string {
 		s = fmt.Sprintf("note-%d", time.Now().UnixNano())
 	}
 	return s
+}
+
+// deriveID builds the ID for a write whose ID was left empty. The slug is
+// bounded before the project prefix is added so the complete ID satisfies
+// MaxIDLen, including the slash separator and multi-byte Unicode characters.
+func deriveID(title, project string) string {
+	id := slug(title)
+	if project == "" {
+		return truncateRunes(id, MaxIDLen)
+	}
+	suffix := truncateRunes(id, MaxIDLen-len([]rune(project))-1)
+	return project + "/" + suffix
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 func hashBody(body string) string {

@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -209,6 +210,91 @@ func TestRenderMarkdown_Strikethrough(t *testing.T) {
 	out := RenderMarkdown(input)
 	if !strings.Contains(out, "<del>") {
 		t.Errorf("expected <del>, got: %s", out)
+	}
+}
+
+// --- Security regression tests ----------------------------------------------
+
+func TestRenderMarkdown_RawHTMLIsNeutralized(t *testing.T) {
+	vectors := []string{
+		`<script>alert(document.domain)</script>`,
+		`<img src=x onerror=alert(1)>`,
+		`<iframe src="https://evil.example"></iframe>`,
+		`<svg onload=alert(1)>`,
+	}
+	for _, v := range vectors {
+		out := RenderMarkdown(v)
+		low := strings.ToLower(out)
+		for _, bad := range []string{"<script", "<img", "<iframe", "<svg", "onerror=", "onload="} {
+			if strings.Contains(low, bad) {
+				t.Errorf("raw HTML survived for %q: %s", v, out)
+			}
+		}
+	}
+}
+
+func TestRenderMarkdown_DangerousURLSchemesBlanked(t *testing.T) {
+	for _, v := range []string{
+		`[click](javascript:alert(1))`,
+		`[click](vbscript:msgbox(1))`,
+		`[click](data:text/html;base64,PHNjcmlwdD4=)`,
+	} {
+		out := RenderMarkdown(v)
+		if strings.Contains(strings.ToLower(out), "javascript:") ||
+			strings.Contains(strings.ToLower(out), "vbscript:") ||
+			strings.Contains(strings.ToLower(out), "data:text/html") {
+			t.Errorf("dangerous URL survived for %q: %s", v, out)
+		}
+	}
+}
+
+func TestRenderMarkdown_WikilinkAliasEscaped(t *testing.T) {
+	out := RenderMarkdown(`[[x|<img src=x onerror=alert(1)>]]`)
+	if strings.Contains(out, "<img") {
+		t.Fatalf("wikilink alias injected markup: %s", out)
+	}
+	if !strings.Contains(out, `href="/note/x"`) {
+		t.Fatalf("wikilink target missing: %s", out)
+	}
+	if !strings.Contains(out, `&lt;img src=x onerror=alert(1)&gt;`) {
+		t.Fatalf("alias should be escaped, got: %s", out)
+	}
+}
+
+func TestRenderMarkdown_CalloutTitleAndBodyEscaped(t *testing.T) {
+	out := RenderMarkdown("> [!NOTE] <img src=x onerror=alert(1)>\n> body **bold** <script>alert(2)</script>")
+	if strings.Contains(out, "<img") || strings.Contains(out, "<script") {
+		t.Fatalf("callout injected markup: %s", out)
+	}
+	if !strings.Contains(out, `class="callout callout-note"`) {
+		t.Fatalf("callout wrapper missing: %s", out)
+	}
+	if !strings.Contains(out, "<strong>bold</strong>") {
+		t.Fatalf("callout body should render markdown: %s", out)
+	}
+}
+
+func TestRenderMarkdown_ConstructsStillRender(t *testing.T) {
+	cases := map[string]string{
+		"```mermaid\ngraph TD\nA-->B\n```": `<div class="mermaid">`,
+		"$$E=mc^2$$":                       `<div class="math-block">`,
+		"use $x$ here":                     `<span class="math-inline">`,
+		"[[my note]]":                      `href="/note/my-note"`,
+		"> [!TIP]\n> body":                 `class="callout callout-tip"`,
+	}
+	for in, want := range cases {
+		if out := RenderMarkdown(in); !strings.Contains(out, want) {
+			t.Errorf("RenderMarkdown(%q) missing %q: %s", in, want, out)
+		}
+	}
+}
+
+func TestRenderMarkdown_PlaceholderTokenNotSubstituted(t *testing.T) {
+	// Note text that resembles a placeholder must render literally; only
+	// process-local unguessable tokens are ever replaced.
+	out := RenderMarkdown("engramPH0123456789abcdefx1x")
+	if !strings.Contains(out, "engramPH0123456789abcdefx1x") {
+		t.Fatalf("unexpected placeholder substitution: %s", out)
 	}
 }
 
@@ -504,6 +590,34 @@ func TestPreview_BadJSON(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != 400 {
 		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestPreview_OversizedBodyReturns413(t *testing.T) {
+	s, err := New(core.NewEngine(&ms{n: map[string]core.Note{}}, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := s.Routes()
+
+	big := strings.Repeat("a", maxPreviewBytes+1)
+	for _, tc := range []struct {
+		name string
+		body string
+		ct   string
+	}{
+		{"json", `{"body":"` + big + `"}`, "application/json"},
+		{"form", "body=" + big, "application/x-www-form-urlencoded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/preview", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", tc.ct)
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status = %d, want 413", rec.Code)
+			}
+		})
 	}
 }
 

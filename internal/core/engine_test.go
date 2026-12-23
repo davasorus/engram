@@ -1167,8 +1167,133 @@ func (f *fakeSummarizer) Complete(_ context.Context, prompt string) (string, err
 	return f.text, nil
 }
 
-// TestReembedAll_ContextCancellation verifies that context cancellation is
-// propagated during reembedAll (the loop that iterates over all notes).
+// memStoreFailGet returns an error from Get to verify writes do not swallow
+// storage failures and accidentally re-embed or overwrite.
+type memStoreFailGet struct{ memStore }
+
+func (m *memStoreFailGet) Get(context.Context, string) (*core.Note, error) {
+	return nil, fmt.Errorf("get failed")
+}
+
+// txMemStore records transaction lifecycle calls. UpsertTx must not commit.
+type txMemStore struct {
+	memStore
+	tx *recordingTx
+}
+
+type recordingTx struct {
+	commits   int
+	rollbacks int
+}
+
+func (t *recordingTx) Exec(context.Context, string, ...any) error { return nil }
+func (t *recordingTx) Commit(context.Context) error               { t.commits++; return nil }
+func (t *recordingTx) Rollback(context.Context) error             { t.rollbacks++; return nil }
+
+func (m *txMemStore) BeginTx(context.Context) (core.Tx, error) {
+	m.tx = &recordingTx{}
+	return m.tx, nil
+}
+
+func TestWriteDoesNotSwallowStoreGetError(t *testing.T) {
+	e := core.NewEngine(&memStoreFailGet{memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
+	_, err := e.Write(context.Background(), core.WriteInput{Title: "Test", Body: "body"})
+	if err == nil || !strings.Contains(err.Error(), "get failed") {
+		t.Fatalf("expected store Get error, got %v", err)
+	}
+}
+
+func TestReembedFullDoesNotCommitPerNote(t *testing.T) {
+	m := &txMemStore{memStore: memStore{notes: map[string]core.Note{
+		"a": {ID: "a", Title: "A", Body: "a"},
+		"b": {ID: "b", Title: "B", Body: "b"},
+	}}}
+	e := core.NewEngine(m, fakeEmbedder{})
+	if _, err := e.Reembed(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if m.tx.commits != 1 {
+		t.Fatalf("outer transaction commits = %d, want 1", m.tx.commits)
+	}
+}
+
+func TestDerivedIDRespectsMaxIDLenWithProject(t *testing.T) {
+	e := newEngine(t)
+	project := strings.Repeat("p", 100)
+	n, err := e.Write(context.Background(), core.WriteInput{
+		Project: project,
+		Title:   strings.Repeat("t", 500),
+		Body:    "body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(n.ID)) > core.MaxIDLen {
+		t.Fatalf("derived ID length %d exceeds %d", len([]rune(n.ID)), core.MaxIDLen)
+	}
+	if _, err := e.Read(context.Background(), n.ID); err != nil {
+		t.Fatalf("derived ID is not readable: %v", err)
+	}
+}
+
+func TestDerivedIDUnicodeLength(t *testing.T) {
+	e := newEngine(t)
+	n, err := e.Write(context.Background(), core.WriteInput{
+		Project: "p",
+		Title:   strings.Repeat("界", 300),
+		Body:    "body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len([]rune(n.ID)) > core.MaxIDLen {
+		t.Fatalf("derived unicode ID length %d exceeds %d", len([]rune(n.ID)), core.MaxIDLen)
+	}
+}
+
+func TestWriteTitleChangeReembeds(t *testing.T) {
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	ctx := context.Background()
+	if _, err := e.Write(ctx, core.WriteInput{Title: "Old Title", Body: "same body"}); err != nil {
+		t.Fatal(err)
+	}
+	before := append([]float32(nil), m.notes["old-title"].Vector...)
+	n, err := e.Write(ctx, core.WriteInput{ID: "old-title", Title: "New Title", Body: "same body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n.Vector) == 0 {
+		t.Fatal("expected a vector")
+	}
+	changed := false
+	for i := range n.Vector {
+		if n.Vector[i] != before[i] {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		t.Fatal("title change reused stale body-only embedding")
+	}
+}
+
+func TestPatchPreservesProject(t *testing.T) {
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	ctx := context.Background()
+	n, err := e.Write(ctx, core.WriteInput{Project: "engram", Title: "Config", Body: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patched, err := e.Patch(ctx, n.ID, "old", "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patched.Project != "engram" {
+		t.Fatalf("project = %q, want engram", patched.Project)
+	}
+}
 func TestReembedAll_ContextCancellation(t *testing.T) {
 	m := newMem()
 	e := core.NewEngine(m, fakeEmbedder{})

@@ -21,6 +21,20 @@ func newTestClient(t *testing.T, ts *httptest.Server) *Client {
 	return c
 }
 
+func TestNewChecked(t *testing.T) {
+	if _, err := NewChecked("http://localhost:8088"); err != nil {
+		t.Fatalf("http URL rejected: %v", err)
+	}
+	if _, err := NewChecked("https://example.com/"); err != nil {
+		t.Fatalf("https URL rejected: %v", err)
+	}
+	for _, raw := range []string{"ftp://example.com", "http://", "not a url"} {
+		if _, err := NewChecked(raw); err == nil {
+			t.Errorf("NewChecked(%q) unexpectedly succeeded", raw)
+		}
+	}
+}
+
 func TestNew_TrimsTrailingSlash(t *testing.T) {
 	c := New("http://example.com/")
 	if c.BaseURL != "http://example.com" {
@@ -190,6 +204,50 @@ func TestDo_URLPathEscape(t *testing.T) {
 	expected := "/api/notes/" + escaped
 	if gotRequestURI != expected {
 		t.Errorf("RequestURI = %q; want %q", gotRequestURI, expected)
+	}
+}
+
+// TestProjectScopedID_EscapedSlashReachesMux pins the transport assumption
+// the cliclient depends on: an escaped slash must arrive as one path value.
+func TestProjectScopedID_EscapedSlashReachesMux(t *testing.T) {
+	var gotID string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/notes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		gotID = r.PathValue("id")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/notes/proj%2Fslug", nil))
+	if gotID != "proj/slug" {
+		t.Fatalf("PathValue(id) = %q, want %q", gotID, "proj/slug")
+	}
+}
+
+func TestDo_OversizedResponse(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write(make([]byte, maxResponseBytes))
+	}))
+	c := newTestClient(t, ts)
+
+	err := c.do(context.Background(), http.MethodGet, "/api/health", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized-response error, got %v", err)
+	}
+}
+
+func TestDo_ErrorResponseTruncated(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("C", maxErrorBytes*4)))
+	}))
+	c := newTestClient(t, ts)
+
+	err := c.do(context.Background(), http.MethodGet, "/api/health", nil, nil)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > maxErrorBytes+100 {
+		t.Fatalf("error text not truncated: %d bytes", len(err.Error()))
 	}
 }
 

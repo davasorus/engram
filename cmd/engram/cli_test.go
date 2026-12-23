@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -114,6 +116,42 @@ func runCLIForTest(t *testing.T, args []string) (stdout string, code int) {
 	var buf bytes.Buffer
 	code = runCLI(context.Background(), &buf, args)
 	return buf.String(), code
+}
+
+func TestCLI_ProjectScopedNote_RoundTrip(t *testing.T) {
+	_, sa := newTestServer(t)
+
+	bodyFile := filepath.Join(t.TempDir(), "body.md")
+	if err := os.WriteFile(bodyFile, []byte("original body"), 0o600); err != nil {
+		t.Fatalf("write body file: %v", err)
+	}
+
+	out, code := runCLIForTest(t, append([]string{"write", "-project", "proj", "-title", "Scoped Note", "-body-file", bodyFile}, sa...))
+	if code != 0 {
+		t.Fatalf("write project note: code=%d out=%s", code, out)
+	}
+	var n core.Note
+	if err := json.Unmarshal([]byte(out), &n); err != nil {
+		t.Fatalf("write output: %v", err)
+	}
+	if n.ID != "proj/scoped-note" {
+		t.Fatalf("ID = %q, want proj/scoped-note", n.ID)
+	}
+
+	out, code = runCLIForTest(t, append([]string{"get"}, append(sa, n.ID)...))
+	if code != 0 || !strings.Contains(out, `"proj/scoped-note"`) {
+		t.Fatalf("get: code=%d out=%s", code, out)
+	}
+
+	out, code = runCLIForTest(t, append([]string{"patch", "-old", "body", "-new", "updated body"}, append(sa, n.ID)...))
+	if code != 0 {
+		t.Fatalf("patch: code=%d out=%s", code, out)
+	}
+
+	out, code = runCLIForTest(t, append([]string{"delete"}, append(sa, n.ID)...))
+	if code != 0 {
+		t.Fatalf("delete: code=%d out=%s", code, out)
+	}
 }
 
 func TestCLI_HealthAndWriteGetListDeleteRoundTrip(t *testing.T) {

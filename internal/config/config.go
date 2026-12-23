@@ -6,6 +6,7 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -26,6 +27,8 @@ type Config struct {
 	APIKey          string
 	EmbedAPIKey     string
 	CompleteAPIKey  string
+	EmbedAPIKeys    []string // positional per EmbedURLs entry; empty = shared fallback
+	CompleteAPIKeys []string // positional per CompleteURLs entry; empty = shared fallback
 	MCPTools        []string // MCP tool allowlist (empty = all)
 	Stdio           bool
 	Healthcheck     bool
@@ -83,6 +86,8 @@ func (c *Config) Resolve() {
 	c.APIKey = env("ENGRAM_API_KEY", "")
 	c.EmbedAPIKey = env("ENGRAM_EMBED_API_KEY", c.APIKey)
 	c.CompleteAPIKey = env("ENGRAM_COMPLETE_API_KEY", c.APIKey)
+	c.EmbedAPIKeys = splitKeyList(env("ENGRAM_EMBED_API_KEYS", ""))
+	c.CompleteAPIKeys = splitKeyList(env("ENGRAM_COMPLETE_API_KEYS", ""))
 	c.MCPTools = splitCSV(env("ENGRAM_MCP_TOOLS", ""))
 	// Apply pool settings from parsed flags (env fallback already in defaults)
 	c.MaxConns = int32(c._maxConns)
@@ -91,12 +96,70 @@ func (c *Config) Resolve() {
 
 // resolveDSN assembles a DSN from discrete ENGRAM_DB_* env vars.
 func resolveDSN() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		url.QueryEscape(env("ENGRAM_DB_USER", "engram")),
-		url.QueryEscape(env("ENGRAM_DB_PASSWORD", "engram")),
-		env("ENGRAM_DB_HOST", "localhost"),
-		env("ENGRAM_DB_PORT", "5432"),
-		env("ENGRAM_DB_NAME", "engram"))
+	u := &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(env("ENGRAM_DB_USER", "engram"), env("ENGRAM_DB_PASSWORD", "engram")),
+		Host:     net.JoinHostPort(env("ENGRAM_DB_HOST", "localhost"), env("ENGRAM_DB_PORT", "5432")),
+		Path:     env("ENGRAM_DB_NAME", "engram"),
+		RawQuery: "sslmode=disable",
+	}
+	return u.String()
+}
+
+// Validate checks for configuration combinations that are guaranteed to fail
+// at runtime, so the server fails fast with a clear message instead of
+// appearing healthy and erroring on every write/summarize call.
+func (c *Config) Validate() error {
+	if len(c.CompleteURLs) > 0 && strings.TrimSpace(c.CompleteModel) == "" {
+		return fmt.Errorf("completion URL is set but ENGRAM_COMPLETE_MODEL/-complete-model is empty")
+	}
+	if c.Dims <= 0 {
+		return fmt.Errorf("ENGRAM_DIMS/-dims must be positive, got %d", c.Dims)
+	}
+	if c.EmbedDimensions < 0 {
+		return fmt.Errorf("ENGRAM_EMBED_DIMENSIONS/-embed-dimensions must not be negative, got %d", c.EmbedDimensions)
+	}
+	if c.EmbedDimensions > 0 && c.EmbedDimensions != c.Dims {
+		return fmt.Errorf("ENGRAM_EMBED_DIMENSIONS (%d) must equal ENGRAM_DIMS (%d) or be 0; otherwise writes fail with a vector-width mismatch", c.EmbedDimensions, c.Dims)
+	}
+	for _, u := range append(append([]string{}, c.EmbedURLs...), c.CompleteURLs...) {
+		if err := validateProviderURL(u); err != nil {
+			return err
+		}
+	}
+	if err := validateKeyList("ENGRAM_EMBED_API_KEYS", c.EmbedAPIKeys, len(c.EmbedURLs)); err != nil {
+		return err
+	}
+	if err := validateKeyList("ENGRAM_COMPLETE_API_KEYS", c.CompleteAPIKeys, len(c.CompleteURLs)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateKeyList ensures per-endpoint credentials stay aligned with the
+// positional URL list. An empty list means "use the shared/provider key".
+func validateKeyList(name string, keys []string, urlCount int) error {
+	if len(keys) == 0 || len(keys) == urlCount {
+		return nil
+	}
+	return fmt.Errorf("%s has %d entries but %d provider URLs are configured; use one key per URL (empty entries use the shared key)", name, len(keys), urlCount)
+}
+
+// validateProviderURL requires an absolute http(s) URL. The HTTP transport
+// cannot use other schemes, and rejecting them early gives a clearer error
+// than a runtime request failure.
+func validateProviderURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid provider URL %q: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("invalid provider URL %q: scheme must be http or https", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid provider URL %q: missing host", raw)
+	}
+	return nil
 }
 
 // env returns the value of env key k, or def if empty.
@@ -134,6 +197,21 @@ func splitCSV(s string) []string {
 		if v = strings.TrimSpace(v); v != "" {
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+// splitKeyList preserves empty positions so a per-endpoint key list can use
+// "key1,,key3" to mean "endpoint 2 uses the shared fallback". The split is
+// only used for secrets, never logged.
+func splitKeyList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, len(parts))
+	for i, v := range parts {
+		out[i] = strings.TrimSpace(v)
 	}
 	return out
 }

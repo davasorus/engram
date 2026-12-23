@@ -55,7 +55,44 @@ func runCLI(ctx context.Context, out io.Writer, args []string) int {
 		_, _ = fmt.Fprintf(out, "unknown command %q; run \"engram help\" for a list\n", args[0])
 		return 1
 	}
+	// Validate the effective server URL before any subcommand runs. The
+	// value may come from -server or ENGRAM_CLI_SERVER; both are operator
+	// input, and note contents are sent to it.
+	if args[0] != "help" && args[0] != "--help" && args[0] != "-h" {
+		if err := validateCLIServerArgs(args[1:]); err != nil {
+			_, _ = fmt.Fprintf(out, "error: %v\n", err)
+			return 2
+		}
+	}
 	return fn(ctx, out, args[1:])
+}
+
+// validateCLIServerArgs resolves -server (flag wins, then ENGRAM_CLI_SERVER,
+// then the localhost default) from raw subcommand args and verifies it is an
+// absolute http(s) URL. It mirrors the flag semantics closely enough to fail
+// fast; the subcommand still performs the real flag parse.
+func validateCLIServerArgs(args []string) error {
+	server := cliEnv("ENGRAM_CLI_SERVER", "http://localhost:8088")
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "-server" || a == "--server" {
+			if i+1 < len(args) {
+				server = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-server=") {
+			server = strings.TrimPrefix(a, "-server=")
+		} else if strings.HasPrefix(a, "--server=") {
+			server = strings.TrimPrefix(a, "--server=")
+		}
+	}
+	_, err := cliclient.NewChecked(server)
+	return err
 }
 
 // cliServerFlag adds the shared -server flag to a subcommand's FlagSet and
@@ -87,6 +124,20 @@ func cliPrintJSON(out io.Writer, v any) int {
 func cliFail(out io.Writer, err error) int {
 	_, _ = fmt.Fprintf(out, "error: %v\n", err)
 	return 1
+}
+
+// readCLIBody reads at most core.MaxBodyLen bytes from r and rejects larger
+// inputs, matching the server's note body limit instead of allowing an
+// unbounded local allocation.
+func readCLIBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, core.MaxBodyLen+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > core.MaxBodyLen {
+		return nil, fmt.Errorf("body exceeds %d bytes", core.MaxBodyLen)
+	}
+	return body, nil
 }
 
 func cliHealth(ctx context.Context, out io.Writer, args []string) int {
@@ -178,9 +229,14 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 	switch *bodyFile {
 	case "":
 	case "-":
-		body, err = io.ReadAll(os.Stdin)
+		body, err = readCLIBody(os.Stdin)
 	default:
-		body, err = os.ReadFile(*bodyFile)
+		var f *os.File
+		f, err = os.Open(*bodyFile)
+		if err == nil {
+			body, err = readCLIBody(f)
+			_ = f.Close()
+		}
 	}
 	if err != nil {
 		return cliFail(out, err)

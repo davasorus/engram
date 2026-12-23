@@ -20,6 +20,8 @@ engram needs a pgvector-enabled Postgres. This image does not bundle one.
   Optional authentication:
     ENGRAM_API_KEY       Bearer token shared by embedding and completion.
     ENGRAM_EMBED_API_KEY / ENGRAM_COMPLETE_API_KEY override that token.
+    ENGRAM_EMBED_API_KEYS / ENGRAM_COMPLETE_API_KEYS give positional
+                         per-endpoint overrides for fallback URL lists.
     ENGRAM_EMBED_DIMENSIONS requests a provider-side vector width.
 
   Kube deploy, no clone (secret is generated locally, never committed;

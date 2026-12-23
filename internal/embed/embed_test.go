@@ -297,6 +297,40 @@ func TestEmbed_APIKeyAndDimensions(t *testing.T) {
 	}
 }
 
+func TestEmbed_ResponseBodyBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1]}]}`))
+		_, _ = w.Write(make([]byte, maxResponseBytes))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Embed(context.Background(), "x")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized-response error, got %v", err)
+	}
+}
+
+func TestEmbed_ErrorResponseTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("A", maxErrorBytes*4)))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Embed(context.Background(), "x")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > maxErrorBytes+100 {
+		t.Fatalf("error text not truncated: %d bytes", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), strings.Repeat("A", maxErrorBytes+1)) {
+		t.Fatal("full provider error body leaked")
+	}
+}
+
 func TestEmbed_NoAPIKeyOrDimensionsByDefault(t *testing.T) {
 	var gotAuth string
 	var gotBody map[string]any
@@ -316,5 +350,51 @@ func TestEmbed_NoAPIKeyOrDimensionsByDefault(t *testing.T) {
 	}
 	if _, ok := gotBody["dimensions"]; ok {
 		t.Fatalf("dimensions present in request body: %v", gotBody["dimensions"])
+	}
+}
+
+func TestFallback_PerEndpointAPIKeys(t *testing.T) {
+	var primaryAuth, secondaryAuth string
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primary.Close()
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondaryAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[1]}]}`))
+	}))
+	defer secondary.Close()
+
+	c := NewWithFallback(
+		[]string{primary.URL, secondary.URL}, "m",
+		WithAPIKey("shared-key"),
+		WithAPIKeys([]string{"primary-key", "secondary-key"}),
+	)
+	if _, err := c.Embed(context.Background(), "x"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if primaryAuth != "Bearer primary-key" {
+		t.Errorf("primary Authorization = %q", primaryAuth)
+	}
+	if secondaryAuth != "Bearer secondary-key" {
+		t.Errorf("secondary Authorization = %q", secondaryAuth)
+	}
+}
+
+func TestEmbed_EmptyPerEndpointKeyUsesSharedKey(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1]}]}`))
+	}))
+	defer srv.Close()
+
+	c := NewWithFallback([]string{srv.URL}, "m", WithAPIKey("shared-key"), WithAPIKeys([]string{""}))
+	if _, err := c.Embed(context.Background(), "x"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if gotAuth != "Bearer shared-key" {
+		t.Fatalf("Authorization = %q, want shared fallback", gotAuth)
 	}
 }

@@ -8,8 +8,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -58,8 +60,20 @@ func (a *Adapter) enabled(name string) bool {
 func (a *Adapter) Server() *mcp.Server { return a.server }
 
 // HTTPHandler returns a streamable-HTTP handler serving this MCP server.
+//
+// Idle sessions expire so abandoned clients cannot accumulate forever. The
+// handler's built-in localhost protection stays on, and the handler is wrapped
+// with cross-origin protection so this adapter is safe even when mounted
+// outside the root CSRF wrapper. Non-browser MCP clients send neither
+// Sec-Fetch-Site nor Origin and are unaffected.
 func (a *Adapter) HTTPHandler() http.Handler {
-	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return a.server }, nil)
+	h := mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return a.server },
+		&mcp.StreamableHTTPOptions{
+			SessionTimeout: 30 * time.Minute,
+		},
+	)
+	return http.NewCrossOriginProtection().Handler(h)
 }
 
 // --- tool input types (the SDK derives JSON schemas from these) ------------
@@ -130,7 +144,7 @@ func (a *Adapter) registerTools() {
 				return errResult(err), nil, nil
 			}
 			if n == nil {
-				return errResult(fmt.Errorf("note %q not found", in.ID)), nil, nil
+				return errResult(fmt.Errorf("%w: note %q", core.ErrNotFound, in.ID)), nil, nil
 			}
 			return jsonResult(n), nil, nil
 		})
@@ -250,9 +264,29 @@ func jsonResult(v any) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}
 }
 
+// errResult maps engine failures to stable, caller-safe MCP error text.
+// Store/embedding errors are logged server-side only: returning raw
+// driver/connection text would disclose internals and encourage agents to
+// retry permanent failures. The code prefix lets clients distinguish input
+// errors from transient backend failures.
 func errResult(err error) *mcp.CallToolResult {
+	code := "internal"
+	msg := "internal error"
+	switch {
+	case core.IsInvalidInput(err):
+		code = "invalid_input"
+		msg = err.Error()
+	case core.IsNotFound(err):
+		code = "not_found"
+		msg = err.Error()
+	case core.IsNotConfigured(err):
+		code = "not_configured"
+		msg = err.Error()
+	default:
+		log.Printf("mcp tool error: %v", err)
+	}
 	return &mcp.CallToolResult{
 		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: "ERROR: " + err.Error()}},
+		Content: []mcp.Content{&mcp.TextContent{Text: "ERROR [" + code + "]: " + msg}},
 	}
 }

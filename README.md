@@ -84,9 +84,16 @@ Configure the agent's MCP client with an HTTP server at
 `mem_read`, `mem_write`, `mem_patch`, `mem_links`, `mem_list`, `mem_delete`,
 `mem_suggest_links`, `mem_summarize`, `mem_stats`.
 
-`mem_summarize` needs a chat-completion endpoint. Set `--complete-url` (or
-`ENGRAM_COMPLETE_URL`) and `--complete-model` to enable it. Without these
-flags, engram returns 501 for summary requests.
+`mem_summarize` needs a chat-completion endpoint. Set `ENGRAM_COMPLETE_URL` and
+`ENGRAM_COMPLETE_MODEL` to enable it. Without these values, engram returns 501
+for summary requests.
+
+Provider credentials are optional. `ENGRAM_API_KEY` is the shared Bearer token;
+`ENGRAM_EMBED_API_KEY` and `ENGRAM_COMPLETE_API_KEY` override it per provider.
+For fallback endpoint lists with different credentials, set
+`ENGRAM_EMBED_API_KEYS` or `ENGRAM_COMPLETE_API_KEYS` as a comma-separated
+positional list aligned with the URL list. An empty entry uses the
+shared/provider key for that endpoint.
 
 ## Interfaces
 

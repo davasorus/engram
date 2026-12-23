@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,7 +27,11 @@ type API struct {
 
 func New(eng *core.Engine) *API { return &API{eng: eng} }
 
-// Routes returns a mux with the REST endpoints mounted under /api/.
+// Routes returns a mux with the REST endpoints mounted under /api/. Note
+// IDs may be project-scoped ("project/slug"); callers must URL-escape the
+// slash (for example "project%2Fslug"). Go's ServeMux decodes the escaped
+// slash into the single {id} path value, so a raw "/project/slug" path
+// does not match these routes.
 func (a *API) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/search", a.search)
@@ -46,7 +52,8 @@ func (a *API) Routes() *http.ServeMux {
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	n, err := a.eng.Count(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(r, err)
+		writeErr(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "notes": n})
@@ -63,7 +70,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	hits, err := a.eng.Search(r.Context(), project, q, limit, kind)
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, hits)
@@ -75,7 +82,7 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	ns, err := a.eng.List(r.Context(), project, limit, offset)
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, ns)
@@ -89,16 +96,33 @@ type writeBody struct {
 	Tags    []string `json:"tags"`
 }
 
-func (a *API) write(w http.ResponseWriter, r *http.Request) {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Reject trailing data: a valid object followed by junk is a client bug
+	// and silently accepting it hides protocol mismatches.
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *API) write(w http.ResponseWriter, r *http.Request) {
 	var b writeBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := decodeJSONBody(w, r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
 	n, err := a.eng.Write(r.Context(), core.WriteInput{ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body, Tags: b.Tags})
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, n)
@@ -107,7 +131,7 @@ func (a *API) write(w http.ResponseWriter, r *http.Request) {
 func (a *API) get(w http.ResponseWriter, r *http.Request) {
 	n, err := a.eng.Read(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	if n == nil {
@@ -123,15 +147,14 @@ type patchBody struct {
 }
 
 func (a *API) patch(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var b patchBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := decodeJSONBody(w, r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
 	n, err := a.eng.Patch(r.Context(), r.PathValue("id"), b.OldStr, b.NewStr)
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, n)
@@ -139,7 +162,7 @@ func (a *API) patch(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) delete(w http.ResponseWriter, r *http.Request) {
 	if err := a.eng.Delete(r.Context(), r.PathValue("id")); err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": r.PathValue("id")})
@@ -148,7 +171,7 @@ func (a *API) delete(w http.ResponseWriter, r *http.Request) {
 func (a *API) links(w http.ResponseWriter, r *http.Request) {
 	bl, err := a.eng.Backlinks(r.Context(), r.PathValue("id"), "")
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, bl)
@@ -158,7 +181,7 @@ func (a *API) suggestions(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	hits, err := a.eng.SuggestLinks(r.Context(), r.PathValue("id"), limit)
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, hits)
@@ -167,7 +190,7 @@ func (a *API) suggestions(w http.ResponseWriter, r *http.Request) {
 func (a *API) summary(w http.ResponseWriter, r *http.Request) {
 	s, err := a.eng.Summarize(r.Context(), r.PathValue("id"))
 	if err != nil {
-		writeEngErr(w, err)
+		writeEngErr(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"summary": s})
@@ -176,7 +199,8 @@ func (a *API) summary(w http.ResponseWriter, r *http.Request) {
 func (a *API) stats(w http.ResponseWriter, r *http.Request) {
 	st, err := a.eng.Stats(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(r, err)
+		writeErr(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -186,7 +210,8 @@ func (a *API) reembed(w http.ResponseWriter, r *http.Request) {
 	full := r.URL.Query().Get("full") == "1" || r.URL.Query().Get("full") == "true"
 	n, err := a.eng.Reembed(r.Context(), full)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(r, err)
+		writeErr(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"reembedded": n})
@@ -207,9 +232,10 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 }
 
 // writeEngErr maps a core.Engine error to the correct HTTP status: 400 for
-// bad input, 404 for a missing note, 500 for everything else (store or
-// embedding failures).
-func writeEngErr(w http.ResponseWriter, err error) {
+// bad input, 404 for a missing note, 501 for unavailable features, and 500 for
+// everything else (store or embedding failures). Unexpected failures are
+// logged with request context; clients receive only a generic message.
+func writeEngErr(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case core.IsInvalidInput(err):
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -218,8 +244,15 @@ func writeEngErr(w http.ResponseWriter, err error) {
 	case core.IsNotConfigured(err):
 		writeErr(w, http.StatusNotImplemented, err.Error())
 	default:
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(r, err)
+		writeErr(w, http.StatusInternalServerError, "internal server error")
 	}
+}
+
+// writeInternalError logs unexpected backend failures without exposing
+// driver, SQL, host, or credential details to API clients.
+func writeInternalError(r *http.Request, err error) {
+	log.Printf("rest: %s %s: %v", r.Method, r.URL.EscapedPath(), err)
 }
 
 // errBodyTooLarge is the sentinel error for request bodies that exceed

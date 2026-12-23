@@ -123,13 +123,6 @@ func (p *Postgres) Close() error { p.pool.Close(); return nil }
 // --- Store implementation ---------------------------------------------------
 
 func (p *Postgres) Upsert(ctx context.Context, n core.Note) error {
-	if n.Created.IsZero() {
-		n.Created = time.Now().UTC()
-	}
-	n.Updated = time.Now().UTC()
-	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
-	tags, _ := json.Marshal(orEmptySlice(n.Tags))
-
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -138,24 +131,23 @@ func (p *Postgres) Upsert(ctx context.Context, n core.Note) error {
 		_ = tx.Rollback(ctx)
 	}()
 
-	return p.upsertTx(tx, ctx, n, fm, tags)
+	if err := p.upsert(ctx, tx, n); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
+// UpsertTx applies an upsert using the caller's transaction. The caller owns
+// the transaction lifecycle: UpsertTx must not commit or roll it back.
 func (p *Postgres) UpsertTx(ctx context.Context, tx core.Tx, n core.Note) error {
-	if n.Created.IsZero() {
-		n.Created = time.Now().UTC()
+	if tx == nil {
+		return fmt.Errorf("UpsertTx requires a non-nil transaction")
 	}
-	n.Updated = time.Now().UTC()
-	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
-	tags, _ := json.Marshal(orEmptySlice(n.Tags))
-
-	// Cast back to pgx.Tx for internal use. This is safe because BeginTx
-	// only returns pgTx (which embeds pgx.Tx) or nil.
-	var pgTxTx pgx.Tx
-	if tx != nil {
-		pgTxTx = tx.(*pgTx).Tx
+	pgxTx, ok := tx.(*pgTx)
+	if !ok {
+		return fmt.Errorf("unsupported transaction type %T", tx)
 	}
-	return p.upsertTx(pgTxTx, ctx, n, fm, tags)
+	return p.upsert(ctx, pgxTx.Tx, n)
 }
 
 func (p *Postgres) BeginTx(ctx context.Context) (core.Tx, error) {
@@ -176,10 +168,17 @@ func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) error {
 	return err
 }
 
-// upsertTx is the shared transactional upsert logic used by both Upsert and
-// UpsertTx. Upsert creates its own transaction; UpsertTx receives one from
-// the caller (e.g. reembedAll) so multiple upserts can commit together.
-func (p *Postgres) upsertTx(tx pgx.Tx, ctx context.Context, n core.Note, fm, tags []byte) error {
+// upsert runs the shared transactional upsert logic. Callers are responsible
+// for committing (or rolling back) the transaction, which lets UpsertTx batch
+// many writes into one atomic commit.
+func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	if n.Created.IsZero() {
+		n.Created = time.Now().UTC()
+	}
+	n.Updated = time.Now().UTC()
+	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
+	tags, _ := json.Marshal(orEmptySlice(n.Tags))
+
 	var emb any
 	if len(n.Vector) > 0 {
 		emb = pgvector.NewVector(n.Vector)
@@ -189,7 +188,7 @@ INSERT INTO notes (id,project,title,body,frontmatter,tags,content_hash,embedding
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 ON CONFLICT (id) DO UPDATE SET
   project=EXCLUDED.project, title=EXCLUDED.title, body=EXCLUDED.body, frontmatter=EXCLUDED.frontmatter,
-  tags=EXCLUDED.tags, content_hash=EXCLUDED.content_hash, embedding=EXCLUDED.embedding,
+  tags=EXCLUDED.tags, content_hash=EXCLUDED.content_hash, embedding=COALESCE(EXCLUDED.embedding, notes.embedding),
   updated=EXCLUDED.updated`,
 		n.ID, n.Project, n.Title, n.Body, string(fm), string(tags), n.ContentHash, emb,
 		n.Created, n.Updated)
@@ -211,7 +210,7 @@ ON CONFLICT (id) DO UPDATE SET
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
@@ -476,13 +475,16 @@ LIMIT $2`, q, limit)
 	return p.scanMany(rows)
 }
 
-func (p *Postgres) Backlinks(ctx context.Context, idOrTitle, _ string) ([]core.Backlink, error) {
+func (p *Postgres) Backlinks(ctx context.Context, idOrTitle, titleHint string) ([]core.Backlink, error) {
 	key := strings.ToLower(strings.TrimSpace(idOrTitle))
+	hint := strings.ToLower(strings.TrimSpace(titleHint))
 	rows, err := p.pool.Query(ctx, `
-SELECT n.id, n.title FROM links l
+SELECT DISTINCT n.id, n.title FROM links l
 JOIN notes n ON n.id = l.src
-WHERE l.dst = $1 OR l.dst = (SELECT lower(title) FROM notes WHERE id=$2)
-ORDER BY n.title`, key, idOrTitle)
+WHERE l.dst = $1
+   OR (l.dst = (SELECT lower(title) FROM notes WHERE id=$2 LIMIT 1))
+   OR ($3 <> '' AND l.dst = $3)
+ORDER BY n.title`, key, idOrTitle, hint)
 	if err != nil {
 		return nil, err
 	}
