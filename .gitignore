@@ -12,3 +12,6 @@ node_modules/
 *.bak
 # test output files
 *.out
+# release workflow scratch files; GoReleaser refuses a dirty tree
+/release-plan.json
+/release-notes.md
