@@ -9,8 +9,6 @@
 package mdmodel
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
 	"regexp"
 	"strings"
@@ -20,12 +18,17 @@ import (
 
 // Document is a parsed markdown note.
 type Document struct {
-	// Frontmatter is the parsed YAML frontmatter (nil if none). Order is not
-	// preserved on re-serialize; use SetMeta/GetMeta for field access.
+	// Frontmatter is the parsed YAML frontmatter (nil if none or if the
+	// frontmatter is not valid YAML). Order is not preserved on re-serialize;
+	// use SetMeta/GetMeta for field access.
 	Frontmatter map[string]any
-	hadFM       bool
-	rawFM       string // original frontmatter text, verbatim
-	fmDirty     bool   // set when frontmatter is modified (forces re-marshal)
+	// Err reports a parse problem that does not prevent the document from
+	// round-tripping. Currently it is set when the leading frontmatter block
+	// is not valid YAML; the raw block is preserved and String() is lossless.
+	Err     error
+	hadFM   bool
+	rawFM   string // original frontmatter block, verbatim, including delimiters
+	fmDirty bool   // set when frontmatter is modified (forces re-marshal)
 	// Preamble is any content between frontmatter and the first heading
 	// (kept verbatim).
 	Preamble string
@@ -43,31 +46,45 @@ type Section struct {
 	Level   int
 	Heading string
 	Body    string // raw text under the heading (excludes the heading line)
+
+	// rawHeading is the original heading line, including its line ending.
+	// It is kept so an unmodified parse round-trips closing ATX markers,
+	// trailing spaces, and CRLF line endings exactly.
+	rawHeading string
 }
 
-var atxRe = regexp.MustCompile(`^(#{1,6})\s+(.*?)\s*#*\s*$`)
+var atxRe = regexp.MustCompile(`^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$`)
 
 // Parse splits raw markdown into frontmatter + preamble + flat sections.
+// It never discards input: malformed or oversized lines are kept verbatim and
+// reported through Document.Err where relevant.
 func Parse(raw string) *Document {
 	d := &Document{}
 
 	body := raw
-	// Frontmatter: leading --- ... --- block.
-	if strings.HasPrefix(raw, "---\n") || strings.HasPrefix(raw, "---\r\n") {
-		if end := findFMEnd(raw); end.after > 0 {
-			fmText := raw[4:end.start]
-			var m map[string]any
-			if err := yaml.Unmarshal([]byte(fmText), &m); err == nil {
-				d.Frontmatter = m
-				d.hadFM = true
-				d.rawFM = fmText
+	lines := splitLines(raw)
+	// Frontmatter: leading --- ... --- block. The opening and closing
+	// delimiters are recognized by their line content, independent of whether
+	// the file uses LF or CRLF and whether the final line has a newline.
+	if len(lines) > 0 && lineText(lines[0]) == "---" {
+		for i := 1; i < len(lines); i++ {
+			if lineText(lines[i]) != "---" {
+				continue
 			}
-			body = raw[end.after:]
+			fmText := strings.Join(lines[1:i], "")
+			d.hadFM = true
+			d.rawFM = strings.Join(lines[:i+1], "")
+			body = strings.Join(lines[i+1:], "")
+			var m map[string]any
+			if err := yaml.Unmarshal([]byte(fmText), &m); err != nil {
+				d.Err = fmt.Errorf("parse frontmatter: %w", err)
+			} else {
+				d.Frontmatter = m
+			}
+			break
 		}
 	}
 
-	sc := bufio.NewScanner(strings.NewReader(body))
-	sc.Buffer(make([]byte, 0, 1024*1024), 8*1024*1024)
 	var cur *Section
 	var pre strings.Builder
 	var bodyBuf strings.Builder
@@ -79,8 +96,8 @@ func Parse(raw string) *Document {
 			bodyBuf.Reset()
 		}
 	}
-	for sc.Scan() {
-		line := sc.Text()
+	for _, rawLine := range splitLines(body) {
+		line := lineText(rawLine)
 		// Track fenced code blocks so a line inside one that merely looks
 		// like an ATX heading (e.g. a "# comment" in a code sample) is never
 		// mistaken for a real heading. A fence opens or closes on a line
@@ -95,21 +112,46 @@ func Parse(raw string) *Document {
 		if fence == "" {
 			if m := atxRe.FindStringSubmatch(line); m != nil {
 				flush()
-				cur = &Section{Level: len(m[1]), Heading: m[2]}
+				cur = &Section{Level: len(m[1]), Heading: m[2], rawHeading: rawLine}
 				continue
 			}
 		}
 		if cur == nil {
-			pre.WriteString(line)
-			pre.WriteByte('\n')
+			pre.WriteString(rawLine)
 		} else {
-			bodyBuf.WriteString(line)
-			bodyBuf.WriteByte('\n')
+			bodyBuf.WriteString(rawLine)
 		}
 	}
 	flush()
 	d.Preamble = pre.String()
 	return d
+}
+
+// splitLines splits s into lines while preserving every byte, including each
+// line's original LF or CRLF ending. A final line without a newline is returned
+// as-is; an empty input returns no lines.
+func splitLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var lines []string
+	for len(s) > 0 {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			lines = append(lines, s[:i+1])
+			s = s[i+1:]
+			continue
+		}
+		lines = append(lines, s)
+		break
+	}
+	return lines
+}
+
+// lineText removes only the line ending, leaving all other bytes (including
+// a trailing carriage return that is not part of a CRLF) untouched.
+func lineText(line string) string {
+	line = strings.TrimSuffix(line, "\n")
+	return strings.TrimSuffix(line, "\r")
 }
 
 // fenceOpen reports the fence marker (the run of ` or ~ characters, 3+) if
@@ -149,51 +191,28 @@ func fenceCloses(line, marker string) bool {
 	return true
 }
 
-type fmRange struct{ start, after int }
-
-// findFMEnd locates the closing --- of a leading frontmatter block.
-func findFMEnd(raw string) fmRange {
-	// scan lines after the opening ---
-	idx := strings.Index(raw, "\n") // end of opening ---
-	if idx < 0 {
-		return fmRange{}
-	}
-	rest := raw[idx+1:]
-	off := idx + 1
-	sc := bufio.NewScanner(strings.NewReader(rest))
-	pos := off
-	for sc.Scan() {
-		line := sc.Text()
-		lineLen := len(line) + 1 // + newline
-		if strings.TrimRight(line, "\r") == "---" {
-			// start = offset of the closing '---' line; after = just past it.
-			return fmRange{start: pos, after: pos + lineLen}
-		}
-		pos += lineLen
-	}
-	return fmRange{}
-}
-
 // String re-serializes the document. For an unmodified parse this reproduces
-// the original input.
+// the original input byte-for-byte.
 func (d *Document) String() string {
 	var b strings.Builder
-	if d.hadFM || len(d.Frontmatter) > 0 {
+	if d.rawFM != "" && !d.fmDirty {
+		b.WriteString(d.rawFM)
+	} else if d.hadFM || len(d.Frontmatter) > 0 {
 		b.WriteString("---\n")
-		if d.fmDirty || d.rawFM == "" {
-			out, _ := yaml.Marshal(d.Frontmatter)
-			b.Write(out)
-		} else {
-			b.WriteString(d.rawFM)
-		}
+		out, _ := yaml.Marshal(d.Frontmatter)
+		b.Write(out)
 		b.WriteString("---\n")
 	}
 	b.WriteString(d.Preamble)
 	for _, s := range d.Sections {
-		b.WriteString(strings.Repeat("#", s.Level))
-		b.WriteByte(' ')
-		b.WriteString(s.Heading)
-		b.WriteByte('\n')
+		if s.rawHeading != "" {
+			b.WriteString(s.rawHeading)
+		} else {
+			b.WriteString(strings.Repeat("#", s.Level))
+			b.WriteByte(' ')
+			b.WriteString(s.Heading)
+			b.WriteByte('\n')
+		}
 		b.WriteString(s.Body)
 	}
 	return b.String()
@@ -327,5 +346,3 @@ func toStringSlice(v any) []string {
 	}
 	return nil
 }
-
-var _ = bytes.MinRead // keep bytes imported for potential future use

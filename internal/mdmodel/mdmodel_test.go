@@ -25,7 +25,61 @@ func TestRoundTripLossless(t *testing.T) {
 	}
 }
 
-// TestFencedCodeHidesHeadingLookalikes guards against a real bug: an ATX
+func TestRoundTripEdgeCases(t *testing.T) {
+	cases := []string{
+		"---\ntitle: x\n---",
+		"---\r\ntitle: x\r\n---\r\n\r\n# Heading\r\nbody\r\n",
+		"# Heading ##\nbody without final newline",
+		"# Heading\n",
+		"",
+		"---\ninvalid: [yaml\n---\nbody\n",
+	}
+	for i, in := range cases {
+		d := Parse(in)
+		if out := d.String(); out != in {
+			t.Errorf("case %d not lossless:\n--- IN ---\n%q\n--- OUT ---\n%q", i, in, out)
+		}
+	}
+}
+
+func TestParseFrontmatterClosingDelimiterAtEOF(t *testing.T) {
+	d := Parse("---\ntitle: x\n---")
+	if !d.hadFM {
+		t.Fatal("expected frontmatter to be recognized")
+	}
+	if got := d.Frontmatter["title"]; got != "x" {
+		t.Fatalf("title = %v, want x", got)
+	}
+}
+
+func TestParseOversizedLinePreserved(t *testing.T) {
+	long := strings.Repeat("x", 9*1024*1024)
+	d := Parse(long)
+	if d.String() != long {
+		t.Fatal("oversized line was truncated")
+	}
+}
+
+func TestInvalidFrontmatterReportsErrorAndRoundTrips(t *testing.T) {
+	in := "---\ninvalid: [yaml\n---\nbody\n"
+	d := Parse(in)
+	if d.Err == nil {
+		t.Fatal("expected invalid frontmatter error")
+	}
+	if d.String() != in {
+		t.Fatal("invalid frontmatter was not preserved")
+	}
+}
+
+func TestNewSectionGetsRawHeadingOnSerialize(t *testing.T) {
+	d := Parse("# Doc\n")
+	d.AppendToSection("New", "body", 2)
+	out := d.String()
+	if !strings.Contains(out, "## New\n") {
+		t.Fatalf("new section missing heading:\n%s", out)
+	}
+}
+
 // heading-shaped line (e.g. "# comment") inside a fenced code block must
 // stay part of that code section's body, not split off into its own
 // section. Both ``` and ~~~ fences are checked.

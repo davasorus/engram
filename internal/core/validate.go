@@ -101,6 +101,9 @@ func validateID(id string) error {
 
 // validateWriteInput checks a WriteInput before it reaches the store.
 func validateWriteInput(in WriteInput) error {
+	if in.Project != "" && len([]rune(in.Project)) >= MaxIDLen {
+		return invalidf("project exceeds %d characters", MaxIDLen-1)
+	}
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		return invalidf("title is required")
