@@ -124,6 +124,40 @@ func TestComplete_APIKey(t *testing.T) {
 	}
 }
 
+func TestComplete_ResponseBodyBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		_, _ = w.Write(make([]byte, maxResponseBytes))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Complete(context.Background(), "x")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized-response error, got %v", err)
+	}
+}
+
+func TestComplete_ErrorResponseTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("B", maxErrorBytes*4)))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Complete(context.Background(), "x")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > maxErrorBytes+100 {
+		t.Fatalf("error text not truncated: %d bytes", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), strings.Repeat("B", maxErrorBytes+1)) {
+		t.Fatal("full provider error body leaked")
+	}
+}
+
 func TestComplete_NoAPIKeyByDefault(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/davasorus/engram/internal/httpx"
 	"io"
 	"net/http"
 	"strings"
@@ -34,6 +35,35 @@ type Client struct {
 
 // Option configures optional client behavior.
 type Option func(*Client)
+
+const (
+	// maxResponseBytes bounds successful provider responses.
+	maxResponseBytes = 4 << 20 // 4 MiB
+	// maxErrorBytes caps provider error text carried into logs/API errors.
+	maxErrorBytes = 512
+)
+
+// readBounded reads at most maxResponseBytes from a provider response.
+func readBounded(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, fmt.Errorf("provider response exceeds %d bytes", maxResponseBytes)
+	}
+	return raw, nil
+}
+
+// errorSnippet bounds untrusted provider error text before it reaches logs or
+// API error responses.
+func errorSnippet(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > maxErrorBytes {
+		s = s[:maxErrorBytes] + "…"
+	}
+	return s
+}
 
 // WithAPIKey sets a Bearer token for providers that require authentication.
 // An empty token leaves requests unauthenticated.
@@ -65,7 +95,7 @@ func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
 	c := &Client{
 		baseURLs: cleaned,
 		model:    model,
-		http:     &http.Client{Timeout: 120 * time.Second},
+		http:     httpx.NewProviderClient(120 * time.Second),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -145,9 +175,12 @@ func (c *Client) completeOne(ctx context.Context, baseURL, prompt string) (strin
 		return "", fmt.Errorf("completion request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readBounded(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("read completion response: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("completion HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", fmt.Errorf("completion HTTP %d: %s", resp.StatusCode, errorSnippet(raw))
 	}
 	var cr chatResp
 	if err := json.Unmarshal(raw, &cr); err != nil {

@@ -5,6 +5,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestEnv(t *testing.T) {
@@ -420,9 +422,36 @@ func TestResolveDSNWithSpecialChars(t *testing.T) {
 	}()
 
 	got := resolveDSN()
-	// QueryEscape should encode @ as %40 and : as %3A
+	// Userinfo must be percent-encoded, not query-escaped.
 	if got != "postgres://user%40domain:p%40ss%3Aw0rd@localhost:5432/engram?sslmode=disable" {
 		t.Errorf("resolveDSN() = %q; want postgres://user%%40domain:p%%40ss%%3Aw0rd@localhost:5432/engram?sslmode=disable", got)
+	}
+}
+
+func TestResolveDSN_RoundTripsArbitraryCredentials(t *testing.T) {
+	// QueryEscape encodes space as '+', which is a literal plus in URL
+	// userinfo. Build the DSN through net/url so credentials round-trip.
+	cases := []struct{ user, pass string }{
+		{"user", "p ss"},
+		{"user", "p+ss"},
+		{"user@domain", "p@ss:w0rd"},
+		{"u/s?r#x%y", "p/a?t#h%20"},
+	}
+	for _, tc := range cases {
+		t.Setenv("ENGRAM_DB_USER", tc.user)
+		t.Setenv("ENGRAM_DB_PASSWORD", tc.pass)
+		dsn := resolveDSN()
+		cfg, err := pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatalf("ParseConfig(%q): %v", dsn, err)
+		}
+		if cfg.User != tc.user || cfg.Password != tc.pass {
+			t.Errorf("round-trip for user=%q pass=%q via %q gave user=%q pass=%q",
+				tc.user, tc.pass, dsn, cfg.User, cfg.Password)
+		}
+		if cfg.Host != "localhost" || cfg.Database != "engram" {
+			t.Errorf("host/db corrupted in %q: host=%q db=%q", dsn, cfg.Host, cfg.Database)
+		}
 	}
 }
 

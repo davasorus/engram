@@ -297,6 +297,40 @@ func TestEmbed_APIKeyAndDimensions(t *testing.T) {
 	}
 }
 
+func TestEmbed_ResponseBodyBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1]}]}`))
+		_, _ = w.Write(make([]byte, maxResponseBytes))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Embed(context.Background(), "x")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized-response error, got %v", err)
+	}
+}
+
+func TestEmbed_ErrorResponseTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("A", maxErrorBytes*4)))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "m")
+	_, err := c.Embed(context.Background(), "x")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > maxErrorBytes+100 {
+		t.Fatalf("error text not truncated: %d bytes", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), strings.Repeat("A", maxErrorBytes+1)) {
+		t.Fatal("full provider error body leaked")
+	}
+}
+
 func TestEmbed_NoAPIKeyOrDimensionsByDefault(t *testing.T) {
 	var gotAuth string
 	var gotBody map[string]any

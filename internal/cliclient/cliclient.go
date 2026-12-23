@@ -36,6 +36,23 @@ func New(baseURL string) *Client {
 	}
 }
 
+// NewChecked is New with validation that baseURL is an absolute http(s) URL.
+// It exists so CLI/operator-provided server values fail fast rather than
+// surfacing as an opaque transport error on the first request.
+func NewChecked(baseURL string) (*Client, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid server URL %q: %w", baseURL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("invalid server URL %q: scheme must be http or https", baseURL)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("invalid server URL %q: missing host", baseURL)
+	}
+	return New(u.String()), nil
+}
+
 // WithTimeout returns a copy of the client with a custom HTTP timeout.
 // Use it for long-running operations like Reembed that may exceed the
 // default 30-second timeout.
@@ -50,6 +67,13 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 type apiError struct {
 	Error string `json:"error"`
 }
+
+const (
+	// maxResponseBytes bounds REST response bodies read by the CLI.
+	maxResponseBytes = 4 << 20 // 4 MiB
+	// maxErrorBytes caps server error text carried into CLI errors.
+	maxErrorBytes = 512
+)
 
 // do sends a request and decodes a JSON response into out (if non-nil). A
 // non-2xx status is turned into a Go error carrying the server's message.
@@ -67,16 +91,19 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ou
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
+	}
+	if len(raw) > maxResponseBytes {
+		return fmt.Errorf("response exceeds %d bytes", maxResponseBytes)
 	}
 	if resp.StatusCode >= 300 {
 		var ae apiError
 		if json.Unmarshal(raw, &ae) == nil && ae.Error != "" {
-			return fmt.Errorf("%s: %s", resp.Status, ae.Error)
+			return fmt.Errorf("%s: %s", resp.Status, truncate(ae.Error, maxErrorBytes))
 		}
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("%s: %s", resp.Status, truncate(strings.TrimSpace(string(raw)), maxErrorBytes))
 	}
 	if out == nil {
 		return nil
@@ -85,6 +112,13 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ou
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
 }
 
 // Health calls GET /api/health.
