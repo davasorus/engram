@@ -141,7 +141,9 @@ edges. The store computes backlinks by reverse lookup.
   `mem_suggest_links`, `mem_summarize`, `mem_stats`.
 - **REST**: `GET/POST/PATCH/DELETE /api/notes`, `GET /api/search`,
   `GET /api/notes/{id}/links`, `GET /api/notes/{id}/suggestions`,
-  `GET /api/notes/{id}/summary`, `POST /api/reembed`, `GET /api/stats`.
+  `GET /api/notes/{id}/summary`, `POST /api/reembed`, `GET /api/stats`,
+  `GET /api/health`. Health reports `missing_vectors`; `?probe=1` adds
+  `embedder: "ok"` or `"down"`.
   Project-scoped IDs are `project/slug`, so REST path parameters must be
   URL-encoded (e.g. `/api/notes/my-project%2Fmy-note`); the CLI escapes IDs
   and the web UI uses multi-segment `/note/{id...}` routes.
