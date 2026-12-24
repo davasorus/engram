@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strings"
@@ -60,6 +61,11 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	}
 	hash := hashBody(in.Body)
 
+	frontmatter, tags, warnings, err := resolveMetadata(in)
+	if err != nil {
+		return nil, err
+	}
+
 	// Reuse the existing vector when the embedding input is unchanged. The
 	// hash covers the body and the title check covers title-only edits; this
 	// avoids a needless embed round-trip on metadata-only edits.
@@ -70,14 +76,22 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	}
 	// The embedding input includes the title, so a title-only edit must not
 	// reuse the old vector even though the body hash is unchanged.
-	if existing != nil && existing.Title == in.Title && existing.ContentHash == hash && len(existing.Vector) > 0 {
+	contentUnchanged := existing != nil && existing.Title == in.Title &&
+		existing.ContentHash == hash && len(existing.Vector) > 0
+	if contentUnchanged {
 		vector = existing.Vector
 	} else {
 		v, err := e.embedder.Embed(ctx, embedText(in.Title, in.Body))
 		if err != nil {
-			return nil, fmt.Errorf("embed: %w", err)
+			// Degraded write: the note body is still the source of truth, so
+			// persist it with no vector and let keyword search/backlinks keep
+			// working. A later reembed backfills the missing vector. Passing
+			// nil also invalidates any old vector: leaving it in place would
+			// make semantic search return stale content as if it were current.
+			log.Printf("core: embed %q: %v; saving without vector", id, err)
+		} else {
+			vector = v
 		}
-		vector = v
 	}
 
 	n := Note{
@@ -85,8 +99,8 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		Project:     in.Project,
 		Title:       in.Title,
 		Body:        in.Body,
-		Frontmatter: in.Frontmatter,
-		Tags:        in.Tags,
+		Frontmatter: frontmatter,
+		Tags:        tags,
 		Links:       parseLinks(in.Body),
 		ContentHash: hash,
 		Vector:      vector,
@@ -99,7 +113,14 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	if err := e.store.Upsert(ctx, n); err != nil {
 		return nil, err
 	}
-	return e.store.Get(ctx, id)
+	saved, err := e.store.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if saved != nil {
+		saved.Warnings = warnings
+	}
+	return saved, nil
 }
 
 // Patch replaces the first exact occurrence of oldStr with newStr in a note's
@@ -131,9 +152,30 @@ func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, e
 		return nil, invalidf("old_str appears %d times in note %q; make it unique", count, id)
 	}
 	newBody := strings.Replace(n.Body, oldStr, newStr, 1)
+
+	// Body edits must make the new body authoritative. Passing the note's
+	// persisted frontmatter back as explicit metadata would resurrect keys
+	// the edit just removed. Preserve only metadata that was not derivable
+	// from the old body; when the old body declared tags, let the new body
+	// determine them rather than carrying the old derived tags forward.
+	var discarded []string
+	oldBodyFM, oldBodyOK := parseBodyFrontmatter(n.Body, &discarded)
+	frontmatter := n.Frontmatter
+	tags := n.Tags
+	if oldBodyOK && len(oldBodyFM) > 0 {
+		frontmatter = make(map[string]any, len(n.Frontmatter))
+		for k, v := range n.Frontmatter {
+			if _, fromBody := oldBodyFM[k]; !fromBody {
+				frontmatter[k] = v
+			}
+		}
+		if _, fromBody := oldBodyFM["tags"]; fromBody {
+			tags = nil
+		}
+	}
 	return e.Write(ctx, WriteInput{
 		ID: n.ID, Project: n.Project, Title: n.Title, Body: newBody,
-		Frontmatter: n.Frontmatter, Tags: n.Tags,
+		Frontmatter: frontmatter, Tags: tags,
 	})
 }
 
@@ -177,6 +219,31 @@ func (e *Engine) Backlinks(ctx context.Context, idOrTitle, title string) ([]Back
 // REST /api/stats endpoint, the mem_stats MCP tool, the CLI, and the web UI.
 func (e *Engine) Stats(ctx context.Context) (Stats, error) {
 	return e.store.Stats(ctx)
+}
+
+// Health reports store reachability and vector backlog. With probe enabled,
+// it also checks the embedding provider so operators can distinguish a
+// provider outage from a storage outage. A probe failure does not make the
+// store itself unhealthy.
+func (e *Engine) Health(ctx context.Context, probe bool) (Health, error) {
+	count, err := e.store.Count(ctx)
+	if err != nil {
+		return Health{}, err
+	}
+	stats, err := e.store.Stats(ctx)
+	if err != nil {
+		return Health{}, err
+	}
+	h := Health{Notes: count, MissingVector: stats.NotesMissingVector}
+	if probe {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		h.Embedder = "ok"
+		if _, err := e.embedder.Embed(probeCtx, "health"); err != nil {
+			h.Embedder = "down"
+		}
+	}
+	return h, nil
 }
 
 // Search runs semantic search by default. When kind=="keyword", it runs

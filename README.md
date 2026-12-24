@@ -107,7 +107,9 @@ shared/provider key for that endpoint.
 - **REST** — `GET /api/search?q=&kind=semantic|keyword|hybrid`, `GET|POST /api/notes`,
   `GET|PATCH|DELETE /api/notes/{id}`, `GET /api/notes/{id}/links`,
   `GET /api/notes/{id}/suggestions`, `GET /api/notes/{id}/summary`,
-  `POST /api/reembed`, `GET /api/stats`, `GET /api/health`.
+  `POST /api/reembed`, `GET /api/stats`, `GET /api/health`. The
+  health response includes `missing_vectors`; add `?probe=1` to also check
+  the embedding provider (reported as `embedder: "ok"` or `"down"`).
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.
@@ -134,6 +136,53 @@ shared/provider key for that endpoint.
 
   Run `engram help` for the full command list. Every subcommand accepts
   `-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
+
+### Frontmatter and structured metadata
+
+A note's body may start with a YAML frontmatter block. engram stores the body
+byte-for-byte and also exposes parsed metadata in the `frontmatter` JSON
+field. REST and MCP writes can additionally supply a `frontmatter` object;
+body YAML wins when both define the same key.
+
+```markdown
+---
+type: decision
+tags: [postgres, operations]
+---
+
+# Migration decision
+```
+
+Tag precedence is deliberate:
+
+1. Body frontmatter `tags`.
+2. First-class `tags` supplied by the API, MCP tool, or CLI.
+3. Tags inside the explicit `frontmatter` object.
+
+The effective tags are mirrored into `frontmatter.tags`, and a caller's title
+remains the display title even if the body has a `title` metadata key. Invalid
+body YAML does not fail the write: the body is preserved and the response
+contains a `warnings` array. Warnings are response-only and are not persisted.
+
+REST accepts the metadata object directly:
+
+```json
+{
+  "title": "Migration decision",
+  "body": "---\ntype: decision\n---\n...",
+  "frontmatter": {"owner": "agent"},
+  "tags": ["postgres"]
+}
+```
+
+The CLI mirrors the same field:
+
+```bash
+engram write -title "Migration decision" -frontmatter '{"owner":"agent"}' -body-file decision.md
+```
+
+The web editor exposes the explicit metadata object as JSON. YAML frontmatter
+that belongs to the note itself remains in the markdown body.
 
 ## Dependencies
 

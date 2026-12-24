@@ -100,6 +100,13 @@ func TestPostgresUpsertGetDelete(t *testing.T) {
 
 	n := core.Note{
 		ID: "sql-ag", Title: "SQL AG", Body: "configure an [[availability group]]",
+		Frontmatter: map[string]any{
+			"type":  "runbook",
+			"owner": "dba",
+			"nested": map[string]any{
+				"reviewed": true,
+			},
+		},
 		Tags: []string{"sql"}, Links: []string{"availability group"},
 		Vector: []float32{1, 0, 0, 0}, ContentHash: "h1",
 	}
@@ -116,11 +123,78 @@ func TestPostgresUpsertGetDelete(t *testing.T) {
 	if len(got.Tags) != 1 || got.Tags[0] != "sql" {
 		t.Fatalf("tags: %+v", got.Tags)
 	}
+	if got.Frontmatter["type"] != "runbook" || got.Frontmatter["owner"] != "dba" {
+		t.Fatalf("frontmatter: %#v", got.Frontmatter)
+	}
+	nested, ok := got.Frontmatter["nested"].(map[string]any)
+	if !ok || nested["reviewed"] != true {
+		t.Fatalf("nested frontmatter: %#v", got.Frontmatter["nested"])
+	}
 	if err := st.Delete(ctx, "sql-ag"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if got, _ := st.Get(ctx, "sql-ag"); got != nil {
 		t.Fatal("note not deleted")
+	}
+}
+
+type roundTripEmbedder struct{}
+
+func (roundTripEmbedder) Model() string { return "round-trip" }
+func (roundTripEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0, 0}, nil
+}
+
+// TestPostgresFrontmatterEngineRoundTrip verifies the actual write path:
+// body YAML is parsed, explicit metadata fills gaps, and both representations
+// survive the JSONB round-trip without rewriting the body.
+func TestPostgresFrontmatterEngineRoundTrip(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+	eng := core.NewEngine(st, roundTripEmbedder{})
+
+	body := "---\ntype: decision\ntags: [body-tag]\nwhen: 2026-01-01\n---\n# Decision\n"
+	n, err := eng.Write(ctx, core.WriteInput{
+		Title:       "Frontmatter Round Trip",
+		Body:        body,
+		Tags:        []string{"caller"},
+		Frontmatter: map[string]any{"owner": "agent", "type": "ignored"},
+	})
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if n.Body != body {
+		t.Fatalf("write changed body: %q", n.Body)
+	}
+	if n.Frontmatter["type"] != "decision" || n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("merged frontmatter: %#v", n.Frontmatter)
+	}
+	if n.Frontmatter["when"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("timestamp not JSONB-normalized: %#v", n.Frontmatter["when"])
+	}
+	if len(n.Tags) != 1 || n.Tags[0] != "body-tag" {
+		t.Fatalf("tags: %v", n.Tags)
+	}
+
+	stored, err := st.Get(ctx, n.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("stored get: %v", err)
+	}
+	if stored.Body != body {
+		t.Fatalf("stored body changed: %q", stored.Body)
+	}
+	if stored.Frontmatter["type"] != "decision" || stored.Frontmatter["owner"] != "agent" {
+		t.Fatalf("stored frontmatter: %#v", stored.Frontmatter)
+	}
+	if stored.Frontmatter["when"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("stored timestamp: %#v", stored.Frontmatter["when"])
+	}
+	if len(stored.Tags) != 1 || stored.Tags[0] != "body-tag" {
+		t.Fatalf("stored tags: %v", stored.Tags)
+	}
+	if len(stored.Warnings) != 0 {
+		t.Fatalf("warnings must not persist: %v", stored.Warnings)
 	}
 }
 
@@ -771,25 +845,46 @@ func TestPostgresUpsertTxRejectsNilTransaction(t *testing.T) {
 	}
 }
 
-func TestPostgresUpsertPreservesEmbeddingWhenOmitted(t *testing.T) {
+func TestPostgresUpsertClearsEmbeddingWhenOmitted(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
 	ctx := context.Background()
 
-	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep", Body: "body", Vector: []float32{1, 0, 0, 0}}); err != nil {
+	if err := st.Upsert(ctx, core.Note{ID: "clear-vector", Title: "Clear", Body: "body", Vector: []float32{1, 0, 0, 0}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep Updated", Body: "body", Vector: nil}); err != nil {
+	got, err := st.Get(ctx, "clear-vector")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(got.Vector) != 4 {
+		t.Fatalf("vector did not round-trip through Get: %v", got.Vector)
+	}
+	// Empty Vector means "no current vector", not "preserve the old one".
+	// This is required when content changes while the embedder is down:
+	// retaining the old vector would make semantic search return stale text.
+	if err := st.Upsert(ctx, core.Note{ID: "clear-vector", Title: "Clear Updated", Body: "new body", Vector: nil}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.Get(ctx, "clear-vector")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Vector) != 0 {
+		t.Fatalf("upsert with nil vector preserved a stale embedding: %v", got.Vector)
 	}
 	ids, err := st.MissingVectorIDs(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	found := false
 	for _, id := range ids {
-		if id == "keep-vector" {
-			t.Fatal("upsert with nil vector cleared the existing embedding")
+		if id == "clear-vector" {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatal("cleared note was not reported as missing a vector")
 	}
 }
 

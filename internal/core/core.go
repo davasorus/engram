@@ -23,6 +23,10 @@ type Note struct {
 	ContentHash string         `json:"content_hash,omitempty"`
 	Created     time.Time      `json:"created"`
 	Updated     time.Time      `json:"updated"`
+	// Warnings reports non-fatal metadata problems from the most recent
+	// write (for example, invalid body YAML). It is response-only and is
+	// not persisted; a subsequent read will not include it.
+	Warnings []string `json:"warnings,omitempty"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
 }
@@ -52,6 +56,14 @@ type Stats struct {
 	UpdatedLast7Days   int            `json:"updated_last_7_days"`
 }
 
+// Health summarizes store reachability and vector backlog. The optional
+// probe reports whether embeddings are currently available.
+type Health struct {
+	Notes         int    `json:"notes"`
+	MissingVector int    `json:"missing_vectors"`
+	Embedder      string `json:"embedder,omitempty"` // "ok", "down", or omitted without probe
+}
+
 // Store is the persistence contract. The SQLite implementation lives in
 // internal/store; a Postgres one could be added without changing callers.
 //
@@ -60,7 +72,8 @@ type Stats struct {
 // serialized beyond what the backend already guarantees.
 type Store interface {
 	// Upsert creates or replaces a note (by ID). The caller supplies a fully
-	// populated Note including Vector, Links, ContentHash.
+	// populated Note including Vector, Links, ContentHash. An empty Vector
+	// must be persisted as NULL, not treated as "leave the old vector alone".
 	Upsert(ctx context.Context, n Note) error
 
 	// UpsertTx is like Upsert but uses an existing transaction so callers

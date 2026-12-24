@@ -2,6 +2,7 @@ package mcp_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"sort"
@@ -197,15 +198,36 @@ func TestMemWrite_RoundTrip(t *testing.T) {
 	}
 	defer func() { _ = clientSession.Close() }()
 
+	body := "---\ntype: decision\ntags: [body-tag]\n---\nhello from mem_write"
 	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "mem_write",
-		Arguments: map[string]any{"title": "Test Note", "body": "hello from mem_write"},
+		Name: "mem_write",
+		Arguments: map[string]any{
+			"title":       "Test Note",
+			"body":        body,
+			"frontmatter": map[string]any{"owner": "agent"},
+			"tags":        []string{"caller"},
+		},
 	})
 	if err != nil {
 		t.Fatalf("call mem_write: %v", err)
 	}
 	if res.IsError {
 		t.Fatalf("mem_write returned an error result: %+v", res.Content)
+	}
+
+	var n core.Note
+	text := res.Content[0].(*mcp.TextContent).Text
+	if err := json.Unmarshal([]byte(text), &n); err != nil {
+		t.Fatalf("decode mem_write result: %v\n%s", err, text)
+	}
+	if n.Body != body {
+		t.Fatalf("body changed: %q", n.Body)
+	}
+	if n.Frontmatter["type"] != "decision" || n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("frontmatter not merged: %#v", n.Frontmatter)
+	}
+	if len(n.Tags) != 1 || n.Tags[0] != "body-tag" {
+		t.Fatalf("tags = %v, want body-tag", n.Tags)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,7 +122,17 @@ func (m *memStore) Stats(_ context.Context) (core.Stats, error) {
 	if m.fail["Stats"] {
 		return core.Stats{}, fmt.Errorf("store error: Stats")
 	}
-	return core.Stats{TotalNotes: len(m.notes)}, nil
+	st := core.Stats{TotalNotes: len(m.notes), NotesByProject: map[string]int{}}
+	for _, n := range m.notes {
+		if n.Project != "" {
+			st.NotesByProject[n.Project]++
+		}
+		if len(n.Vector) == 0 {
+			st.NotesMissingVector++
+		}
+	}
+	st.TotalProjects = len(st.NotesByProject)
+	return st, nil
 }
 func (m *memStore) SearchSemantic(_ context.Context, _ string, _ []float32, limit int) ([]core.SearchHit, error) {
 	if m.fail["SearchSemantic"] {
@@ -206,6 +217,13 @@ func newAPIWithSummarizerAndStore(st *memStore, s core.Summarizer) http.Handler 
 
 // --- tests ------------------------------------------------------------------
 
+type failingEmbedder struct{}
+
+func (failingEmbedder) Model() string { return "fail" }
+func (failingEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return nil, fmt.Errorf("embedding failed")
+}
+
 func TestHealth(t *testing.T) {
 	rec := httptest.NewRecorder()
 	newAPI().ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
@@ -218,6 +236,61 @@ func TestHealth(t *testing.T) {
 	}
 	if body["status"] != "ok" {
 		t.Fatalf("health body: %v", body)
+	}
+	if body["missing_vectors"] != float64(0) {
+		t.Fatalf("missing_vectors = %v, want 0", body["missing_vectors"])
+	}
+	if _, ok := body["embedder"]; ok {
+		t.Fatalf("health without probe should omit embedder: %v", body)
+	}
+}
+
+func TestHealthReportsMissingVectors(t *testing.T) {
+	st := newMem()
+	st.notes["unembedded"] = core.Note{ID: "unembedded", Title: "Unembedded", Body: "body"}
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["notes"] != float64(1) {
+		t.Fatalf("notes = %v, want 1", body["notes"])
+	}
+	if body["missing_vectors"] != float64(1) {
+		t.Fatalf("missing_vectors = %v, want 1", body["missing_vectors"])
+	}
+}
+
+func TestHealthProbeReportsEmbedderStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		emb  core.Embedder
+		want string
+	}{
+		{name: "ok", emb: fakeEmbedder{}, want: "ok"},
+		{name: "down", emb: failingEmbedder{}, want: "down"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := rest.New(core.NewEngine(newMem(), tc.emb)).Routes()
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health?probe=1", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if body["embedder"] != tc.want {
+				t.Fatalf("embedder = %v, want %q", body["embedder"], tc.want)
+			}
+		})
 	}
 }
 
@@ -258,6 +331,31 @@ func TestGetMissing404(t *testing.T) {
 	newAPI().ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/nope", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestWriteFrontmatterRoundTrip(t *testing.T) {
+	body := "---\ntype: decision\ntags: [body-tag]\n---\nbody"
+	payload := `{"title":"FM","body":` + strconv.Quote(body) + `,"tags":["caller"],"frontmatter":{"owner":"agent"}}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	newAPI().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("write status %d: %s", rec.Code, rec.Body.String())
+	}
+	var n core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &n); err != nil {
+		t.Fatal(err)
+	}
+	if n.Body != body {
+		t.Fatalf("body not preserved: %q", n.Body)
+	}
+	if n.Frontmatter["type"] != "decision" || n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("frontmatter: %#v", n.Frontmatter)
+	}
+	if len(n.Tags) != 1 || n.Tags[0] != "body-tag" {
+		t.Fatalf("tags: %v", n.Tags)
 	}
 }
 

@@ -50,13 +50,21 @@ func (a *API) Routes() *http.ServeMux {
 }
 
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
-	n, err := a.eng.Count(r.Context())
+	h, err := a.eng.Health(r.Context(), r.URL.Query().Get("probe") == "1")
 	if err != nil {
 		writeInternalError(r, err)
 		writeErr(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "notes": n})
+	body := map[string]any{
+		"status":          "ok",
+		"notes":           h.Notes,
+		"missing_vectors": h.MissingVector,
+	}
+	if h.Embedder != "" {
+		body["embedder"] = h.Embedder
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (a *API) search(w http.ResponseWriter, r *http.Request) {
@@ -89,11 +97,12 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 }
 
 type writeBody struct {
-	ID      string   `json:"id"`
-	Project string   `json:"project"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	Tags    []string `json:"tags"`
+	ID          string         `json:"id"`
+	Project     string         `json:"project"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	Frontmatter map[string]any `json:"frontmatter"`
+	Tags        []string       `json:"tags"`
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -120,7 +129,10 @@ func (a *API) write(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
-	n, err := a.eng.Write(r.Context(), core.WriteInput{ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body, Tags: b.Tags})
+	n, err := a.eng.Write(r.Context(), core.WriteInput{
+		ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body,
+		Frontmatter: b.Frontmatter, Tags: b.Tags,
+	})
 	if err != nil {
 		writeEngErr(w, r, err)
 		return

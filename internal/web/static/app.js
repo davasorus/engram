@@ -91,11 +91,20 @@ function wikilinks() {
       var project = document.getElementById("ed-project").value.trim();
       var body = document.getElementById("ed-body").value;
       var tags = document.getElementById("ed-tags").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var frontmatterText = document.getElementById("ed-frontmatter").value.trim();
+      var frontmatter = {};
+      if (frontmatterText) {
+        try { frontmatter = JSON.parse(frontmatterText); }
+        catch (e) { this.status = "metadata must be valid JSON"; return; }
+        if (!frontmatter || Array.isArray(frontmatter) || typeof frontmatter !== "object") {
+          this.status = "metadata must be a JSON object"; return;
+        }
+      }
       this.status = "saving…";
       var self = this;
       fetch("/api/notes", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: id, title: title, project: project, body: body, tags: tags })
+        body: JSON.stringify({ id: id, title: title, project: project, body: body, frontmatter: frontmatter, tags: tags })
       }).then(function (r) { return r.json(); }).then(function (n) {
         if (n.error) { self.status = "error: " + n.error; return; }
         location.href = "/note/" + encodeURIComponent(n.id);

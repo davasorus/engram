@@ -510,7 +510,10 @@ func TestSearchFragment_NoQuery(t *testing.T) {
 
 func TestEdit_Success(t *testing.T) {
 	s, err := New(core.NewEngine(&ms{n: map[string]core.Note{
-		"n1": {ID: "n1", Title: "Note One", Body: "body"},
+		"n1": {
+			ID: "n1", Title: "Note One", Body: "body",
+			Frontmatter: map[string]any{"owner": "agent", "type": "decision"},
+		},
 	}}, fe{}))
 	if err != nil {
 		t.Fatal(err)
@@ -521,8 +524,15 @@ func TestEdit_Success(t *testing.T) {
 	if rec.Code != 200 {
 		t.Errorf("status = %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), `id="ed-body"`) {
+	page := rec.Body.String()
+	if !strings.Contains(page, `id="ed-body"`) {
 		t.Error("expected editor body field")
+	}
+	if !strings.Contains(page, `id="ed-frontmatter"`) {
+		t.Error("expected editor frontmatter field")
+	}
+	if !strings.Contains(page, `&#34;owner&#34;:&#34;agent&#34;`) {
+		t.Errorf("expected stored metadata in editor, got %q", page)
 	}
 }
 

@@ -165,7 +165,10 @@ func TestCLI_HealthAndWriteGetListDeleteRoundTrip(t *testing.T) {
 		t.Fatalf("health output missing status: %s", out)
 	}
 
-	out, code = runCLIForTest(t, append([]string{"write", "-title", "Test Note", "-tags", "a,b"}, sa...))
+	out, code = runCLIForTest(t, append([]string{
+		"write", "-title", "Test Note", "-tags", "a,b",
+		"-frontmatter", `{"owner":"agent"}`,
+	}, sa...))
 	if code != 0 {
 		t.Fatalf("write: code=%d out=%s", code, out)
 	}
@@ -175,6 +178,9 @@ func TestCLI_HealthAndWriteGetListDeleteRoundTrip(t *testing.T) {
 	}
 	if n.ID != "test-note" || n.Title != "Test Note" {
 		t.Fatalf("unexpected note from write: %+v", n)
+	}
+	if n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("frontmatter not sent through CLI: %#v", n.Frontmatter)
 	}
 
 	out, code = runCLIForTest(t, append(append([]string{"get"}, sa...), n.ID))
