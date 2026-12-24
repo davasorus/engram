@@ -654,6 +654,246 @@ func TestStats_Success(t *testing.T) {
 	}
 }
 
+func TestWithTimeout(t *testing.T) {
+	base := New("http://example.com")
+	c := base.WithTimeout(2 * time.Minute)
+	if c.BaseURL != base.BaseURL {
+		t.Errorf("BaseURL = %q, want %q", c.BaseURL, base.BaseURL)
+	}
+	if c.HTTP.Timeout != 2*time.Minute {
+		t.Errorf("Timeout = %v, want 2m", c.HTTP.Timeout)
+	}
+	if base.HTTP.Timeout != 30*time.Second {
+		t.Errorf("WithTimeout mutated the original client: %v", base.HTTP.Timeout)
+	}
+}
+
+func TestNewChecked_InvalidURL(t *testing.T) {
+	if _, err := NewChecked("http://[::1"); err == nil {
+		t.Fatal("expected malformed URL error")
+	}
+}
+
+func TestAddFilterParams(t *testing.T) {
+	createdAfter := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.FixedZone("west", -8*60*60))
+	createdBefore := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	updatedAfter := time.Date(2026, 3, 4, 5, 6, 7, 999999999, time.UTC)
+	updatedBefore := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	q := url.Values{}
+	err := addFilterParams(q, core.NoteFilter{
+		Project:       "proj",
+		Tags:          []string{"one", "two"},
+		CreatedAfter:  &createdAfter,
+		CreatedBefore: &createdBefore,
+		UpdatedAfter:  &updatedAfter,
+		UpdatedBefore: &updatedBefore,
+		Metadata:      map[string]any{"owner": "agent"},
+	})
+	if err != nil {
+		t.Fatalf("addFilterParams: %v", err)
+	}
+	want := map[string]string{
+		"project":        "proj",
+		"tags":           "one,two",
+		"created_after":  createdAfter.UTC().Format(time.RFC3339Nano),
+		"created_before": createdBefore.UTC().Format(time.RFC3339Nano),
+		"updated_after":  updatedAfter.UTC().Format(time.RFC3339Nano),
+		"updated_before": updatedBefore.UTC().Format(time.RFC3339Nano),
+		"metadata":       `{"owner":"agent"}`,
+	}
+	for key, value := range want {
+		if got := q.Get(key); got != value {
+			t.Errorf("%s = %q, want %q", key, got, value)
+		}
+	}
+}
+
+func TestAddFilterParams_Empty(t *testing.T) {
+	q := url.Values{}
+	if err := addFilterParams(q, core.NoteFilter{}); err != nil {
+		t.Fatalf("addFilterParams: %v", err)
+	}
+	if len(q) != 0 {
+		t.Errorf("empty filter produced query parameters: %v", q)
+	}
+}
+
+func TestAddFilterParams_MetadataError(t *testing.T) {
+	q := url.Values{}
+	err := addFilterParams(q, core.NoteFilter{Metadata: map[string]any{"bad": make(chan int)}})
+	if err == nil || !strings.Contains(err.Error(), "metadata filter") {
+		t.Fatalf("expected metadata marshal error, got %v", err)
+	}
+}
+
+func TestSearchFiltered_FilterError(t *testing.T) {
+	c := New("http://example.com")
+	_, err := c.SearchFiltered(context.Background(), SearchOptions{
+		Filter: core.NoteFilter{Metadata: map[string]any{"bad": make(chan int)}},
+		Query:  "q",
+	})
+	if err == nil {
+		t.Fatal("expected filter error")
+	}
+}
+
+func TestListFiltered(t *testing.T) {
+	t.Run("legacy array with all filters", func(t *testing.T) {
+		var got url.Values
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]core.Note{{ID: "one"}})
+		}))
+		defer ts.Close()
+
+		created := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
+		page, err := New(ts.URL).ListFiltered(context.Background(), ListOptions{
+			Filter: core.NoteFilter{
+				Project:      "proj",
+				Tags:         []string{"a", "b"},
+				CreatedAfter: &created,
+				Metadata:     map[string]any{"k": "v"},
+			},
+			Limit:  25,
+			Offset: 10,
+		})
+		if err != nil {
+			t.Fatalf("ListFiltered: %v", err)
+		}
+		if len(page.Notes) != 1 || page.Notes[0].ID != "one" {
+			t.Errorf("notes = %+v, want one note", page.Notes)
+		}
+		if page.NextCursor != "" {
+			t.Errorf("next_cursor = %q, want empty", page.NextCursor)
+		}
+		for key, want := range map[string]string{
+			"project": "proj", "tags": "a,b", "limit": "25", "offset": "10",
+			"created_after": created.Format(time.RFC3339Nano),
+			"metadata":      `{"k":"v"}`,
+		} {
+			if got := got.Get(key); got != want {
+				t.Errorf("%s = %q, want %q", key, got, want)
+			}
+		}
+		if _, ok := got["cursor"]; ok {
+			t.Error("legacy list request unexpectedly set cursor")
+		}
+	})
+
+	t.Run("paginate envelope", func(t *testing.T) {
+		var got url.Values
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(core.NotePage{Notes: []core.Note{{ID: "one"}}, NextCursor: "next"})
+		}))
+		defer ts.Close()
+
+		page, err := New(ts.URL).ListFiltered(context.Background(), ListOptions{Paginate: true, Limit: 1})
+		if err != nil {
+			t.Fatalf("ListFiltered: %v", err)
+		}
+		if page.NextCursor != "next" {
+			t.Errorf("next_cursor = %q, want next", page.NextCursor)
+		}
+		if values, ok := got["cursor"]; !ok || len(values) != 1 || values[0] != "" {
+			t.Errorf("cursor = %v, want one empty value", values)
+		}
+	})
+
+	t.Run("continue cursor", func(t *testing.T) {
+		var got url.Values
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.URL.Query()
+			_, _ = w.Write([]byte(`{"notes":[]}`))
+		}))
+		defer ts.Close()
+
+		_, err := New(ts.URL).ListFiltered(context.Background(), ListOptions{Cursor: "abc"})
+		if err != nil {
+			t.Fatalf("ListFiltered: %v", err)
+		}
+		if got.Get("cursor") != "abc" {
+			t.Errorf("cursor = %q, want abc", got.Get("cursor"))
+		}
+	})
+
+	t.Run("filter error", func(t *testing.T) {
+		_, err := New("http://example.com").ListFiltered(context.Background(), ListOptions{
+			Filter: core.NoteFilter{Metadata: map[string]any{"bad": make(chan int)}},
+		})
+		if err == nil {
+			t.Fatal("expected filter error")
+		}
+	})
+}
+
+func TestDo_InvalidRequest(t *testing.T) {
+	c := New("http://example.com")
+	err := c.do(context.Background(), http.MethodGet, "/\n", nil, nil)
+	if err == nil {
+		t.Fatal("expected request construction error")
+	}
+}
+
+func TestWrite_MarshalError(t *testing.T) {
+	c := New("http://example.com")
+	note, err := c.Write(context.Background(), core.WriteInput{
+		Title:       "bad",
+		Frontmatter: map[string]any{"bad": make(chan int)},
+	})
+	if err == nil {
+		t.Fatal("expected marshal error")
+	}
+	if note != nil {
+		t.Errorf("note = %+v, want nil", note)
+	}
+}
+
+func TestWrite_HTTPError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"write failed"}`))
+	}))
+	defer ts.Close()
+
+	note, err := New(ts.URL).Write(context.Background(), core.WriteInput{Title: "t"})
+	if err == nil {
+		t.Fatal("expected HTTP error")
+	}
+	if note != nil {
+		t.Errorf("note = %+v, want nil", note)
+	}
+}
+
+func TestPatch_MarshalError(t *testing.T) {
+	c := New("http://example.com")
+	note, err := c.Patch(context.Background(), "id", string([]byte{0xff}), "new")
+	if err == nil {
+		t.Fatal("expected marshal error")
+	}
+	if note != nil {
+		t.Errorf("note = %+v, want nil", note)
+	}
+}
+
+func TestPatch_HTTPError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"patch failed"}`))
+	}))
+	defer ts.Close()
+
+	note, err := New(ts.URL).Patch(context.Background(), "id", "old", "new")
+	if err == nil {
+		t.Fatal("expected HTTP error")
+	}
+	if note != nil {
+		t.Errorf("note = %+v, want nil", note)
+	}
+}
+
 func TestSearchFilteredPreservesFractionalTimeBounds(t *testing.T) {
 	var got url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
