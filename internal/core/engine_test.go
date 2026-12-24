@@ -590,6 +590,81 @@ func TestStats(t *testing.T) {
 	}
 }
 
+func TestHealth(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+
+	h, err := e.Health(ctx, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.Notes != 0 || h.MissingVector != 0 {
+		t.Fatalf("empty health = %+v", h)
+	}
+	if h.Embedder != "" {
+		t.Fatalf("health without probe reported embedder %q", h.Embedder)
+	}
+
+	m.notes["no-vec"] = core.Note{ID: "no-vec", Title: "No Vec", Body: "no vector"}
+	h, err = e.Health(ctx, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.Notes != 1 || h.MissingVector != 1 {
+		t.Fatalf("health with missing vector = %+v", h)
+	}
+}
+
+func TestHealthProbe(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+
+	e := core.NewEngine(m, fakeEmbedder{})
+	h, err := e.Health(ctx, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if h.Embedder != "ok" {
+		t.Fatalf("embedder = %q, want ok", h.Embedder)
+	}
+
+	e = core.NewEngine(m, failEmbedder{})
+	h, err = e.Health(ctx, true)
+	if err != nil {
+		t.Fatalf("probe failure must not fail health: %v", err)
+	}
+	if h.Embedder != "down" {
+		t.Fatalf("embedder = %q, want down", h.Embedder)
+	}
+}
+
+func TestHealthStoreErrors(t *testing.T) {
+	ctx := context.Background()
+
+	e := core.NewEngine(&failingCountStore{memStore: memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
+	if _, err := e.Health(ctx, false); err == nil || !strings.Contains(err.Error(), "count failed") {
+		t.Fatalf("Count failure = %v", err)
+	}
+
+	e = core.NewEngine(&failingStatsStore{memStore: memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
+	if _, err := e.Health(ctx, false); err == nil || !strings.Contains(err.Error(), "stats failed") {
+		t.Fatalf("Stats failure = %v", err)
+	}
+}
+
+type failingCountStore struct{ memStore }
+
+func (m *failingCountStore) Count(context.Context) (int, error) {
+	return 0, fmt.Errorf("count failed")
+}
+
+type failingStatsStore struct{ memStore }
+
+func (m *failingStatsStore) Stats(context.Context) (core.Stats, error) {
+	return core.Stats{}, fmt.Errorf("stats failed")
+}
+
 func TestDelete(t *testing.T) {
 	e := newEngine(t)
 	ctx := context.Background()
@@ -1428,18 +1503,54 @@ func (m *failingReembedStore) MissingVectorIDs(context.Context) ([]string, error
 	return nil, fmt.Errorf("list failed")
 }
 
-func TestWriteFailurePaths(t *testing.T) {
+func TestWriteDegradedPersistsWithoutVector(t *testing.T) {
 	ctx := context.Background()
-	e := core.NewEngine(newMem(), failEmbedder{})
-	if _, err := e.Write(ctx, core.WriteInput{Title: "Test", Body: "body"}); err == nil ||
-		!strings.Contains(err.Error(), "embed") {
-		t.Fatalf("embed failure = %v", err)
-	}
+	m := newMem()
+	e := core.NewEngine(m, failEmbedder{})
 
+	n, err := e.Write(ctx, core.WriteInput{Title: "Test", Body: "body"})
+	if err != nil {
+		t.Fatalf("degraded write failed: %v", err)
+	}
+	if n.ID != "test" {
+		t.Fatalf("id = %q", n.ID)
+	}
+	if len(m.notes["test"].Vector) != 0 {
+		t.Fatalf("expected missing vector, got %v", m.notes["test"].Vector)
+	}
+	hits, err := e.Search(ctx, "", "body", 10, "keyword")
+	if err != nil || len(hits) != 1 || hits[0].Note.ID != "test" {
+		t.Fatalf("keyword search after degraded write: hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestWriteDegradedClearsStaleVector(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	m.notes["stale"] = core.Note{
+		ID: "stale", Title: "Stale", Body: "old body",
+		ContentHash: "old-hash", Vector: []float32{1, 0},
+	}
+	e := core.NewEngine(m, failEmbedder{})
+
+	n, err := e.Write(ctx, core.WriteInput{ID: "stale", Title: "Stale", Body: "new body"})
+	if err != nil {
+		t.Fatalf("degraded write failed: %v", err)
+	}
+	if len(n.Vector) != 0 {
+		t.Fatalf("stale vector survived content change: %v", n.Vector)
+	}
+	if len(m.notes["stale"].Vector) != 0 {
+		t.Fatalf("stored stale vector survived content change: %v", m.notes["stale"].Vector)
+	}
+}
+
+func TestWriteStoreFailureStillFails(t *testing.T) {
+	ctx := context.Background()
 	m := newMem()
 	m.notes["existing"] = core.Note{ID: "existing", Title: "Existing", Body: "body"}
 	failStore := &failingUpsertStore{memStore: *m}
-	e = core.NewEngine(failStore, fakeEmbedder{})
+	e := core.NewEngine(failStore, fakeEmbedder{})
 	if _, err := e.Write(ctx, core.WriteInput{Title: "Test", Body: "body"}); err == nil ||
 		!strings.Contains(err.Error(), "upsert failed") {
 		t.Fatalf("upsert failure = %v", err)

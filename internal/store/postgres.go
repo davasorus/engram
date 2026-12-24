@@ -188,7 +188,7 @@ INSERT INTO notes (id,project,title,body,frontmatter,tags,content_hash,embedding
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 ON CONFLICT (id) DO UPDATE SET
   project=EXCLUDED.project, title=EXCLUDED.title, body=EXCLUDED.body, frontmatter=EXCLUDED.frontmatter,
-  tags=EXCLUDED.tags, content_hash=EXCLUDED.content_hash, embedding=COALESCE(EXCLUDED.embedding, notes.embedding),
+  tags=EXCLUDED.tags, content_hash=EXCLUDED.content_hash, embedding=EXCLUDED.embedding,
   updated=EXCLUDED.updated`,
 		n.ID, n.Project, n.Title, n.Body, string(fm), string(tags), n.ContentHash, emb,
 		n.Created, n.Updated)
@@ -214,7 +214,7 @@ ON CONFLICT (id) DO UPDATE SET
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
-	n, err := p.scanOne(ctx, `SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated FROM notes WHERE id=$1`, id)
+	n, err := p.scanOne(ctx, `SELECT `+noteColumns+` FROM notes WHERE id=$1`, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -225,13 +225,19 @@ func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
 	return n, nil
 }
 
+// noteColumns is the exact column list scanOne/scanMany decode. The final
+// column is the vector rendered as text so SQL NULL can be distinguished from
+// an actual value. Every query feeding those scanners must use this list.
+const noteColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding::text,'')"
+
 func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.Note, error) {
 	row := p.pool.QueryRow(ctx, q, args...)
 	var (
 		n        core.Note
 		fm, tags []byte
+		vector   string
 	)
-	if err := row.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated); err != nil {
+	if err := row.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(fm, &n.Frontmatter); err != nil {
@@ -240,7 +246,26 @@ func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.No
 	if err := json.Unmarshal(tags, &n.Tags); err != nil {
 		return nil, fmt.Errorf("unmarshal tags: %w", err)
 	}
+	if err := decodeVector(vector, &n); err != nil {
+		return nil, err
+	}
 	return &n, nil
+}
+
+// decodeVector turns the database's textual vector representation into the
+// internal []float32. Empty text means SQL NULL, which is how notes written
+// while the embedding provider was unavailable are represented.
+func decodeVector(raw string, n *core.Note) error {
+	if raw == "" {
+		n.Vector = nil
+		return nil
+	}
+	var v pgvector.Vector
+	if err := v.Parse(raw); err != nil {
+		return fmt.Errorf("decode vector: %w", err)
+	}
+	n.Vector = v.Slice()
+	return nil
 }
 
 func (p *Postgres) outgoingLinks(ctx context.Context, id string) ([]string, error) {
@@ -272,9 +297,9 @@ func (p *Postgres) List(ctx context.Context, project string, limit, offset int) 
 	var err error
 	var rows pgx.Rows
 	if project != "" {
-		rows, err = p.pool.Query(ctx, `SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated FROM notes WHERE project=$1 ORDER BY updated DESC LIMIT $2 OFFSET $3`, project, limit, offset)
+		rows, err = p.pool.Query(ctx, `SELECT `+noteColumns+` FROM notes WHERE project=$1 ORDER BY updated DESC LIMIT $2 OFFSET $3`, project, limit, offset)
 	} else {
-		rows, err = p.pool.Query(ctx, `SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated FROM notes ORDER BY updated DESC LIMIT $1 OFFSET $2`, limit, offset)
+		rows, err = p.pool.Query(ctx, `SELECT `+noteColumns+` FROM notes ORDER BY updated DESC LIMIT $1 OFFSET $2`, limit, offset)
 	}
 	if err != nil {
 		return nil, err
@@ -291,7 +316,7 @@ func (p *Postgres) ListAfter(ctx context.Context, afterID string, limit int) ([]
 		limit = 100
 	}
 	rows, err := p.pool.Query(ctx, `
-SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated
+SELECT `+noteColumns+`
 FROM notes
 WHERE id > $1
 ORDER BY id ASC
@@ -309,8 +334,9 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 		var (
 			n        core.Note
 			fm, tags []byte
+			vector   string
 		)
-		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated); err != nil {
+		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(fm, &n.Frontmatter); err != nil {
@@ -318,6 +344,9 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 		}
 		if err := json.Unmarshal(tags, &n.Tags); err != nil {
 			return nil, fmt.Errorf("unmarshal tags: %w", err)
+		}
+		if err := decodeVector(vector, &n); err != nil {
+			return nil, err
 		}
 		out = append(out, n)
 	}
@@ -454,7 +483,7 @@ func (p *Postgres) KeywordSearch(ctx context.Context, project, q string, limit i
 	var err error
 	if project != "" {
 		rows, err = p.pool.Query(ctx, `
-SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated
+SELECT `+noteColumns+`
 FROM notes
 WHERE (to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
    OR lower(title) LIKE '%' || lower($1) || '%') AND project=$3
@@ -462,7 +491,7 @@ ORDER BY ts_rank(to_tsvector('english', title || ' ' || body), plainto_tsquery('
 LIMIT $2`, q, limit, project)
 	} else {
 		rows, err = p.pool.Query(ctx, `
-SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated
+SELECT `+noteColumns+`
 FROM notes
 WHERE to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
    OR lower(title) LIKE '%' || lower($1) || '%'
