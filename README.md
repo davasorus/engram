@@ -103,6 +103,14 @@ responses before calling `mem_read`:
 
 Defaults preserve the existing full-body, full-link response shape.
 
+`mem_search` and `mem_list` accept structured filters: `project`,
+`tags` (all required), RFC3339 `created_after`/`created_before` and
+`updated_after`/`updated_before` bounds, and a `metadata` JSON object matched
+by containment. `mem_list` also supports stable keyset pagination: set
+`paginate: true` to get a `{notes, next_cursor}` envelope, then pass the
+returned `next_cursor` as `cursor` for the next page. Without `paginate` or
+`cursor`, `mem_list` keeps its legacy array response.
+
 Provider credentials are optional. `ENGRAM_API_KEY` is the shared Bearer token;
 `ENGRAM_EMBED_API_KEY` and `ENGRAM_COMPLETE_API_KEY` override it per provider.
 For fallback endpoint lists with different credentials, set
@@ -123,6 +131,13 @@ shared/provider key for that endpoint.
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.
+  `/api/search` and `/api/notes` accept structured filters: `project`,
+  comma-separated `tags` (all required), RFC3339 `created_after`,
+  `created_before`, `updated_after`, and `updated_before`, and `metadata`
+  as a URL-encoded JSON object. List endpoints keep the legacy array
+  response by default; pass a `cursor` parameter (even empty for the first
+  page) to get a `{notes,next_cursor}` envelope with stable
+  `(updated DESC, id DESC)` keyset pagination.
 - **Web UI** — browse notes, view rendered markdown (GFM, callouts, mermaid,
   KaTeX), run semantic, keyword, or hybrid search, and edit notes with a
   live-preview editor and wikilink autocomplete.
@@ -133,9 +148,11 @@ shared/provider key for that endpoint.
   ```bash
   engram health
   engram search -kind hybrid "postgres migrations"
+  engram search -project engram -tags source:agent -metadata '{"type":"decision"}' "memory"
   engram write -title "Meeting notes" -body-file notes.md
   engram get meeting-notes
-  engram list
+  engram list -project engram -paginate -limit 25
+  engram list -project engram -paginate -cursor OPAQUE_NEXT_CURSOR
   engram patch meeting-notes -title "Updated title"
   engram summary meeting-notes
   engram reembed
@@ -143,6 +160,13 @@ shared/provider key for that endpoint.
   engram suggest meeting-notes
   engram delete meeting-notes
   ```
+
+  `search` and `list` share the structured-filter flags: `-project`,
+  `-tags` (comma-separated, all required), `-created-after`,
+  `-created-before`, `-updated-after`, `-updated-before` (RFC3339), and
+  `-metadata` (JSON object). `list` also accepts `-cursor`; `-paginate`
+  prints a `{notes,next_cursor}` envelope, while a plain `list` keeps the
+  legacy array output.
 
   Run `engram help` for the full command list. Every subcommand accepts
   `-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
@@ -220,7 +244,8 @@ that belongs to the note itself remains in the markdown body.
 
 - If you change the embedding model to a different width, you must migrate
   the `vector(N)` column and re-embed all notes (`POST /api/reembed?full=1`).
-  Without `full=1`, reembed only backfills notes that have no vector yet.
+  Re-embedding without `full=1` backfills notes that have no vector or whose
+  vector was produced by an older embedding model/generation.
 - The `pgdata` volume is the backup unit. The whole vault lives there.
 
 ## AI usage

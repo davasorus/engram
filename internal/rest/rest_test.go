@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/davasorus/engram/internal/core"
 	"github.com/davasorus/engram/internal/rest"
@@ -84,6 +87,42 @@ func (m *memStore) List(_ context.Context, project string, limit, offset int) ([
 	}
 	return out, nil
 }
+func (m *memStore) ListFiltered(_ context.Context, q core.ListQuery) ([]core.Note, error) {
+	if m.fail["List"] {
+		return nil, fmt.Errorf("store error: List")
+	}
+	var out []core.Note
+	for _, n := range m.notes {
+		if !noteMatchesFilter(n, q.Filter) {
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Updated.Equal(out[j].Updated) {
+			return out[i].Updated.After(out[j].Updated)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if q.After != nil {
+		filtered := out[:0]
+		for _, n := range out {
+			if n.Updated.Before(q.After.Updated) || (n.Updated.Equal(q.After.Updated) && n.ID < q.After.ID) {
+				filtered = append(filtered, n)
+			}
+		}
+		out = filtered
+	} else if q.Offset > 0 {
+		if q.Offset >= len(out) {
+			return nil, nil
+		}
+		out = out[q.Offset:]
+	}
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
+}
 func (m *memStore) ListAfter(_ context.Context, afterID string, limit int) ([]core.Note, error) {
 	if m.fail["List"] {
 		return nil, fmt.Errorf("store error: List")
@@ -100,6 +139,10 @@ func (m *memStore) ListAfter(_ context.Context, afterID string, limit int) ([]co
 	}
 	return out, nil
 }
+func (m *memStore) EmbeddingState(_ context.Context) (core.EmbeddingState, error) {
+	return core.EmbeddingState{}, nil
+}
+func (m *memStore) SetEmbeddingState(_ context.Context, _ string, _ int64) error { return nil }
 func (m *memStore) Count(_ context.Context) (int, error) {
 	if m.fail["Count"] {
 		return 0, fmt.Errorf("store error: Count")
@@ -152,6 +195,68 @@ func (m *memStore) KeywordSearch(_ context.Context, _ string, q string, _ int) (
 		}
 	}
 	return out, nil
+}
+func (m *memStore) SearchSemanticFiltered(_ context.Context, f core.NoteFilter, q []float32, limit int) ([]core.SearchHit, error) {
+	if m.fail["SearchSemantic"] {
+		return nil, fmt.Errorf("store error: SearchSemantic")
+	}
+	var out []core.SearchHit
+	for _, n := range m.notes {
+		if !noteMatchesFilter(n, f) {
+			continue
+		}
+		out = append(out, core.SearchHit{Note: n, Score: 1, Kind: "semantic"})
+	}
+	return out, nil
+}
+func (m *memStore) KeywordSearchFiltered(_ context.Context, f core.NoteFilter, q string, limit int) ([]core.Note, error) {
+	var out []core.Note
+	for _, n := range m.notes {
+		if !noteMatchesFilter(n, f) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(n.Body), strings.ToLower(q)) {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func noteMatchesFilter(n core.Note, f core.NoteFilter) bool {
+	if f.Project != "" && n.Project != f.Project {
+		return false
+	}
+	for _, want := range f.Tags {
+		found := false
+		for _, tag := range n.Tags {
+			if tag == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if f.CreatedAfter != nil && n.Created.Before(*f.CreatedAfter) {
+		return false
+	}
+	if f.CreatedBefore != nil && n.Created.After(*f.CreatedBefore) {
+		return false
+	}
+	if f.UpdatedAfter != nil && n.Updated.Before(*f.UpdatedAfter) {
+		return false
+	}
+	if f.UpdatedBefore != nil && n.Updated.After(*f.UpdatedBefore) {
+		return false
+	}
+	for key, want := range f.Metadata {
+		got, ok := n.Frontmatter[key]
+		if !ok || fmt.Sprint(got) != fmt.Sprint(want) {
+			return false
+		}
+	}
+	return true
 }
 func (m *memStore) Backlinks(_ context.Context, idOrTitle string, _ string) ([]core.Backlink, error) {
 	if m.fail["Backlinks"] {
@@ -1178,5 +1283,470 @@ func TestSummaryEndpoint_CompletionError(t *testing.T) {
 	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/doc/summary", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// --- structured filters and keyset pagination contracts --------------------
+
+func TestListCursorEnvelopeAndTraversal(t *testing.T) {
+	api := newAPI()
+	for i := 0; i < 5; i++ {
+		body := fmt.Sprintf(`{"title":"Note%d","body":"common","project":"p"}`, i)
+		req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		api.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	seen := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		path := "/api/notes?limit=2&cursor=" + cursor
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page status = %d: %s", rec.Code, rec.Body.String())
+		}
+		var page core.NotePage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode page: %v", err)
+		}
+		if page.Notes == nil {
+			t.Fatal("paged response has null notes")
+		}
+		for _, n := range page.Notes {
+			if seen[n.ID] {
+				t.Fatalf("duplicate %q across pages", n.ID)
+			}
+			seen[n.ID] = true
+			if n.Project != "p" {
+				t.Fatalf("unexpected project %q", n.Project)
+			}
+		}
+		pages++
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+		if pages > 4 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if len(seen) != 5 || pages != 3 {
+		t.Fatalf("saw %d notes in %d pages", len(seen), pages)
+	}
+
+	// The cursor parameter opts into the envelope; its absence preserves the
+	// legacy array response.
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes?limit=2", nil))
+	var legacy []core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacy); err != nil {
+		t.Fatalf("legacy list response changed shape: %v", err)
+	}
+	if len(legacy) != 2 {
+		t.Fatalf("legacy list len = %d", len(legacy))
+	}
+}
+
+func TestListCursorInvalidAndFiltered(t *testing.T) {
+	api := newAPI()
+	for _, b := range []string{
+		`{"title":"A","body":"alpha","project":"p","tags":["x"],"frontmatter":{"type":"decision"}}`,
+		`{"title":"B","body":"alpha","project":"p","tags":["x","y"],"frontmatter":{"type":"note"}}`,
+		`{"title":"C","body":"alpha","project":"q","tags":["x"],"frontmatter":{"type":"decision"}}`,
+	} {
+		req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		api.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes?cursor=not-a-cursor", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid cursor status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes?project=p&tags=x,y&metadata=%7B%22type%22%3A%22note%22%7D", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered list status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var notes []core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &notes); err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].Title != "B" {
+		t.Fatalf("filtered notes = %+v", notes)
+	}
+}
+
+func TestListPageTiedTimestampsTraversesInUpdatedAndIDOrder(t *testing.T) {
+	st := newMem()
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+	ts := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	fixtures := []struct {
+		id      string
+		updated time.Time
+	}{
+		{id: "tie-new", updated: ts.Add(24 * time.Hour)},
+		{id: "tie-a", updated: ts},
+		{id: "tie-b", updated: ts},
+		{id: "tie-c", updated: ts},
+		{id: "tie-d", updated: ts},
+		{id: "tie-e", updated: ts},
+		{id: "tie-old", updated: ts.Add(-24 * time.Hour)},
+	}
+	for _, f := range fixtures {
+		if err := st.Upsert(context.Background(), core.Note{
+			ID: f.id, Title: f.id, Body: "same timestamp", Created: f.updated, Updated: f.updated,
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", f.id, err)
+		}
+	}
+
+	var got []string
+	cursor := ""
+	var pageSizes []int
+	for page := 0; ; page++ {
+		if page > 4 {
+			t.Fatal("pagination did not terminate")
+		}
+		path := "/api/notes?cursor=" + url.QueryEscape(cursor) + "&limit=2"
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d status = %d: %s", page, rec.Code, rec.Body.String())
+		}
+		var body core.NotePage
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode page %d: %v", page, err)
+		}
+		if body.Notes == nil {
+			t.Fatalf("page %d has null notes", page)
+		}
+		pageSizes = append(pageSizes, len(body.Notes))
+		for _, n := range body.Notes {
+			got = append(got, n.ID)
+		}
+		if body.NextCursor == "" {
+			break
+		}
+		cursor = body.NextCursor
+	}
+
+	want := []string{"tie-new", "tie-e", "tie-d", "tie-c", "tie-b", "tie-a", "tie-old"}
+	if len(got) != len(want) {
+		t.Fatalf("traversed IDs = %v, want %v", got, want)
+	}
+	seen := map[string]int{}
+	for i, id := range got {
+		seen[id]++
+		if id != want[i] {
+			t.Fatalf("traversal order = %v, want %v", got, want)
+		}
+	}
+	for _, id := range want {
+		if seen[id] != 1 {
+			t.Fatalf("ID %q appeared %d times in traversal %v", id, seen[id], got)
+		}
+	}
+	if !slices.Equal(pageSizes, []int{2, 2, 2, 1}) {
+		t.Fatalf("page sizes = %v, want [2 2 2 1]", pageSizes)
+	}
+}
+
+func TestListCursorPreservesFiltersAcrossPages(t *testing.T) {
+	st := newMem()
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"keep-a", "keep-b", "keep-c", "keep-d", "keep-e"} {
+		n := core.Note{
+			ID: id, Project: "p", Title: id, Body: "kept",
+			Tags: []string{"keep"}, Frontmatter: map[string]any{"kind": "decision"},
+			Created: base, Updated: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := st.Upsert(context.Background(), n); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+	}
+	for i, id := range []string{"drop-a", "drop-b", "drop-c"} {
+		n := core.Note{
+			ID: id, Project: "other", Title: id, Body: "filtered out",
+			Tags: []string{"drop"}, Frontmatter: map[string]any{"kind": "note"},
+			Created: base, Updated: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := st.Upsert(context.Background(), n); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+	}
+
+	query := "project=p&tags=keep&metadata=" + url.QueryEscape(`{"kind":"decision"}`)
+	var got []string
+	cursor := ""
+	for page := 0; ; page++ {
+		if page > 3 {
+			t.Fatal("pagination did not terminate")
+		}
+		path := "/api/notes?cursor=" + url.QueryEscape(cursor) + "&limit=2&" + query
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d status = %d: %s", page, rec.Code, rec.Body.String())
+		}
+		var body core.NotePage
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode page %d: %v", page, err)
+		}
+		if body.Notes == nil {
+			t.Fatalf("page %d has null notes", page)
+		}
+		for _, n := range body.Notes {
+			if n.Project != "p" || len(n.Tags) != 1 || n.Tags[0] != "keep" || n.Frontmatter["kind"] != "decision" {
+				t.Fatalf("page %d escaped filter: %+v", page, n)
+			}
+			got = append(got, n.ID)
+		}
+		if body.NextCursor == "" {
+			break
+		}
+		cursor = body.NextCursor
+	}
+
+	want := []string{"keep-e", "keep-d", "keep-c", "keep-b", "keep-a"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("filtered traversal = %v, want %v", got, want)
+	}
+}
+
+func TestListCursorLimitOneReturnsNextAndContinues(t *testing.T) {
+	st := newMem()
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"one", "two", "three"} {
+		n := core.Note{
+			ID: id, Title: id, Body: "body", Created: base,
+			Updated: base.Add(time.Duration(i) * time.Minute),
+		}
+		if err := st.Upsert(context.Background(), n); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes?cursor=&limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first page status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var first core.NotePage
+	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Notes) != 1 || first.Notes[0].ID != "three" {
+		t.Fatalf("first page = %+v, want only newest note", first)
+	}
+	if first.NextCursor == "" {
+		t.Fatal("limit=1 first page has no next_cursor")
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"/api/notes?cursor="+url.QueryEscape(first.NextCursor)+"&limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second page status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var second core.NotePage
+	if err := json.Unmarshal(rec.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Notes) != 1 || second.Notes[0].ID != "two" {
+		t.Fatalf("second page = %+v, want next note exactly once", second)
+	}
+	if second.NextCursor == "" {
+		t.Fatal("limit=1 second page has no next_cursor")
+	}
+}
+
+func TestListAndSearchRejectInvalidFilterParameters(t *testing.T) {
+	api := newAPI()
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"metadata is not JSON", "/api/notes?metadata=not-json"},
+		{"metadata is not an object", "/api/notes?metadata=null"},
+		{"created_after is not RFC3339", "/api/notes?created_after=yesterday"},
+		{"created range is reversed", "/api/notes?created_after=2026-01-02T00%3A00%3A00Z&created_before=2026-01-01T00%3A00%3A00Z"},
+		{"updated range is reversed", "/api/notes?updated_after=2026-01-02T00%3A00%3A00Z&updated_before=2026-01-01T00%3A00%3A00Z"},
+		{"invalid metadata on search", "/api/search?q=anything&metadata=not-json"},
+		{"invalid time on search", "/api/search?q=anything&updated_before=not-a-time"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("error response is not JSON: %v", err)
+			}
+			if strings.TrimSpace(body["error"]) == "" {
+				t.Fatal("400 response has empty error message")
+			}
+		})
+	}
+}
+
+func TestSearchFiltersKeywordAndSemanticResults(t *testing.T) {
+	st := newMem()
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+	base := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	notes := []core.Note{
+		{
+			ID: "wanted", Project: "p", Title: "Shared title", Body: "shared keyword",
+			Tags: []string{"keep", "decision"}, Frontmatter: map[string]any{"kind": "decision"},
+			Created: base.Add(time.Hour), Updated: base.Add(time.Hour), Vector: []float32{1, 0},
+		},
+		{
+			ID: "wrong-project", Project: "q", Title: "Shared title", Body: "shared keyword",
+			Tags: []string{"keep", "decision"}, Frontmatter: map[string]any{"kind": "decision"},
+			Created: base.Add(time.Hour), Updated: base.Add(time.Hour), Vector: []float32{1, 0},
+		},
+		{
+			ID: "wrong-tags", Project: "p", Title: "Shared title", Body: "shared keyword",
+			Tags: []string{"keep"}, Frontmatter: map[string]any{"kind": "decision"},
+			Created: base.Add(time.Hour), Updated: base.Add(time.Hour), Vector: []float32{1, 0},
+		},
+		{
+			ID: "wrong-metadata", Project: "p", Title: "Shared title", Body: "shared keyword",
+			Tags: []string{"keep", "decision"}, Frontmatter: map[string]any{"kind": "note"},
+			Created: base.Add(time.Hour), Updated: base.Add(time.Hour), Vector: []float32{1, 0},
+		},
+		{
+			ID: "wrong-time", Project: "p", Title: "Shared title", Body: "shared keyword",
+			Tags: []string{"keep", "decision"}, Frontmatter: map[string]any{"kind": "decision"},
+			Created: base.Add(-time.Hour), Updated: base.Add(-time.Hour), Vector: []float32{1, 0},
+		},
+	}
+	for _, n := range notes {
+		if err := st.Upsert(context.Background(), n); err != nil {
+			t.Fatalf("upsert %s: %v", n.ID, err)
+		}
+	}
+
+	filterQuery := "project=p&tags=keep,decision&metadata=" + url.QueryEscape(`{"kind":"decision"}`) +
+		"&created_after=" + url.QueryEscape(base.Format(time.RFC3339)) +
+		"&created_before=" + url.QueryEscape(base.Add(2*time.Hour).Format(time.RFC3339)) +
+		"&updated_after=" + url.QueryEscape(base.Format(time.RFC3339)) +
+		"&updated_before=" + url.QueryEscape(base.Add(2*time.Hour).Format(time.RFC3339))
+	for _, kind := range []string{"keyword", "semantic"} {
+		t.Run(kind, func(t *testing.T) {
+			path := "/api/search?q=shared&kind=" + kind + "&" + filterQuery
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+			var hits []core.SearchHit
+			if err := json.Unmarshal(rec.Body.Bytes(), &hits); err != nil {
+				t.Fatal(err)
+			}
+			if len(hits) != 1 || hits[0].Note.ID != "wanted" {
+				t.Fatalf("hits = %+v, want only filtered note %q", hits, "wanted")
+			}
+			if hits[0].Kind != kind {
+				t.Fatalf("hit kind = %q, want %q", hits[0].Kind, kind)
+			}
+		})
+	}
+}
+
+func TestListLegacyArrayAndEmptyPagedNotesContracts(t *testing.T) {
+	st := newMem()
+	api := rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes?project=missing", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy empty status = %d: %s", rec.Code, rec.Body.String())
+	}
+	// NOTE: the legacy empty list currently serializes as JSON null because
+	// both store implementations return a nil slice. That is a pre-existing
+	// production behavior; this test deliberately only enforces the paged
+	// empty-array contract, not the legacy null quirk.
+	var legacyEmpty []core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacyEmpty); err != nil {
+		t.Fatalf("legacy empty response is not an array-compatible value: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes?cursor=&project=missing", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paged empty status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var page core.NotePage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode empty page: %v", err)
+	}
+	if page.Notes == nil {
+		t.Fatalf("empty paged notes = null, want []: %s", rec.Body.String())
+	}
+	if len(page.Notes) != 0 {
+		t.Fatalf("empty paged notes = %+v", page.Notes)
+	}
+	if page.NextCursor != "" {
+		t.Fatalf("empty paged next_cursor = %q, want empty", page.NextCursor)
+	}
+
+	// Without the cursor parameter the response must remain an array even for
+	// a non-empty result; adding the envelope unconditionally breaks clients.
+	if err := st.Upsert(context.Background(), core.Note{ID: "one", Title: "One", Body: "body"}); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var notes []core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &notes); err != nil {
+		t.Fatalf("legacy list response changed shape: %v", err)
+	}
+	if len(notes) != 1 || notes[0].ID != "one" {
+		t.Fatalf("legacy notes = %+v", notes)
+	}
+}
+
+func TestSearchForwardsStructuredFilters(t *testing.T) {
+	api := newAPI()
+	for _, b := range []string{
+		`{"title":"A","body":"alpha","project":"p","tags":["x"],"frontmatter":{"type":"decision"}}`,
+		`{"title":"B","body":"alpha","project":"p","tags":["x","y"],"frontmatter":{"type":"note"}}`,
+		`{"title":"C","body":"alpha","project":"q","tags":["x"],"frontmatter":{"type":"decision"}}`,
+	} {
+		req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		api.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=alpha&kind=keyword&project=p&tags=x,y&metadata=%7B%22type%22%3A%22note%22%7D", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var hits []core.SearchHit
+	if err := json.Unmarshal(rec.Body.Bytes(), &hits); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Note.Title != "B" {
+		t.Fatalf("search hits = %+v", hits)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=alpha&created_after=yesterday", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid filter status = %d, want 400", rec.Code)
 	}
 }

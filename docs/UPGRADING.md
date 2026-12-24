@@ -61,6 +61,13 @@ changes the `vector(N)` column and clears the existing vectors. It keeps the
 notes and their metadata. Set `ENGRAM_EMBED_DIMENSIONS` to the same value when
 the provider supports the `dimensions` request field.
 
+Migration 004 also records embedding-model provenance. A same-width model
+swap cannot be detected from the `vector(N)` type, so engram stores the model
+name and a generation number. Existing vectors receive generation `0` and are
+excluded from semantic search until re-embedded; new vectors use the current
+generation. The first write or search under the configured model initializes
+the generation automatically. A later model change advances it.
+
 After the upgrade, run a full re-embed:
 
 ```bash

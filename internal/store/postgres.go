@@ -99,7 +99,7 @@ func (p *Postgres) checkSchema(ctx context.Context) error {
 	}
 	// Verify columns this engram version depends on. Add to this list when a
 	// migration introduces a column the code requires.
-	required := []string{"id", "project", "title", "body", "embedding"}
+	required := []string{"id", "project", "title", "body", "embedding", "embedding_model", "embedding_generation"}
 	for _, col := range required {
 		var exists bool
 		if err := p.pool.QueryRow(ctx, `
@@ -172,10 +172,16 @@ func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) error {
 // for committing (or rolling back) the transaction, which lets UpsertTx batch
 // many writes into one atomic commit.
 func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	now := time.Now().UTC()
 	if n.Created.IsZero() {
-		n.Created = time.Now().UTC()
+		n.Created = now
 	}
-	n.Updated = time.Now().UTC()
+	// The engine owns update timestamps so list ordering and keyset cursors
+	// use the same value that is returned to callers. Keep a safe fallback for
+	// direct store users while preserving an explicitly supplied timestamp.
+	if n.Updated.IsZero() {
+		n.Updated = now
+	}
 	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
 	tags, _ := json.Marshal(orEmptySlice(n.Tags))
 
@@ -183,15 +189,20 @@ func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
 	if len(n.Vector) > 0 {
 		emb = pgvector.NewVector(n.Vector)
 	}
+	embeddingModel := n.EmbeddingModel
+	if embeddingModel == "" {
+		embeddingModel = "unknown"
+	}
 	_, err := tx.Exec(ctx, `
-INSERT INTO notes (id,project,title,body,frontmatter,tags,content_hash,embedding,created,updated)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+INSERT INTO notes (id,project,title,body,frontmatter,tags,content_hash,embedding,embedding_model,embedding_generation,created,updated)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 ON CONFLICT (id) DO UPDATE SET
   project=EXCLUDED.project, title=EXCLUDED.title, body=EXCLUDED.body, frontmatter=EXCLUDED.frontmatter,
   tags=EXCLUDED.tags, content_hash=EXCLUDED.content_hash, embedding=EXCLUDED.embedding,
+  embedding_model=EXCLUDED.embedding_model, embedding_generation=EXCLUDED.embedding_generation,
   updated=EXCLUDED.updated`,
 		n.ID, n.Project, n.Title, n.Body, string(fm), string(tags), n.ContentHash, emb,
-		n.Created, n.Updated)
+		embeddingModel, n.EmbeddingGeneration, n.Created, n.Updated)
 	if err != nil {
 		return err
 	}
@@ -228,7 +239,7 @@ func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
 // noteColumns is the exact column list scanOne/scanMany decode. The final
 // column is the vector rendered as text so SQL NULL can be distinguished from
 // an actual value. Every query feeding those scanners must use this list.
-const noteColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding::text,'')"
+const noteColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding::text,''),COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0)"
 
 func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.Note, error) {
 	row := p.pool.QueryRow(ctx, q, args...)
@@ -237,7 +248,7 @@ func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.No
 		fm, tags []byte
 		vector   string
 	)
-	if err := row.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector); err != nil {
+	if err := row.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector, &n.EmbeddingModel, &n.EmbeddingGeneration); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(fm, &n.Frontmatter); err != nil {
@@ -291,20 +302,104 @@ func (p *Postgres) Delete(ctx context.Context, id string) error {
 }
 
 func (p *Postgres) List(ctx context.Context, project string, limit, offset int) ([]core.Note, error) {
-	if limit <= 0 {
-		limit = 50
+	return p.ListFiltered(ctx, core.ListQuery{
+		Filter: core.NoteFilter{Project: project}, Limit: limit, Offset: offset,
+	})
+}
+
+// filterSQL builds the shared WHERE clause for list, semantic, and keyword
+// queries. The placeholder numbering starts at startAt and returns the next
+// free position, so callers can splice in ranking parameters.
+func filterSQL(f core.NoteFilter, startAt int) (string, []any, int) {
+	var conds []string
+	var args []any
+	next := startAt
+	placeholder := func(v any) string {
+		args = append(args, v)
+		s := fmt.Sprintf("$%d", next)
+		next++
+		return s
 	}
-	var err error
-	var rows pgx.Rows
-	if project != "" {
-		rows, err = p.pool.Query(ctx, `SELECT `+noteColumns+` FROM notes WHERE project=$1 ORDER BY updated DESC LIMIT $2 OFFSET $3`, project, limit, offset)
+	if f.Project != "" {
+		conds = append(conds, "project = "+placeholder(f.Project))
+	}
+	if len(f.Tags) > 0 {
+		// tags is a JSONB array. JSONB containment (@>) only matches when the
+		// right operand has the same array shape, so wrap each tag as a
+		// one-element array and AND them: tags @> '["a"]' AND tags @> '["b"]'.
+		for _, tag := range f.Tags {
+			rawTag, _ := json.Marshal(tag)
+			conds = append(conds, "tags @> "+placeholder("["+string(rawTag)+"]")+"::jsonb")
+		}
+	}
+	if f.CreatedAfter != nil {
+		conds = append(conds, "created >= "+placeholder(*f.CreatedAfter))
+	}
+	if f.CreatedBefore != nil {
+		conds = append(conds, "created <= "+placeholder(*f.CreatedBefore))
+	}
+	if f.UpdatedAfter != nil {
+		conds = append(conds, "updated >= "+placeholder(*f.UpdatedAfter))
+	}
+	if f.UpdatedBefore != nil {
+		conds = append(conds, "updated <= "+placeholder(*f.UpdatedBefore))
+	}
+	if len(f.Metadata) > 0 {
+		raw, _ := json.Marshal(f.Metadata)
+		conds = append(conds, "frontmatter @> "+placeholder(string(raw))+"::jsonb")
+	}
+	if len(conds) == 0 {
+		return "", args, next
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args, next
+}
+
+func (p *Postgres) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.Note, error) {
+	if q.Limit <= 0 {
+		q.Limit = 50
+	}
+	where, args, next := filterSQL(q.Filter, 1)
+	var sb strings.Builder
+	sb.WriteString(`SELECT ` + noteColumns + ` FROM notes`)
+	sb.WriteString(where)
+	if q.After != nil {
+		// (updated,id) keyset comparison: strictly older, or same instant
+		// with a smaller id. This is stable under concurrent inserts.
+		cond := ""
+		if where == "" {
+			cond = " WHERE "
+		} else {
+			cond = " AND "
+		}
+		updatedPh := fmt.Sprintf("$%d", next)
+		args = append(args, q.After.Updated)
+		next++
+		idPh := fmt.Sprintf("$%d", next)
+		args = append(args, q.After.ID)
+		next++
+		sb.WriteString(cond + `(updated < ` + updatedPh + ` OR (updated = ` + updatedPh + ` AND id < ` + idPh + `))`)
+		sb.WriteString(` ORDER BY updated DESC, id DESC LIMIT `)
 	} else {
-		rows, err = p.pool.Query(ctx, `SELECT `+noteColumns+` FROM notes ORDER BY updated DESC LIMIT $1 OFFSET $2`, limit, offset)
+		sb.WriteString(` ORDER BY updated DESC, id DESC LIMIT `)
 	}
+	limitPh := fmt.Sprintf("$%d", next)
+	args = append(args, q.Limit)
+	next++
+	sb.WriteString(limitPh)
+	if q.After == nil && q.Offset > 0 {
+		offPh := fmt.Sprintf("$%d", next)
+		args = append(args, q.Offset)
+		sb.WriteString(" OFFSET " + offPh)
+	}
+	rows, err := p.pool.Query(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, err
 	}
-	return p.scanMany(rows)
+	notes, err := p.scanMany(rows)
+	if err != nil {
+		return nil, err
+	}
+	return notes, nil
 }
 
 // ListAfter returns up to `limit` notes whose ID is lexicographically greater
@@ -336,7 +431,7 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 			fm, tags []byte
 			vector   string
 		)
-		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector); err != nil {
+		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector, &n.EmbeddingModel, &n.EmbeddingGeneration); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(fm, &n.Frontmatter); err != nil {
@@ -397,7 +492,13 @@ func (p *Postgres) Count(ctx context.Context) (int, error) {
 // written while the embed endpoint was down. Reembed's default mode uses
 // this to backfill only what's missing instead of rebuilding every vector.
 func (p *Postgres) MissingVectorIDs(ctx context.Context) ([]string, error) {
-	rows, err := p.pool.Query(ctx, `SELECT id FROM notes WHERE embedding IS NULL`)
+	rows, err := p.pool.Query(ctx, `
+SELECT id FROM notes
+WHERE embedding IS NULL
+   OR (
+     EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '')
+     AND embedding_generation <> (SELECT generation FROM embedding_meta WHERE id = TRUE)
+   )`)
 	if err != nil {
 		return nil, err
 	}
@@ -416,6 +517,29 @@ func (p *Postgres) MissingVectorIDs(ctx context.Context) ([]string, error) {
 // Stats gathers summary counts with a handful of aggregate queries. It is
 // meant for occasional dashboard/CLI use, not a hot path, so a few round
 // trips (rather than one large UNION) keeps each query simple and readable.
+func (p *Postgres) EmbeddingState(ctx context.Context) (core.EmbeddingState, error) {
+	var st core.EmbeddingState
+	err := p.pool.QueryRow(ctx,
+		`SELECT model, generation FROM embedding_meta WHERE id = TRUE`).Scan(&st.Model, &st.Generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return core.EmbeddingState{}, nil
+	}
+	if err != nil {
+		return core.EmbeddingState{}, err
+	}
+	return st, nil
+}
+
+func (p *Postgres) SetEmbeddingState(ctx context.Context, model string, generation int64) error {
+	_, err := p.pool.Exec(ctx, `
+INSERT INTO embedding_meta (id, model, generation, updated)
+VALUES (TRUE, $1, $2, now())
+ON CONFLICT (id) DO UPDATE SET
+  model = EXCLUDED.model, generation = EXCLUDED.generation, updated = now()`,
+		model, generation)
+	return err
+}
+
 func (p *Postgres) Stats(ctx context.Context) (core.Stats, error) {
 	var st core.Stats
 
@@ -451,7 +575,7 @@ GROUP BY project ORDER BY project`)
 		return st, fmt.Errorf("count links: %w", err)
 	}
 
-	if err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notes WHERE embedding IS NULL`).Scan(&st.NotesMissingVector); err != nil {
+	if err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notes WHERE embedding IS NULL OR (EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '') AND embedding_generation <> (SELECT generation FROM embedding_meta WHERE id = TRUE))`).Scan(&st.NotesMissingVector); err != nil {
 		return st, fmt.Errorf("count notes missing vector: %w", err)
 	}
 
@@ -466,28 +590,39 @@ GROUP BY project ORDER BY project`)
 // SearchSemantic runs pgvector KNN directly in SQL — the DB does the ranking,
 // so this scales with the HNSW index instead of pulling all vectors into Go.
 func (p *Postgres) SearchSemantic(ctx context.Context, project string, query []float32, limit int) ([]core.SearchHit, error) {
+	return p.SearchSemanticFiltered(ctx, core.NoteFilter{Project: project}, query, limit)
+}
+
+func (p *Postgres) SearchSemanticFiltered(ctx context.Context, f core.NoteFilter, query []float32, limit int) ([]core.SearchHit, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	var rows pgx.Rows
-	var err error
-	if project != "" {
-		rows, err = p.pool.Query(ctx, `
-SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,
-       1 - (embedding <=> $1) AS score
-FROM notes
-WHERE embedding IS NOT NULL AND project=$3
-ORDER BY embedding <=> $1
-LIMIT $2`, pgvector.NewVector(query), limit, project)
+	// The vector literal is $1; structured filters follow it, then LIMIT.
+	where, args, next := filterSQL(f, 2)
+	args = append([]any{pgvector.NewVector(query)}, args...)
+	limitPh := fmt.Sprintf("$%d", next)
+	args = append(args, limit)
+	if where == "" {
+		where = ` WHERE embedding IS NOT NULL
+   AND (
+     NOT EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '')
+     OR embedding_generation = (SELECT generation FROM embedding_meta WHERE id = TRUE)
+   )`
 	} else {
-		rows, err = p.pool.Query(ctx, `
-SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,
-       1 - (embedding <=> $1) AS score
-FROM notes
-WHERE embedding IS NOT NULL
-ORDER BY embedding <=> $1
-LIMIT $2`, pgvector.NewVector(query), limit)
+		where += ` AND embedding IS NOT NULL
+   AND (
+     NOT EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '')
+     OR embedding_generation = (SELECT generation FROM embedding_meta WHERE id = TRUE)
+   )`
 	}
+	q := `
+SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,
+       COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0),
+       1 - (embedding <=> $1) AS score
+FROM notes` + where + `
+ORDER BY embedding <=> $1
+LIMIT ` + limitPh
+	rows, err := p.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -499,7 +634,7 @@ LIMIT $2`, pgvector.NewVector(query), limit)
 			fm, tags []byte
 			score    float64
 		)
-		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &score); err != nil {
+		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &n.EmbeddingModel, &n.EmbeddingGeneration, &score); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(fm, &n.Frontmatter)
@@ -523,28 +658,31 @@ LIMIT $2`, pgvector.NewVector(query), limit)
 }
 
 func (p *Postgres) KeywordSearch(ctx context.Context, project, q string, limit int) ([]core.Note, error) {
+	return p.KeywordSearchFiltered(ctx, core.NoteFilter{Project: project}, q, limit)
+}
+
+func (p *Postgres) KeywordSearchFiltered(ctx context.Context, f core.NoteFilter, q string, limit int) ([]core.Note, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	var rows pgx.Rows
-	var err error
-	if project != "" {
-		rows, err = p.pool.Query(ctx, `
-SELECT `+noteColumns+`
-FROM notes
-WHERE (to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
-   OR lower(title) LIKE '%' || lower($1) || '%') AND project=$3
-ORDER BY ts_rank(to_tsvector('english', title || ' ' || body), plainto_tsquery('english', $1)) DESC
-LIMIT $2`, q, limit, project)
+	// The query text is $1; structured filters follow it, then LIMIT.
+	where, args, next := filterSQL(f, 2)
+	args = append([]any{q}, args...)
+	limitPh := fmt.Sprintf("$%d", next)
+	args = append(args, limit)
+	base := `(to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
+   OR lower(title) LIKE '%' || lower($1) || '%')`
+	if where == "" {
+		where = " WHERE " + base
 	} else {
-		rows, err = p.pool.Query(ctx, `
-SELECT `+noteColumns+`
-FROM notes
-WHERE to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
-   OR lower(title) LIKE '%' || lower($1) || '%'
-ORDER BY ts_rank(to_tsvector('english', title || ' ' || body), plainto_tsquery('english', $1)) DESC
-LIMIT $2`, q, limit)
+		where += " AND " + base
 	}
+	sql := `
+SELECT ` + noteColumns + `
+FROM notes` + where + `
+ORDER BY ts_rank(to_tsvector('english', title || ' ' || body), plainto_tsquery('english', $1)) DESC
+LIMIT ` + limitPh
+	rows, err := p.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

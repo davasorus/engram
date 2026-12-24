@@ -49,6 +49,13 @@ func (m *memStore) List(_ context.Context, _ string, limit, offset int) ([]core.
 	}
 	return out, nil
 }
+func (m *memStore) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.Note, error) {
+	return m.List(ctx, q.Filter.Project, q.Limit, q.Offset)
+}
+func (m *memStore) EmbeddingState(_ context.Context) (core.EmbeddingState, error) {
+	return core.EmbeddingState{}, nil
+}
+func (m *memStore) SetEmbeddingState(_ context.Context, _ string, _ int64) error { return nil }
 func (m *memStore) ListAfter(_ context.Context, afterID string, limit int) ([]core.Note, error) {
 	var out []core.Note
 	for _, n := range m.notes {
@@ -89,6 +96,12 @@ func (m *memStore) KeywordSearch(_ context.Context, _ string, q string, _ int) (
 		}
 	}
 	return out, nil
+}
+func (m *memStore) SearchSemanticFiltered(ctx context.Context, f core.NoteFilter, q []float32, limit int) ([]core.SearchHit, error) {
+	return m.SearchSemantic(ctx, f.Project, q, limit)
+}
+func (m *memStore) KeywordSearchFiltered(ctx context.Context, f core.NoteFilter, q string, limit int) ([]core.Note, error) {
+	return m.KeywordSearch(ctx, f.Project, q, limit)
 }
 func (m *memStore) Backlinks(_ context.Context, _ string, _ string) ([]core.Backlink, error) {
 	return nil, nil

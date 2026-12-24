@@ -175,8 +175,24 @@ h1 { font-size: 24px; margin: 0 0 16px; }
   padding: 12px 16px; border-radius: 10px; font-size: 16px;
 }
 .searchpage-input:focus { outline: none; border-color: var(--accent); }
-.searchpage-modes { margin-top: 10px; display: flex; gap: 18px; align-items: center; font-size: 13px; }
+.searchpage-timefilters { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 10px; }
+.searchpage-timefilters label { color: var(--dim); font-size: 12px; }
+.searchpage-timefilters input {
+  display: block; width: 230px; max-width: 100%; margin-top: 3px;
+  background: var(--panel); border: 1px solid var(--line); color: var(--ink);
+  padding: 6px 9px; border-radius: 7px; font: 12px var(--mono);
+}
+.searchpage-timefilters input:focus { outline: none; border-color: var(--accent); }
+.searchpage-modes { margin-top: 10px; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 13px; }
 .searchpage-modes label { cursor: pointer; }
+.searchpage-modes button {
+  background: var(--bg); border: 1px solid var(--line); color: var(--ink);
+  padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.listfilters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.listfilters input { background: var(--panel); border: 1px solid var(--line); color: var(--ink); padding: 7px 10px; border-radius: 6px; }
+.listfilters button { background: var(--bg); border: 1px solid var(--line); color: var(--ink); padding: 7px 12px; border-radius: 6px; cursor: pointer; }
+.pager { margin: 14px 0; }
 .results-meta { font-size: 12px; color: var(--dim); margin-bottom: 10px; text-transform: uppercase; letter-spacing: .04em; }
 .hit-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hit-title { font-size: 16px; font-weight: 600; }

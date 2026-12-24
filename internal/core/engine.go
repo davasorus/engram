@@ -19,6 +19,14 @@ type Engine struct {
 	store      Store
 	embedder   Embedder
 	summarizer Summarizer // optional; nil when no completion endpoint is configured
+
+	// embedding state is resolved once per process and cached. Writes and
+	// re-embeds tag their vectors with this model/generation so a model swap
+	// cannot silently mix incompatible vectors.
+	embedMu    sync.Mutex
+	embedModel string
+	embedGen   int64
+	embedReady bool
 }
 
 func NewEngine(s Store, e Embedder) *Engine {
@@ -66,10 +74,17 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		return nil, err
 	}
 
+	embedModel, embedGen, err := e.embeddingState(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve embedding state: %w", err)
+	}
+
 	// Reuse the existing vector when the embedding input is unchanged. The
-	// hash covers the body and the title check covers title-only edits; this
-	// avoids a needless embed round-trip on metadata-only edits.
+	// hash covers the body and the title check covers title-only edits; the
+	// generation check prevents an old model's vector from being carried
+	// forward after a same-dimension model swap.
 	var vector []float32
+	vectorModel, vectorGen := "", int64(0)
 	existing, err := e.store.Get(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get existing note: %w", err)
@@ -77,9 +92,11 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	// The embedding input includes the title, so a title-only edit must not
 	// reuse the old vector even though the body hash is unchanged.
 	contentUnchanged := existing != nil && existing.Title == in.Title &&
-		existing.ContentHash == hash && len(existing.Vector) > 0
+		existing.ContentHash == hash && len(existing.Vector) > 0 &&
+		existing.EmbeddingGeneration == embedGen
 	if contentUnchanged {
 		vector = existing.Vector
+		vectorModel, vectorGen = existing.EmbeddingModel, existing.EmbeddingGeneration
 	} else {
 		v, err := e.embedder.Embed(ctx, embedText(in.Title, in.Body))
 		if err != nil {
@@ -91,25 +108,31 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 			log.Printf("core: embed %q: %v; saving without vector", id, err)
 		} else {
 			vector = v
+			vectorModel, vectorGen = embedModel, embedGen
 		}
 	}
 
 	n := Note{
-		ID:          id,
-		Project:     in.Project,
-		Title:       in.Title,
-		Body:        in.Body,
-		Frontmatter: frontmatter,
-		Tags:        tags,
-		Links:       parseLinks(in.Body, in.Project),
-		ContentHash: hash,
-		Vector:      vector,
+		ID:                  id,
+		Project:             in.Project,
+		Title:               in.Title,
+		Body:                in.Body,
+		Frontmatter:         frontmatter,
+		Tags:                tags,
+		Links:               parseLinks(in.Body, in.Project),
+		ContentHash:         hash,
+		Vector:              vector,
+		EmbeddingModel:      vectorModel,
+		EmbeddingGeneration: vectorGen,
 	}
 	if existing != nil {
 		n.Created = existing.Created
 	} else {
 		n.Created = time.Now().UTC()
 	}
+	// Updated is the list ordering and keyset-pagination key. It must be
+	// refreshed on every write, including metadata-only edits.
+	n.Updated = time.Now().UTC()
 	if err := e.store.Upsert(ctx, n); err != nil {
 		return nil, err
 	}
@@ -194,14 +217,73 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 }
 
 func (e *Engine) List(ctx context.Context, project string, limit, offset int) ([]Note, error) {
-	if project != "" {
-		if err := validateID(project); err != nil {
-			return nil, invalidf("invalid project: %s", err.Error())
-		}
+	return e.ListFiltered(ctx, ListQuery{
+		Filter: NoteFilter{Project: project}, Limit: limit, Offset: offset,
+	})
+}
+
+// ListFiltered validates and normalizes a structured filter before querying.
+// Only keyset paging (q.After != nil) returns a next-page cursor; the plain
+// ListFiltered path continues to use legacy limit/offset semantics.
+func (e *Engine) ListFiltered(ctx context.Context, q ListQuery) ([]Note, error) {
+	if err := validateFilter(q.Filter); err != nil {
+		return nil, err
 	}
-	limit = clampLimit(limit, DefaultSearchLimit, MaxListLimit)
-	offset = clampOffset(offset)
-	return e.store.List(ctx, project, limit, offset)
+	q.Limit = clampLimit(q.Limit, DefaultSearchLimit, MaxListLimit)
+	q.Offset = clampOffset(q.Offset)
+	var (
+		notes []Note
+		err   error
+	)
+	if q.After == nil && onlyProjectFilter(q.Filter) {
+		notes, err = e.store.List(ctx, q.Filter.Project, q.Limit, q.Offset)
+	} else {
+		notes, err = e.store.ListFiltered(ctx, q)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if notes == nil {
+		notes = []Note{}
+	}
+	return notes, nil
+}
+
+// onlyProjectFilter reports whether f is representable by the original
+// Store list/search methods. Keeping those calls for project-only requests
+// preserves their failure and scoping behavior; richer filters take the
+// filtered path.
+func onlyProjectFilter(f NoteFilter) bool {
+	return len(f.Tags) == 0 &&
+		f.CreatedAfter == nil && f.CreatedBefore == nil &&
+		f.UpdatedAfter == nil && f.UpdatedBefore == nil &&
+		len(f.Metadata) == 0
+}
+
+// ListPage is the cursor-pagination counterpart to List. It fetches one
+// extra row to determine whether a next cursor exists.
+func (e *Engine) ListPage(ctx context.Context, q ListQuery) (NotePage, error) {
+	if err := validateFilter(q.Filter); err != nil {
+		return NotePage{}, err
+	}
+	q.Limit = clampLimit(q.Limit, DefaultSearchLimit, MaxListLimit)
+	q.Offset = clampOffset(q.Offset)
+	fetch := q
+	fetch.Limit = q.Limit + 1
+	notes, err := e.store.ListFiltered(ctx, fetch)
+	if err != nil {
+		return NotePage{}, err
+	}
+	page := NotePage{Notes: notes}
+	if len(notes) > q.Limit {
+		page.Notes = notes[:q.Limit]
+		last := page.Notes[len(page.Notes)-1]
+		page.NextCursor = EncodeCursor(NoteCursor{Updated: last.Updated, ID: last.ID})
+	}
+	if page.Notes == nil {
+		page.Notes = []Note{}
+	}
+	return page, nil
 }
 
 func (e *Engine) Count(ctx context.Context) (int, error) {
@@ -252,32 +334,61 @@ func (e *Engine) Health(ctx context.Context, probe bool) (Health, error) {
 // default mode degrades to keyword. If project is non-empty, results are
 // scoped to that project.
 func (e *Engine) Search(ctx context.Context, project, query string, limit int, kind string) ([]SearchHit, error) {
+	return e.SearchFiltered(ctx, NoteFilter{Project: project}, query, limit, kind)
+}
+
+// SearchFiltered is Search with composable structured filters. Semantic and
+// hybrid paths pass the filter into the store's vector query; the keyword
+// fallback applies the same filter so behavior stays consistent when the
+// embedder is unavailable.
+func (e *Engine) SearchFiltered(ctx context.Context, f NoteFilter, query string, limit int, kind string) ([]SearchHit, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, invalidf("query is required")
 	}
-	if project != "" {
-		if err := validateID(project); err != nil {
-			return nil, invalidf("invalid project: %s", err.Error())
-		}
+	if err := validateFilter(f); err != nil {
+		return nil, err
 	}
 	limit = clampLimit(limit, DefaultSearchLimit, MaxSearchLimit)
+	// Resolve model state before semantic retrieval too. A process that only
+	// serves searches after a model swap must advance the generation now;
+	// otherwise its new query vector is compared against the old model's
+	// vectors until the first write happens to initialize state.
+	if kind != "keyword" {
+		if _, _, err := e.embeddingState(ctx); err != nil {
+			return nil, fmt.Errorf("resolve embedding state: %w", err)
+		}
+	}
 	switch kind {
 	case "keyword":
-		return e.keyword(ctx, project, query, limit)
+		return e.keyword(ctx, f, query, limit)
 	case "hybrid":
-		return e.hybrid(ctx, project, query, limit)
+		return e.hybrid(ctx, f, query, limit)
 	}
 	// semantic (default)
 	qv, err := e.embedder.Embed(ctx, query)
 	if err != nil {
 		// Embedding unavailable (e.g. LM Studio down): degrade to keyword.
-		return e.keyword(ctx, project, query, limit)
+		return e.keyword(ctx, f, query, limit)
 	}
-	return e.store.SearchSemantic(ctx, project, qv, limit)
+	hits, err := e.semanticSearch(ctx, f, qv, limit)
+	if err != nil {
+		return nil, err
+	}
+	return hits, nil
 }
 
-func (e *Engine) keyword(ctx context.Context, project, query string, limit int) ([]SearchHit, error) {
-	notes, err := e.store.KeywordSearch(ctx, project, query, limit)
+// semanticSearch runs vector retrieval. Project-only calls use the original
+// store method so scoping and backend-specific behavior stay unchanged;
+// richer filters use the filtered variant.
+func (e *Engine) semanticSearch(ctx context.Context, f NoteFilter, query []float32, limit int) ([]SearchHit, error) {
+	if onlyProjectFilter(f) {
+		return e.store.SearchSemantic(ctx, f.Project, query, limit)
+	}
+	return e.store.SearchSemanticFiltered(ctx, f, query, limit)
+}
+
+func (e *Engine) keyword(ctx context.Context, f NoteFilter, query string, limit int) ([]SearchHit, error) {
+	notes, err := e.keywordNotes(ctx, f, query, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +397,13 @@ func (e *Engine) keyword(ctx context.Context, project, query string, limit int) 
 		hits = append(hits, SearchHit{Note: n, Score: 1.0, Kind: "keyword"})
 	}
 	return hits, nil
+}
+
+func (e *Engine) keywordNotes(ctx context.Context, f NoteFilter, query string, limit int) ([]Note, error) {
+	if onlyProjectFilter(f) {
+		return e.store.KeywordSearch(ctx, f.Project, query, limit)
+	}
+	return e.store.KeywordSearchFiltered(ctx, f, query, limit)
 }
 
 // hybridRRFK is the rank-fusion constant used by Reciprocal Rank Fusion
@@ -299,7 +417,7 @@ const hybridRRFK = 60
 // normalize scores that live on different scales (cosine similarity vs.
 // text-search relevance), and a note that both searches agree on ranks
 // higher than one that only one search finds.
-func (e *Engine) hybrid(ctx context.Context, project, query string, limit int) ([]SearchHit, error) {
+func (e *Engine) hybrid(ctx context.Context, f NoteFilter, query string, limit int) ([]SearchHit, error) {
 	// Pull more candidates than limit from each side so fusion has enough to
 	// re-rank from; a note strong in one list but weak in the other still
 	// needs to be present in both candidate sets to be scored fairly.
@@ -309,9 +427,9 @@ func (e *Engine) hybrid(ctx context.Context, project, query string, limit int) (
 	var semErr error
 	qv, embErr := e.embedder.Embed(ctx, query)
 	if embErr == nil {
-		semanticHits, semErr = e.store.SearchSemantic(ctx, project, qv, fetchLimit)
+		semanticHits, semErr = e.semanticSearch(ctx, f, qv, fetchLimit)
 	}
-	keywordNotes, kwErr := e.store.KeywordSearch(ctx, project, query, fetchLimit)
+	keywordNotes, kwErr := e.keywordNotes(ctx, f, query, fetchLimit)
 
 	// Only fail if both signals are unavailable; a single degraded side still
 	// yields a usable (if narrower) result set.
@@ -380,9 +498,15 @@ func (e *Engine) SuggestLinks(ctx context.Context, id string, limit int) ([]Sear
 		return nil, notFoundf("note %q not found", id)
 	}
 	limit = clampLimit(limit, DefaultSearchLimit, MaxSearchLimit)
+	_, generation, err := e.embeddingState(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve embedding state: %w", err)
+	}
 
 	vec := n.Vector
-	if len(vec) == 0 {
+	// A vector left by an older model is not a valid query for the current
+	// generation, even when the dimensions match.
+	if len(vec) == 0 || n.EmbeddingGeneration != generation {
 		v, err := e.embedder.Embed(ctx, embedText(n.Title, n.Body))
 		if err != nil {
 			return nil, fmt.Errorf("embed: %w", err)
@@ -458,11 +582,18 @@ func (e *Engine) Summarize(ctx context.Context, id string) (string, error) {
 }
 
 // Reembed rebuilds vectors. When full is false (the default, cheap mode), it
-// only backfills notes with no vector yet (e.g. written while the embedder
-// was down) via the store's MissingVectorIDs. When full is true, it rebuilds
-// every note's vector unconditionally, e.g. after an embedding-model change.
+// backfills notes that have no vector yet (e.g. written while the embedder was
+// down) and notes whose vector belongs to an older embedding-model generation
+// via the store's MissingVectorIDs. When full is true, it rebuilds every note's
+// vector unconditionally, e.g. after an embedding-model change.
 // Returns the number re-embedded.
 func (e *Engine) Reembed(ctx context.Context, full bool) (int, error) {
+	// Re-embedding must observe a model change even when this process has
+	// not written or searched since startup; otherwise stale vectors would
+	// not be selected for the cheap missing/stale backfill.
+	if _, _, err := e.embeddingState(ctx); err != nil {
+		return 0, fmt.Errorf("resolve embedding state: %w", err)
+	}
 	if full {
 		return e.reembedAll(ctx)
 	}
@@ -592,12 +723,61 @@ func (e *Engine) reembedOneTx(ctx context.Context, tx Tx, note Note) error {
 		return fmt.Errorf("reembed %q: %w", note.ID, err)
 	}
 	note.Vector = v
+	note.EmbeddingModel = e.embedModel
+	note.EmbeddingGeneration = e.embedGen
 	note.Links = parseLinks(note.Body, note.Project)
 	note.ContentHash = hashBody(note.Body)
 	if tx != nil {
 		return e.store.UpsertTx(ctx, tx, note)
 	}
 	return e.store.Upsert(ctx, note)
+}
+
+// embeddingState resolves and caches the configured model identity and
+// its generation. The first call records a generation-1 entry; subsequent
+// calls with a different model name advance the generation. This runs once
+// per process, so a restart with a changed model detects the swap even when
+// the vector width is unchanged.
+func (e *Engine) embeddingState(ctx context.Context) (string, int64, error) {
+	e.embedMu.Lock()
+	defer e.embedMu.Unlock()
+	if e.embedReady {
+		return e.embedModel, e.embedGen, nil
+	}
+	model := strings.TrimSpace(e.embedder.Model())
+	state, err := e.store.EmbeddingState(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	gen := state.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	if state.Model != model {
+		if state.Model != "" {
+			gen = state.Generation + 1
+			if gen <= 0 {
+				gen = 1
+			}
+		}
+		if err := e.store.SetEmbeddingState(ctx, model, gen); err != nil {
+			return "", 0, err
+		}
+	}
+	e.embedModel, e.embedGen, e.embedReady = model, gen, true
+	return model, gen, nil
+}
+
+// EmbeddingStatus reports the configured model and the generation recorded
+// in the store, including whether a restart observed a model change. It is
+// intended for health/stats surfaces.
+func (e *Engine) EmbeddingStatus(ctx context.Context) (EmbeddingState, bool, error) {
+	state, err := e.store.EmbeddingState(ctx)
+	if err != nil {
+		return EmbeddingState{}, false, err
+	}
+	model := strings.TrimSpace(e.embedder.Model())
+	return state, state.Model != "" && state.Model != model, nil
 }
 
 // --- helpers ----------------------------------------------------------------

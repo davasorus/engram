@@ -78,15 +78,41 @@ func (a *Adapter) HTTPHandler() http.Handler {
 
 // --- tool input types (the SDK derives JSON schemas from these) ------------
 
+func filterFromParts(project string, tags []string, createdAfter, createdBefore, updatedAfter, updatedBefore string, metadata map[string]any) (core.NoteFilter, error) {
+	f := core.NoteFilter{Project: project, Tags: tags, Metadata: metadata}
+	for _, p := range []struct {
+		raw string
+		dst **time.Time
+	}{
+		{createdAfter, &f.CreatedAfter},
+		{createdBefore, &f.CreatedBefore},
+		{updatedAfter, &f.UpdatedAfter},
+		{updatedBefore, &f.UpdatedBefore},
+	} {
+		t, err := core.ParseFilterTime(p.raw)
+		if err != nil {
+			return core.NoteFilter{}, err
+		}
+		*p.dst = t
+	}
+	return f, nil
+}
+
 type searchIn struct {
-	Query        string `json:"query" jsonschema:"the natural-language search query"`
-	Project      string `json:"project,omitempty" jsonschema:"restrict to this project scope (optional; omit to search all)"`
-	Limit        int    `json:"limit,omitempty" jsonschema:"max results (default 10)"`
-	Kind         string `json:"kind,omitempty" jsonschema:"'semantic' (default), 'keyword', or 'hybrid' (combines both)"`
-	ExcerptChars int    `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of each note body to return; 0 returns the full body"`
-	IncludeBody  *bool  `json:"include_body,omitempty" jsonschema:"include note bodies in results (default true); set false to return metadata and scores only"`
-	IncludeLinks *bool  `json:"include_links,omitempty" jsonschema:"include outgoing wikilinks in results (default true)"`
-	MaxChars     int    `json:"max_chars,omitempty" jsonschema:"total character budget for all returned note bodies; 0 means no budget"`
+	Query         string         `json:"query" jsonschema:"the natural-language search query"`
+	Project       string         `json:"project,omitempty" jsonschema:"restrict to this project scope (optional; omit to search all)"`
+	Limit         int            `json:"limit,omitempty" jsonschema:"max results (default 10)"`
+	Kind          string         `json:"kind,omitempty" jsonschema:"'semantic' (default), 'keyword', or 'hybrid' (combines both)"`
+	ExcerptChars  int            `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of each note body to return; 0 returns the full body"`
+	IncludeBody   *bool          `json:"include_body,omitempty" jsonschema:"include note bodies in results (default true); set false to return metadata and scores only"`
+	IncludeLinks  *bool          `json:"include_links,omitempty" jsonschema:"include outgoing wikilinks in results (default true)"`
+	MaxChars      int            `json:"max_chars,omitempty" jsonschema:"total character budget for all returned note bodies; 0 means no budget"`
+	Tags          []string       `json:"tags,omitempty" jsonschema:"require all of these tags (optional)"`
+	CreatedAfter  string         `json:"created_after,omitempty" jsonschema:"RFC3339 lower bound on creation time (optional)"`
+	CreatedBefore string         `json:"created_before,omitempty" jsonschema:"RFC3339 upper bound on creation time (optional)"`
+	UpdatedAfter  string         `json:"updated_after,omitempty" jsonschema:"RFC3339 lower bound on update time (optional)"`
+	UpdatedBefore string         `json:"updated_before,omitempty" jsonschema:"RFC3339 upper bound on update time (optional)"`
+	Metadata      map[string]any `json:"metadata,omitempty" jsonschema:"JSONB metadata containment filter (optional)"`
 }
 type readIn struct {
 	ID string `json:"id" jsonschema:"the note id"`
@@ -115,9 +141,17 @@ type summarizeIn struct {
 	ID string `json:"id" jsonschema:"note id to summarize"`
 }
 type listIn struct {
-	Project string `json:"project,omitempty" jsonschema:"restrict to this project scope (optional)"`
-	Limit   int    `json:"limit,omitempty"`
-	Offset  int    `json:"offset,omitempty"`
+	Project       string         `json:"project,omitempty" jsonschema:"restrict to this project scope (optional)"`
+	Limit         int            `json:"limit,omitempty"`
+	Offset        int            `json:"offset,omitempty"`
+	Tags          []string       `json:"tags,omitempty" jsonschema:"require all of these tags (optional)"`
+	CreatedAfter  string         `json:"created_after,omitempty" jsonschema:"RFC3339 lower bound on creation time (optional)"`
+	CreatedBefore string         `json:"created_before,omitempty" jsonschema:"RFC3339 upper bound on creation time (optional)"`
+	UpdatedAfter  string         `json:"updated_after,omitempty" jsonschema:"RFC3339 lower bound on update time (optional)"`
+	UpdatedBefore string         `json:"updated_before,omitempty" jsonschema:"RFC3339 upper bound on update time (optional)"`
+	Metadata      map[string]any `json:"metadata,omitempty" jsonschema:"JSONB metadata containment filter (optional)"`
+	Cursor        string         `json:"cursor,omitempty" jsonschema:"opaque keyset cursor; continue a prior page"`
+	Paginate      bool           `json:"paginate,omitempty" jsonschema:"set true to receive a {notes,next_cursor} envelope; use cursor to continue"`
 }
 type deleteIn struct {
 	ID string `json:"id" jsonschema:"note id to delete"`
@@ -225,7 +259,11 @@ func (a *Adapter) registerTools() {
 			Name:        "mem_search",
 			Description: "Search the agent's memory by meaning (semantic), by keyword, or with hybrid rank fusion of both. Returns ranked notes with scores. Use excerpt_chars, include_body, include_links, and max_chars to keep responses within a context budget; use mem_read for full note content.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
-			hits, err := a.eng.Search(ctx, in.Project, in.Query, in.Limit, in.Kind)
+			filter, err := filterFromParts(in.Project, in.Tags, in.CreatedAfter, in.CreatedBefore, in.UpdatedAfter, in.UpdatedBefore, in.Metadata)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			hits, err := a.eng.SearchFiltered(ctx, filter, in.Query, in.Limit, in.Kind)
 			if err != nil {
 				return errResult(err), nil, nil
 			}
@@ -320,9 +358,26 @@ func (a *Adapter) registerTools() {
 	if a.enabled("mem_list") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_list",
-			Description: "List notes, most-recently-updated first.",
+			Description: "List notes, most-recently-updated first. Supports project, tags, time, and metadata filters; set paginate=true for an initial {notes,next_cursor} page and pass cursor to continue.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
-			ns, err := a.eng.List(ctx, in.Project, in.Limit, in.Offset)
+			filter, err := filterFromParts(in.Project, in.Tags, in.CreatedAfter, in.CreatedBefore, in.UpdatedAfter, in.UpdatedBefore, in.Metadata)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			if in.Cursor != "" || in.Paginate {
+				cursor, err := core.DecodeCursor(in.Cursor)
+				if err != nil {
+					return errResult(err), nil, nil
+				}
+				page, err := a.eng.ListPage(ctx, core.ListQuery{Filter: filter, Limit: in.Limit, After: cursor})
+				if err != nil {
+					return errResult(err), nil, nil
+				}
+				return jsonResult(page), nil, nil
+			}
+			ns, err := a.eng.ListFiltered(ctx, core.ListQuery{
+				Filter: filter, Limit: in.Limit, Offset: in.Offset,
+			})
 			if err != nil {
 				return errResult(err), nil, nil
 			}

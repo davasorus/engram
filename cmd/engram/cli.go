@@ -111,6 +111,61 @@ func cliEnv(k, def string) string {
 	return def
 }
 
+// cliFilterFlags holds the structured-filter flags shared by search and list.
+type cliFilterFlags struct {
+	project       string
+	tags          string
+	createdAfter  string
+	createdBefore string
+	updatedAfter  string
+	updatedBefore string
+	metadata      string
+}
+
+func addCLIFilterFlags(fs *flag.FlagSet) *cliFilterFlags {
+	f := &cliFilterFlags{}
+	fs.StringVar(&f.project, "project", "", "restrict to this project")
+	fs.StringVar(&f.tags, "tags", "", "require all of these comma-separated tags")
+	fs.StringVar(&f.createdAfter, "created-after", "", "RFC3339 lower bound on creation time")
+	fs.StringVar(&f.createdBefore, "created-before", "", "RFC3339 upper bound on creation time")
+	fs.StringVar(&f.updatedAfter, "updated-after", "", "RFC3339 lower bound on update time")
+	fs.StringVar(&f.updatedBefore, "updated-before", "", "RFC3339 upper bound on update time")
+	fs.StringVar(&f.metadata, "metadata", "", "JSON object of metadata to match")
+	return f
+}
+
+func (f *cliFilterFlags) filter() (core.NoteFilter, error) {
+	out := core.NoteFilter{Project: strings.TrimSpace(f.project)}
+	if f.tags != "" {
+		for _, tag := range strings.Split(f.tags, ",") {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				out.Tags = append(out.Tags, tag)
+			}
+		}
+	}
+	for _, p := range []struct {
+		raw string
+		dst **time.Time
+	}{
+		{f.createdAfter, &out.CreatedAfter},
+		{f.createdBefore, &out.CreatedBefore},
+		{f.updatedAfter, &out.UpdatedAfter},
+		{f.updatedBefore, &out.UpdatedBefore},
+	} {
+		t, err := core.ParseFilterTime(p.raw)
+		if err != nil {
+			return core.NoteFilter{}, err
+		}
+		*p.dst = t
+	}
+	if strings.TrimSpace(f.metadata) != "" {
+		if err := json.Unmarshal([]byte(f.metadata), &out.Metadata); err != nil || out.Metadata == nil {
+			return core.NoteFilter{}, fmt.Errorf("-metadata must be a JSON object")
+		}
+	}
+	return out, nil
+}
+
 func cliPrintJSON(out io.Writer, v any) int {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
@@ -156,7 +211,7 @@ func cliHealth(ctx context.Context, out io.Writer, args []string) int {
 func cliSearch(ctx context.Context, out io.Writer, args []string) int {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	project := fs.String("project", "", "restrict to this project")
+	filters := addCLIFilterFlags(fs)
 	limit := fs.Int("limit", 0, "max results (0 = server default)")
 	kind := fs.String("kind", "", "semantic (default) | keyword | hybrid")
 	if err := fs.Parse(args); err != nil {
@@ -164,10 +219,16 @@ func cliSearch(ctx context.Context, out io.Writer, args []string) int {
 	}
 	q := strings.Join(fs.Args(), " ")
 	if q == "" {
-		_, _ = fmt.Fprintln(out, "usage: engram search [-project P] [-limit N] [-kind semantic|keyword|hybrid] <query>")
+		_, _ = fmt.Fprintln(out, "usage: engram search [-project P] [-tags a,b] [-kind semantic|keyword|hybrid] [-created-after T] [-created-before T] [-updated-after T] [-updated-before T] [-metadata JSON] <query>")
 		return 2
 	}
-	hits, err := cliclient.New(server()).Search(ctx, *project, q, *limit, *kind)
+	filter, err := filters.filter()
+	if err != nil {
+		return cliFail(out, err)
+	}
+	hits, err := cliclient.New(server()).SearchFiltered(ctx, cliclient.SearchOptions{
+		Filter: filter, Query: q, Limit: *limit, Kind: *kind,
+	})
 	if err != nil {
 		return cliFail(out, err)
 	}
@@ -177,17 +238,29 @@ func cliSearch(ctx context.Context, out io.Writer, args []string) int {
 func cliList(ctx context.Context, out io.Writer, args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	project := fs.String("project", "", "restrict to this project")
+	filters := addCLIFilterFlags(fs)
 	limit := fs.Int("limit", 0, "max results (0 = server default)")
-	offset := fs.Int("offset", 0, "pagination offset")
+	offset := fs.Int("offset", 0, "pagination offset (legacy mode)")
+	cursor := fs.String("cursor", "", "continue from an opaque keyset cursor")
+	paginate := fs.Bool("paginate", false, "return a {notes,next_cursor} page")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	ns, err := cliclient.New(server()).List(ctx, *project, *limit, *offset)
+	filter, err := filters.filter()
 	if err != nil {
 		return cliFail(out, err)
 	}
-	return cliPrintJSON(out, ns)
+	page, err := cliclient.New(server()).ListFiltered(ctx, cliclient.ListOptions{
+		Filter: filter, Limit: *limit, Offset: *offset, Cursor: *cursor,
+		Paginate: *paginate,
+	})
+	if err != nil {
+		return cliFail(out, err)
+	}
+	if !*paginate && *cursor == "" {
+		return cliPrintJSON(out, page.Notes)
+	}
+	return cliPrintJSON(out, page)
 }
 
 func cliGet(ctx context.Context, out io.Writer, args []string) int {
