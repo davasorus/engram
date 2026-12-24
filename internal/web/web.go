@@ -172,7 +172,14 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 	n, err := s.eng.Read(r.Context(), r.PathValue("id"))
-	if err != nil || n == nil {
+	if err != nil {
+		// A backend failure is not a missing note. Log it server-side and
+		// return a generic 500 rather than misreporting it as a 404.
+		log.Printf("web: edit: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if n == nil {
 		http.NotFound(w, r)
 		return
 	}

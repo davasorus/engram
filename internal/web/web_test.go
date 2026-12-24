@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -537,6 +538,21 @@ func TestEdit_NotFound(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/edit/nonexistent", nil))
 	if rec.Code != 404 {
 		t.Errorf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestEdit_BackendError(t *testing.T) {
+	s, err := New(core.NewEngine(&ms{n: map[string]core.Note{}, err: errors.New("secret db failure")}, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/edit/n1", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "secret db failure") {
+		t.Fatalf("backend error leaked to browser: %q", body)
 	}
 }
 
