@@ -50,13 +50,21 @@ func (a *API) Routes() *http.ServeMux {
 }
 
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
-	n, err := a.eng.Count(r.Context())
+	h, err := a.eng.Health(r.Context(), r.URL.Query().Get("probe") == "1")
 	if err != nil {
 		writeInternalError(r, err)
 		writeErr(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "notes": n})
+	body := map[string]any{
+		"status":          "ok",
+		"notes":           h.Notes,
+		"missing_vectors": h.MissingVector,
+	}
+	if h.Embedder != "" {
+		body["embedder"] = h.Embedder
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (a *API) search(w http.ResponseWriter, r *http.Request) {

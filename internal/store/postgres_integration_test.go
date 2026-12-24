@@ -771,25 +771,46 @@ func TestPostgresUpsertTxRejectsNilTransaction(t *testing.T) {
 	}
 }
 
-func TestPostgresUpsertPreservesEmbeddingWhenOmitted(t *testing.T) {
+func TestPostgresUpsertClearsEmbeddingWhenOmitted(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
 	ctx := context.Background()
 
-	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep", Body: "body", Vector: []float32{1, 0, 0, 0}}); err != nil {
+	if err := st.Upsert(ctx, core.Note{ID: "clear-vector", Title: "Clear", Body: "body", Vector: []float32{1, 0, 0, 0}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Upsert(ctx, core.Note{ID: "keep-vector", Title: "Keep Updated", Body: "body", Vector: nil}); err != nil {
+	got, err := st.Get(ctx, "clear-vector")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(got.Vector) != 4 {
+		t.Fatalf("vector did not round-trip through Get: %v", got.Vector)
+	}
+	// Empty Vector means "no current vector", not "preserve the old one".
+	// This is required when content changes while the embedder is down:
+	// retaining the old vector would make semantic search return stale text.
+	if err := st.Upsert(ctx, core.Note{ID: "clear-vector", Title: "Clear Updated", Body: "new body", Vector: nil}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.Get(ctx, "clear-vector")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Vector) != 0 {
+		t.Fatalf("upsert with nil vector preserved a stale embedding: %v", got.Vector)
 	}
 	ids, err := st.MissingVectorIDs(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	found := false
 	for _, id := range ids {
-		if id == "keep-vector" {
-			t.Fatal("upsert with nil vector cleared the existing embedding")
+		if id == "clear-vector" {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatal("cleared note was not reported as missing a vector")
 	}
 }
 
