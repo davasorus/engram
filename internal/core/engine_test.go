@@ -1386,3 +1386,229 @@ type memStoreFailSemantic struct{ memStore }
 func (m *memStoreFailSemantic) SearchSemantic(_ context.Context, _ string, _ []float32, _ int) ([]core.SearchHit, error) {
 	return nil, fmt.Errorf("semantic search failed")
 }
+
+type memStoreFailKeyword struct{ memStore }
+
+func (m *memStoreFailKeyword) KeywordSearch(context.Context, string, string, int) ([]core.Note, error) {
+	return nil, fmt.Errorf("keyword search failed")
+}
+
+type memStoreFailBoth struct{ memStore }
+
+func (m *memStoreFailBoth) SearchSemantic(context.Context, string, []float32, int) ([]core.SearchHit, error) {
+	return nil, fmt.Errorf("semantic store failed")
+}
+func (m *memStoreFailBoth) KeywordSearch(context.Context, string, string, int) ([]core.Note, error) {
+	return nil, fmt.Errorf("keyword store failed")
+}
+
+type failingSummarizer struct{}
+
+func (failingSummarizer) Configured() bool { return true }
+func (failingSummarizer) Complete(context.Context, string) (string, error) {
+	return "", fmt.Errorf("completion failed")
+}
+
+type unconfiguredSummarizer struct{}
+
+func (unconfiguredSummarizer) Configured() bool { return false }
+func (unconfiguredSummarizer) Complete(context.Context, string) (string, error) {
+	return "", nil
+}
+
+type failingReembedStore struct{ memStore }
+
+func (m *failingReembedStore) BeginTx(context.Context) (core.Tx, error) {
+	return nil, fmt.Errorf("begin failed")
+}
+func (m *failingReembedStore) ListAfter(context.Context, string, int) ([]core.Note, error) {
+	return nil, fmt.Errorf("list failed")
+}
+func (m *failingReembedStore) MissingVectorIDs(context.Context) ([]string, error) {
+	return nil, fmt.Errorf("list failed")
+}
+
+func TestWriteFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(newMem(), failEmbedder{})
+	if _, err := e.Write(ctx, core.WriteInput{Title: "Test", Body: "body"}); err == nil ||
+		!strings.Contains(err.Error(), "embed") {
+		t.Fatalf("embed failure = %v", err)
+	}
+
+	m := newMem()
+	m.notes["existing"] = core.Note{ID: "existing", Title: "Existing", Body: "body"}
+	failStore := &failingUpsertStore{memStore: *m}
+	e = core.NewEngine(failStore, fakeEmbedder{})
+	if _, err := e.Write(ctx, core.WriteInput{Title: "Test", Body: "body"}); err == nil ||
+		!strings.Contains(err.Error(), "upsert failed") {
+		t.Fatalf("upsert failure = %v", err)
+	}
+}
+
+type failingUpsertStore struct{ memStore }
+
+func (m *failingUpsertStore) Upsert(context.Context, core.Note) error {
+	return fmt.Errorf("upsert failed")
+}
+
+func TestPatchFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(&memStoreFailGet{memStore: memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
+	if _, err := e.Patch(ctx, "id", "a", "b"); err == nil || !strings.Contains(err.Error(), "get failed") {
+		t.Fatalf("store Get failure = %v", err)
+	}
+
+	m := newMem()
+	e = core.NewEngine(m, fakeEmbedder{})
+	if _, err := e.Patch(ctx, "missing", "a", "b"); !core.IsNotFound(err) {
+		t.Fatalf("missing note = %v", err)
+	}
+
+	m.notes["id"] = core.Note{ID: "id", Title: "ID", Body: "same same"}
+	if _, err := e.Patch(ctx, "id", "same", "new"); !core.IsInvalidInput(err) {
+		t.Fatalf("ambiguous old_str = %v", err)
+	}
+	if _, err := e.Patch(ctx, "id", "absent", "new"); !core.IsInvalidInput(err) {
+		t.Fatalf("missing old_str = %v", err)
+	}
+	if _, err := e.Patch(ctx, "id", "same", strings.Repeat("x", core.MaxBodyLen+1)); !core.IsInvalidInput(err) {
+		t.Fatalf("oversized new_str = %v", err)
+	}
+}
+
+func TestSearchValidationAndFallbackPaths(t *testing.T) {
+	ctx := context.Background()
+	e := newEngine(t)
+
+	if _, err := e.Search(ctx, "", "", 10, "keyword"); !core.IsInvalidInput(err) {
+		t.Fatalf("empty query = %v", err)
+	}
+	if _, err := e.Search(ctx, "bad..project", "query", 10, "keyword"); !core.IsInvalidInput(err) {
+		t.Fatalf("invalid project = %v", err)
+	}
+
+	m := newMem()
+	m.notes["kw"] = core.Note{ID: "kw", Title: "Keyword", Body: "searchable"}
+	e = core.NewEngine(m, failEmbedder{})
+	hits, err := e.Search(ctx, "", "searchable", 10, "")
+	if err != nil {
+		t.Fatalf("semantic fallback should succeed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Kind != "keyword" {
+		t.Fatalf("fallback hits = %+v", hits)
+	}
+
+	e = core.NewEngine(&memStoreFailSemantic{memStore: *m}, fakeEmbedder{})
+	if _, err := e.Search(ctx, "", "searchable", 10, ""); err == nil {
+		t.Fatal("expected semantic store failure")
+	}
+
+	e = core.NewEngine(&memStoreFailKeyword{memStore: *m}, fakeEmbedder{})
+	if _, err := e.Search(ctx, "", "searchable", 10, "keyword"); err == nil {
+		t.Fatal("expected keyword store failure")
+	}
+}
+
+func TestHybridFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	m.notes["kw"] = core.Note{ID: "kw", Title: "Keyword", Body: "searchable"}
+
+	// Both stores fail: the combined error should name both sources.
+	e := core.NewEngine(&memStoreFailBoth{memStore: *m}, fakeEmbedder{})
+	_, err := e.Search(ctx, "", "searchable", 10, "hybrid")
+	if err == nil || !strings.Contains(err.Error(), "semantic") || !strings.Contains(err.Error(), "keyword") {
+		t.Fatalf("both-failed error = %v", err)
+	}
+
+	// Keyword side fails but semantic works: result should still come back.
+	m.notes["kw"] = core.Note{ID: "kw", Title: "Keyword", Body: "searchable", Vector: []float32{1, 0}}
+	e = core.NewEngine(&memStoreFailKeyword{memStore: *m}, fakeEmbedder{})
+	hits, err := e.Search(ctx, "", "searchable", 10, "hybrid")
+	if err != nil {
+		t.Fatalf("semantic-only hybrid failed: %v", err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("expected semantic hits")
+	}
+}
+
+func TestSuggestLinksFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	e := newEngine(t)
+	if _, err := e.SuggestLinks(ctx, "bad..id", 5); !core.IsInvalidInput(err) {
+		t.Fatalf("invalid id = %v", err)
+	}
+	if _, err := e.SuggestLinks(ctx, "missing", 5); !core.IsNotFound(err) {
+		t.Fatalf("missing note = %v", err)
+	}
+
+	m := newMem()
+	m.notes["source"] = core.Note{ID: "source", Title: "Source", Body: "body"}
+	e = core.NewEngine(m, failEmbedder{})
+	if _, err := e.SuggestLinks(ctx, "source", 5); err == nil || !strings.Contains(err.Error(), "embed") {
+		t.Fatalf("embed failure = %v", err)
+	}
+
+	m.notes["source"] = core.Note{ID: "source", Title: "Source", Body: "body", Vector: []float32{1}}
+	e = core.NewEngine(&memStoreFailSemantic{memStore: *m}, fakeEmbedder{})
+	if _, err := e.SuggestLinks(ctx, "source", 5); err == nil {
+		t.Fatal("expected semantic store failure")
+	}
+}
+
+func TestSummarizeFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	if _, err := e.Summarize(ctx, "bad..id"); !core.IsInvalidInput(err) {
+		t.Fatalf("invalid id = %v", err)
+	}
+	if _, err := e.Summarize(ctx, "missing"); !core.IsNotConfigured(err) {
+		t.Fatalf("unconfigured = %v", err)
+	}
+
+	e = core.NewEngine(m, fakeEmbedder{}).WithSummarizer(unconfiguredSummarizer{})
+	if _, err := e.Summarize(ctx, "missing"); !core.IsNotConfigured(err) {
+		t.Fatalf("unconfigured summarizer = %v", err)
+	}
+
+	e = core.NewEngine(&memStoreFailGet{memStore: memStore{notes: map[string]core.Note{}}}, fakeEmbedder{}).
+		WithSummarizer(&fakeSummarizer{text: "s"})
+	if _, err := e.Summarize(ctx, "id"); err == nil || !strings.Contains(err.Error(), "get failed") {
+		t.Fatalf("store Get failure = %v", err)
+	}
+
+	e = core.NewEngine(m, fakeEmbedder{}).WithSummarizer(&fakeSummarizer{text: "s"})
+	if _, err := e.Summarize(ctx, "missing"); !core.IsNotFound(err) {
+		t.Fatalf("missing note = %v", err)
+	}
+
+	m.notes["id"] = core.Note{ID: "id", Title: "ID", Body: "body"}
+	e = core.NewEngine(m, fakeEmbedder{}).WithSummarizer(failingSummarizer{})
+	if _, err := e.Summarize(ctx, "id"); err == nil || !strings.Contains(err.Error(), "completion failed") {
+		t.Fatalf("completion failure = %v", err)
+	}
+}
+
+func TestReembedFailurePaths(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(&failingReembedStore{memStore: *newMem()}, fakeEmbedder{})
+	if _, err := e.Reembed(ctx, true); err == nil || !strings.Contains(err.Error(), "begin failed") {
+		t.Fatalf("BeginTx failure = %v", err)
+	}
+	if _, err := e.Reembed(ctx, false); err == nil || !strings.Contains(err.Error(), "list failed") {
+		t.Fatalf("MissingVectorIDs failure = %v", err)
+	}
+
+	m := newMem()
+	m.notes["a"] = core.Note{ID: "a", Title: "A", Body: "body"}
+	e = core.NewEngine(m, failEmbedder{})
+	if _, err := e.Reembed(ctx, true); err == nil || !strings.Contains(err.Error(), "reembed") {
+		t.Fatalf("full reembed failure = %v", err)
+	}
+	if _, err := e.Reembed(ctx, false); err == nil || !strings.Contains(err.Error(), "reembed") {
+		t.Fatalf("missing reembed failure = %v", err)
+	}
+}

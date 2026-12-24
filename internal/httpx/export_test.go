@@ -18,6 +18,15 @@ func CheckProviderAddressForTest(raw string) error {
 
 func BlockedIPForTest(ip net.IP) bool { return blockedIP(ip) }
 
+func CheckRedirectWithoutHistoryForTest(req *http.Request) error {
+	return checkProviderRedirect(req, nil)
+}
+
+func CheckRedirectLimitForTest(req *http.Request) error {
+	via := make([]*http.Request, 5)
+	return checkProviderRedirect(req, via)
+}
+
 func mustURL(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil {

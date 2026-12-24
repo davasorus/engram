@@ -2,8 +2,12 @@ package httpx_test
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/davasorus/engram/internal/httpx"
 )
@@ -49,5 +53,78 @@ func TestBlockedIP(t *testing.T) {
 	}
 	if httpx.BlockedIPForTest(net.ParseIP("127.0.0.1")) {
 		t.Fatal("loopback must remain allowed for local providers")
+	}
+}
+
+func TestNewProviderClientConfiguresTimeoutAndRedirectPolicy(t *testing.T) {
+	client := httpx.NewProviderClient(5 * time.Second)
+	if client.Timeout != 5*time.Second {
+		t.Fatalf("Timeout = %v, want 5s", client.Timeout)
+	}
+	if client.CheckRedirect == nil {
+		t.Fatal("CheckRedirect is nil")
+	}
+}
+
+func TestProviderClientFollowsSameHostRedirects(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/final", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/final", http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	resp, err := httpx.NewProviderClient(5 * time.Second).Get(srv.URL + "/start")
+	if err != nil {
+		t.Fatalf("same-host redirect failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestProviderClientRejectsHTTPSDowngrade(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+srv.Listener.Addr().String()+"/final", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client := httpx.NewProviderClient(5 * time.Second)
+	client.Transport = srv.Client().Transport
+	resp, err := client.Get(srv.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "downgrades") {
+		t.Fatalf("downgrade redirect err = %v, want downgrade rejection", err)
+	}
+}
+
+func TestProviderRedirectEdgeCases(t *testing.T) {
+	// No previous request is allowed through by the redirect callback.
+	req := &http.Request{URL: &url.URL{Scheme: "https", Host: "example.com"}}
+	if err := httpx.CheckRedirectWithoutHistoryForTest(req); err != nil {
+		t.Fatalf("empty redirect history should be allowed: %v", err)
+	}
+
+	if err := httpx.CheckRedirectForTest("https://example.com/a", "https://example.com/b"); err != nil {
+		t.Fatalf("valid same-host redirect rejected: %v", err)
+	}
+	if err := httpx.CheckRedirectLimitForTest(req); err == nil {
+		t.Fatal("expected redirect limit to be enforced")
+	}
+}
+
+func TestCheckProviderAddressErrors(t *testing.T) {
+	if err := httpx.CheckProviderAddressForTest("http:///missing"); err == nil {
+		t.Fatal("missing host was not rejected")
+	}
+	if err := httpx.CheckProviderAddressForTest("http://does-not-exist.invalid"); err == nil {
+		t.Fatal("unresolvable host was not rejected")
 	}
 }
