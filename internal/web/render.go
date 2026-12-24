@@ -9,9 +9,10 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/davasorus/engram/internal/core"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+
+	"github.com/davasorus/engram/internal/core"
 )
 
 // md is a goldmark instance with GFM (tables, strikethrough, task lists,
