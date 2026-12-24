@@ -93,6 +93,16 @@ Configure the agent's MCP client with an HTTP server at
 `ENGRAM_COMPLETE_MODEL` to enable it. Without these values, engram returns 501
 for summary requests.
 
+`mem_search` accepts optional context controls so agents can bound retrieval
+responses before calling `mem_read`:
+
+- `excerpt_chars`: return at most this many characters per note body.
+- `include_body`: set `false` to omit bodies entirely.
+- `include_links`: set `false` to omit outgoing wikilinks.
+- `max_chars`: cap the total characters returned across all result bodies.
+
+Defaults preserve the existing full-body, full-link response shape.
+
 Provider credentials are optional. `ENGRAM_API_KEY` is the shared Bearer token;
 `ENGRAM_EMBED_API_KEY` and `ENGRAM_COMPLETE_API_KEY` override it per provider.
 For fallback endpoint lists with different credentials, set

@@ -201,7 +201,7 @@ ON CONFLICT (id) DO UPDATE SET
 	}
 	seen := map[string]bool{}
 	for _, l := range n.Links {
-		dst := strings.ToLower(strings.TrimSpace(l))
+		dst := strings.TrimSpace(l)
 		if dst == "" || seen[dst] {
 			continue
 		}
@@ -353,6 +353,40 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 	return out, rows.Err()
 }
 
+// hydrateLinks populates outgoing links for a result set in one query.
+// Search result rows do not carry links, but callers rely on Note.Links for
+// MCP context controls (include_links) and link suggestions.
+func (p *Postgres) hydrateLinks(ctx context.Context, notes []core.Note) error {
+	if len(notes) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(notes))
+	for _, n := range notes {
+		ids = append(ids, n.ID)
+	}
+	rows, err := p.pool.Query(ctx,
+		`SELECT src, dst FROM links WHERE src = ANY($1) ORDER BY src, dst`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	byID := make(map[string][]string, len(notes))
+	for rows.Next() {
+		var src, dst string
+		if err := rows.Scan(&src, &dst); err != nil {
+			return err
+		}
+		byID[src] = append(byID[src], dst)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range notes {
+		notes[i].Links = byID[notes[i].ID]
+	}
+	return nil
+}
+
 func (p *Postgres) Count(ctx context.Context) (int, error) {
 	var n int
 	err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notes`).Scan(&n)
@@ -472,7 +506,20 @@ LIMIT $2`, pgvector.NewVector(query), limit)
 		_ = json.Unmarshal(tags, &n.Tags)
 		hits = append(hits, core.SearchHit{Note: n, Score: score, Kind: "semantic"})
 	}
-	return hits, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	notes := make([]core.Note, len(hits))
+	for i := range hits {
+		notes[i] = hits[i].Note
+	}
+	if err := p.hydrateLinks(ctx, notes); err != nil {
+		return nil, err
+	}
+	for i := range hits {
+		hits[i].Note.Links = notes[i].Links
+	}
+	return hits, nil
 }
 
 func (p *Postgres) KeywordSearch(ctx context.Context, project, q string, limit int) ([]core.Note, error) {
@@ -501,7 +548,14 @@ LIMIT $2`, q, limit)
 	if err != nil {
 		return nil, err
 	}
-	return p.scanMany(rows)
+	notes, err := p.scanMany(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.hydrateLinks(ctx, notes); err != nil {
+		return nil, err
+	}
+	return notes, nil
 }
 
 func (p *Postgres) Backlinks(ctx context.Context, idOrTitle, titleHint string) ([]core.Backlink, error) {
@@ -510,9 +564,10 @@ func (p *Postgres) Backlinks(ctx context.Context, idOrTitle, titleHint string) (
 	rows, err := p.pool.Query(ctx, `
 SELECT DISTINCT n.id, n.title FROM links l
 JOIN notes n ON n.id = l.src
-WHERE l.dst = $1
-   OR (l.dst = (SELECT lower(title) FROM notes WHERE id=$2 LIMIT 1))
-   OR ($3 <> '' AND l.dst = $3)
+WHERE lower(l.dst) = $1
+   OR lower(l.dst) = (SELECT lower(title) FROM notes WHERE id=$2 LIMIT 1)
+   OR lower(l.dst) = (SELECT lower(id) FROM notes WHERE lower(title)=lower($2) LIMIT 1)
+   OR ($3 <> '' AND lower(l.dst) = $3)
 ORDER BY n.title`, key, idOrTitle, hint)
 	if err != nil {
 		return nil, err

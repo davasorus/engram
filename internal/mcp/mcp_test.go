@@ -860,3 +860,109 @@ func (s *fakeStoreWithFail) Backlinks(_ context.Context, _ string, _ string) ([]
 	return nil, nil
 }
 func (s *fakeStoreWithFail) Close() error { return nil }
+
+// searchContextStore returns deterministic keyword hits for mem_search
+// context-control tests.
+type searchContextStore struct {
+	*fakeStore
+	notes []core.Note
+}
+
+func (s *searchContextStore) KeywordSearch(_ context.Context, _, _ string, _ int) ([]core.Note, error) {
+	return s.notes, nil
+}
+
+func callSearchTool(t *testing.T, store core.Store, args map[string]any) map[string]any {
+	t.Helper()
+	eng := core.NewEngine(store, fakeEmbedder{})
+	a := emcp.New(eng, nil)
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := a.Server().Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = clientSession.Close() }()
+
+	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "mem_search", Arguments: args})
+	if err != nil {
+		t.Fatalf("call mem_search: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("mem_search error result: %+v", res.Content)
+	}
+	var out []map[string]any
+	text := res.Content[0].(*mcp.TextContent).Text
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("decode mem_search result: %v\n%s", err, text)
+	}
+	return map[string]any{"hits": out}
+}
+
+func searchHitNote(t *testing.T, result map[string]any, i int) map[string]any {
+	t.Helper()
+	hits := result["hits"].([]map[string]any)
+	return hits[i]["note"].(map[string]any)
+}
+
+func TestMemSearch_ContextControls(t *testing.T) {
+	store := &searchContextStore{
+		fakeStore: newFakeStore(),
+		notes: []core.Note{
+			{ID: "one", Title: "One", Body: "hello world", Links: []string{"two"}},
+			{ID: "two", Title: "Two", Body: "second body"},
+		},
+	}
+
+	t.Run("defaults preserve body and links", func(t *testing.T) {
+		result := callSearchTool(t, store, map[string]any{"query": "test", "kind": "keyword"})
+		note := searchHitNote(t, result, 0)
+		if note["body"] != "hello world" {
+			t.Fatalf("body = %#v", note["body"])
+		}
+		if links, ok := note["links"].([]any); !ok || len(links) != 1 {
+			t.Fatalf("links = %#v", note["links"])
+		}
+	})
+
+	t.Run("excerpt and include flags", func(t *testing.T) {
+		result := callSearchTool(t, store, map[string]any{
+			"query": "test", "kind": "keyword",
+			"excerpt_chars": 5, "include_links": false,
+		})
+		note := searchHitNote(t, result, 0)
+		if note["body"] != "hell…" {
+			t.Fatalf("body = %#v, want truncated excerpt", note["body"])
+		}
+		if _, ok := note["links"]; ok {
+			t.Fatalf("links present despite include_links=false: %#v", note["links"])
+		}
+	})
+
+	t.Run("body omitted", func(t *testing.T) {
+		result := callSearchTool(t, store, map[string]any{
+			"query": "test", "kind": "keyword", "include_body": false,
+		})
+		note := searchHitNote(t, result, 0)
+		if _, ok := note["body"]; ok {
+			t.Fatalf("body present despite include_body=false: %#v", note["body"])
+		}
+	})
+
+	t.Run("aggregate budget", func(t *testing.T) {
+		result := callSearchTool(t, store, map[string]any{
+			"query": "test", "kind": "keyword", "max_chars": 8,
+		})
+		first := searchHitNote(t, result, 0)["body"]
+		second := searchHitNote(t, result, 1)["body"]
+		if first != "hello w…" || second != "" {
+			t.Fatalf("budgeted bodies = %#v, %#v", first, second)
+		}
+	})
+}

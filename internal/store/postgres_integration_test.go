@@ -256,6 +256,56 @@ func TestPostgresKeywordAndBacklinks(t *testing.T) {
 	}
 }
 
+func TestPostgresSearchHydratesLinksAndCanonicalBacklinks(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	target := core.Note{
+		ID: "engram/target-note", Project: "engram", Title: "Target Note",
+		Body: "target body", Vector: []float32{1, 0, 0, 0},
+	}
+	source := core.Note{
+		ID: "engram/source-note", Project: "engram", Title: "Source Note",
+		Body:   "see [[Target Note]]",
+		Links:  []string{"engram/target-note"},
+		Vector: []float32{0, 1, 0, 0},
+	}
+	if err := st.Upsert(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchSemantic(ctx, "engram", []float32{0, 1, 0, 0}, 5)
+	if err != nil {
+		t.Fatalf("semantic: %v", err)
+	}
+	if len(hits) == 0 || hits[0].Note.ID != source.ID {
+		t.Fatalf("semantic hits = %+v", hits)
+	}
+	if len(hits[0].Note.Links) != 1 || hits[0].Note.Links[0] != "engram/target-note" {
+		t.Fatalf("semantic links not hydrated: %v", hits[0].Note.Links)
+	}
+
+	kw, err := st.KeywordSearch(ctx, "engram", "source", 5)
+	if err != nil {
+		t.Fatalf("keyword: %v", err)
+	}
+	if len(kw) != 1 || len(kw[0].Links) != 1 || kw[0].Links[0] != "engram/target-note" {
+		t.Fatalf("keyword links not hydrated: %+v", kw)
+	}
+
+	bl, err := st.Backlinks(ctx, target.ID, "")
+	if err != nil {
+		t.Fatalf("backlinks: %v", err)
+	}
+	if len(bl) != 1 || bl[0].ID != source.ID {
+		t.Fatalf("canonical backlinks = %+v, want %s", bl, source.ID)
+	}
+}
+
 func TestPostgresCountAndList(t *testing.T) {
 	st, done := startPG(t)
 	defer done()

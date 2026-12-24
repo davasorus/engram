@@ -903,3 +903,189 @@ var assert = struct {
 type assertErr struct{}
 
 func (assertErr) Error() string { return "assert error" }
+
+// --- project-scoped web search and link canonicalization -------------------
+
+type scopeStore struct {
+	*ms
+	project string
+	notes   []core.Note
+}
+
+func (s *scopeStore) SearchSemantic(_ context.Context, project string, _ []float32, _ int) ([]core.SearchHit, error) {
+	s.project = project
+	hits := make([]core.SearchHit, 0, len(s.notes))
+	for _, n := range s.notes {
+		hits = append(hits, core.SearchHit{Note: n, Score: 0.7, Kind: "semantic"})
+	}
+	return hits, nil
+}
+
+func (s *scopeStore) KeywordSearch(_ context.Context, project, _ string, _ int) ([]core.Note, error) {
+	s.project = project
+	return s.notes, nil
+}
+
+func TestRenderMarkdown_ProjectScopedWikilink(t *testing.T) {
+	out := RenderMarkdownForProject("[[My Note]] and [[other/Their Note|alias]]", "engram")
+	if !strings.Contains(out, `href="/note/engram/my-note"`) {
+		t.Errorf("title link not project-scoped: %s", out)
+	}
+	if !strings.Contains(out, `href="/note/other/their-note"`) {
+		t.Errorf("explicit project link not preserved/canonicalized: %s", out)
+	}
+	if !strings.Contains(out, ">alias<") {
+		t.Errorf("alias label missing: %s", out)
+	}
+}
+
+func TestView_ProjectScopedLinks(t *testing.T) {
+	store := &ms{n: map[string]core.Note{
+		"engram/roadmap": {
+			ID: "engram/roadmap", Project: "engram", Title: "Roadmap",
+			Body:  "See [[Next Steps]] and [[engram/Other Note]].",
+			Links: []string{"next steps", "engram/other note"},
+		},
+	}}
+	s, err := New(core.NewEngine(store, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/note/engram/roadmap", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`href="/note/engram/next-steps"`,
+		`href="/note/engram/other-note"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("view missing %q", want)
+		}
+	}
+}
+
+func TestSearch_ProjectScopeAndMode(t *testing.T) {
+	store := &scopeStore{ms: &ms{}, notes: []core.Note{
+		{ID: "engram/roadmap", Project: "engram", Title: "Roadmap", Body: "body"},
+	}}
+	s, err := New(core.NewEngine(store, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/search?q=test&kind=keyword&project=engram", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if store.project != "engram" {
+		t.Errorf("engine search project = %q, want engram", store.project)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`name="sp-kind" value="keyword" checked`,
+		`id="sp-project"`,
+		`value="engram"`,
+		`href="/note/engram/roadmap"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("search page missing %q", want)
+		}
+	}
+}
+
+func TestSearchFragment_ProjectAndModePropagated(t *testing.T) {
+	store := &scopeStore{ms: &ms{}, notes: []core.Note{
+		{ID: "engram/roadmap", Project: "engram", Title: "Roadmap", Body: "body"},
+	}}
+	s, err := New(core.NewEngine(store, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/frag/search?q=test&kind=hybrid&project=engram&mode=dropdown", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if store.project != "engram" {
+		t.Errorf("fragment search project = %q, want engram", store.project)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `kind=hybrid`) || !strings.Contains(body, `project=engram`) {
+		t.Errorf("see-all link lost mode/project: %s", body)
+	}
+}
+
+func TestSearch_UnknownKindDefaultsSemantic(t *testing.T) {
+	store := &scopeStore{ms: &ms{}, notes: []core.Note{{ID: "n1", Title: "N", Body: "b"}}}
+	s, err := New(core.NewEngine(store, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/search?q=test&kind=bogus", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `name="sp-kind" value="semantic" checked`) {
+		t.Error("unknown kind did not fall back to semantic")
+	}
+}
+
+func TestPreview_ProjectScopedWikilinks(t *testing.T) {
+	s, err := New(core.NewEngine(&ms{}, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, body, contentType string
+	}{
+		{"form", "body=[[Roadmap]]&project=engram", "application/x-www-form-urlencoded"},
+		{"json", `{"body":"[[Roadmap]]","project":"engram"}`, "application/json"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/preview", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", tc.contentType)
+		s.Routes().ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s: status = %d", tc.name, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `href="/note/engram/roadmap"`) {
+			t.Errorf("%s: preview link not project-scoped: %s", tc.name, rec.Body.String())
+		}
+	}
+}
+
+func TestNewNote_ProjectPrefill(t *testing.T) {
+	s, err := New(core.NewEngine(&ms{}, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/new?project=engram", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `id="ed-project"`) || !strings.Contains(rec.Body.String(), `id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="engram"`) {
+		t.Error("new note did not prefill project")
+	}
+}
+
+func TestSearch_InvalidProjectReturnsBadRequest(t *testing.T) {
+	s, err := New(core.NewEngine(&ms{}, fe{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/search?q=test&project=bad..project",
+		"/frag/search?q=test&project=bad..project",
+	} {
+		rec := httptest.NewRecorder()
+		s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", path, rec.Code)
+		}
+	}
+}

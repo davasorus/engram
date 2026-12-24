@@ -165,6 +165,11 @@ h1 { font-size: 24px; margin: 0 0 16px; }
 
 /* Full search page */
 .searchpage-controls { margin-bottom: 18px; }
+.searchpage-project {
+  width: 100%; max-width: 260px; background: var(--panel); border: 1px solid var(--line);
+  color: var(--ink); padding: 8px 12px; border-radius: 8px; font-size: 13px;
+  margin: 8px 10px 0 0;
+}
 .searchpage-input {
   width: 100%; background: var(--panel); border: 1px solid var(--line); color: var(--ink);
   padding: 12px 16px; border-radius: 10px; font-size: 16px;
