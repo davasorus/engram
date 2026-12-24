@@ -70,6 +70,9 @@ data:
   ENGRAM_DB_PORT: "55432"
   ENGRAM_DB_USER: "engram"
   ENGRAM_DB_NAME: "engram"
+  # TLS for the engram DB connection. The default suits the local
+  # host-network Postgres above. Use require/verify-full for remote Postgres.
+  ENGRAM_DB_SSLMODE: "disable"
 # ═════════════════════════════════════════════════════════════════════════════
 ---
 apiVersion: v1

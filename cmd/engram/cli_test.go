@@ -264,6 +264,9 @@ func TestCLI_HelpAndNoArgs(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "engram: memory service") {
 		t.Fatalf("help: code=%d out=%s", code, out)
 	}
+	if strings.Contains(out, "--complete-url") || !strings.Contains(out, "ENGRAM_COMPLETE_URL") {
+		t.Fatalf("server help should describe ENGRAM_COMPLETE_URL, got: %s", out)
+	}
 	out, code = runCLIForTest(t, nil)
 	if code != 0 || !strings.Contains(out, "engram: memory service") {
 		t.Fatalf("no-args help: code=%d out=%s", code, out)

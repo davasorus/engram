@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -278,6 +279,7 @@ func TestResolve(t *testing.T) {
 		"ENGRAM_MCP_TOOLS",
 		"ENGRAM_DB_USER", "ENGRAM_DB_PASSWORD",
 		"ENGRAM_DB_HOST", "ENGRAM_DB_PORT", "ENGRAM_DB_NAME",
+		"ENGRAM_DB_SSLMODE",
 	} {
 		_ = os.Unsetenv(k)
 	}
@@ -397,23 +399,26 @@ func TestResolveDSNWithEnv(t *testing.T) {
 	_ = os.Setenv("ENGRAM_DB_HOST", "myhost")
 	_ = os.Setenv("ENGRAM_DB_PORT", "5433")
 	_ = os.Setenv("ENGRAM_DB_NAME", "mydb")
+	_ = os.Setenv("ENGRAM_DB_SSLMODE", "require")
 	defer func() {
 		for _, k := range []string{
 			"ENGRAM_DB_USER", "ENGRAM_DB_PASSWORD",
 			"ENGRAM_DB_HOST", "ENGRAM_DB_PORT", "ENGRAM_DB_NAME",
+			"ENGRAM_DB_SSLMODE",
 		} {
 			_ = os.Unsetenv(k)
 		}
 	}()
 
 	got := resolveDSN()
-	want := "postgres://myuser:mypass@myhost:5433/mydb?sslmode=disable"
+	want := "postgres://myuser:mypass@myhost:5433/mydb?sslmode=require"
 	if got != want {
 		t.Errorf("resolveDSN() = %q; want %q", got, want)
 	}
 }
 
 func TestResolveDSNWithSpecialChars(t *testing.T) {
+	t.Setenv("ENGRAM_DB_SSLMODE", "")
 	_ = os.Setenv("ENGRAM_DB_USER", "user@domain")
 	_ = os.Setenv("ENGRAM_DB_PASSWORD", "p@ss:w0rd")
 	defer func() {
@@ -431,6 +436,7 @@ func TestResolveDSNWithSpecialChars(t *testing.T) {
 func TestResolveDSN_RoundTripsArbitraryCredentials(t *testing.T) {
 	// QueryEscape encodes space as '+', which is a literal plus in URL
 	// userinfo. Build the DSN through net/url so credentials round-trip.
+	t.Setenv("ENGRAM_DB_SSLMODE", "require")
 	cases := []struct{ user, pass string }{
 		{"user", "p ss"},
 		{"user", "p+ss"},
@@ -452,6 +458,35 @@ func TestResolveDSN_RoundTripsArbitraryCredentials(t *testing.T) {
 		if cfg.Host != "localhost" || cfg.Database != "engram" {
 			t.Errorf("host/db corrupted in %q: host=%q db=%q", dsn, cfg.Host, cfg.Database)
 		}
+		if cfg.TLSConfig == nil {
+			t.Errorf("sslmode=require should enable TLS in %q", dsn)
+		}
+	}
+}
+
+func TestResolveDBSSLMode(t *testing.T) {
+	t.Setenv("ENGRAM_DSN", "")
+	t.Setenv("ENGRAM_DB_SSLMODE", "verify-full")
+	c := &Config{Dims: 768}
+	c.Resolve()
+	if c.DBSSLMode != "verify-full" {
+		t.Fatalf("DBSSLMode = %q, want verify-full", c.DBSSLMode)
+	}
+	if !strings.Contains(c.DSN, "sslmode=verify-full") {
+		t.Fatalf("DSN = %q, want sslmode=verify-full", c.DSN)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("validate resolved config: %v", err)
+	}
+}
+
+func TestResolveExplicitDSNControlsTLS(t *testing.T) {
+	t.Setenv("ENGRAM_DSN", "postgres://u:p@remote/db?sslmode=require")
+	t.Setenv("ENGRAM_DB_SSLMODE", "not-a-mode")
+	c := &Config{Dims: 768}
+	c.Resolve()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("explicit DSN should own TLS settings: %v", err)
 	}
 }
 

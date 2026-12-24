@@ -26,7 +26,7 @@ type Adapter struct {
 }
 
 // New builds the adapter. allow is an optional allowlist of tool names
-// (e.g. from ENGRAM_MCP_TOOLS / -mcp-tools). When empty, all tools are
+// (e.g. from ENGRAM_MCP_TOOLS). When empty, all tools are
 // exposed. Entries are matched case-insensitively and trimmed, so a
 // human-edited "mem_search, MEM_READ " behaves as expected. Unknown entries
 // are ignored (they simply match no tool).

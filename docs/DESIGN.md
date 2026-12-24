@@ -56,6 +56,13 @@ optional settings tune it for busier deployments: `ENGRAM_DB_MAX_CONNS`,
 exhaustion, or want to keep a minimum pool warm. Leave them unset to keep
 pgxpool's own defaults.
 
+When the DSN is assembled from discrete `ENGRAM_DB_*` variables,
+`ENGRAM_DB_SSLMODE` controls Postgres TLS. The default is `disable` for the
+local container database. Use `require` (encryption without CA validation) or
+`verify-full` (encryption plus hostname/CA validation) for remote Postgres.
+An explicit `ENGRAM_DSN` or `-dsn` remains authoritative and should carry its
+own `sslmode` query parameter.
+
 An earlier iteration used embedded SQLite for a single-file artifact. The
 project moved to Postgres and pgvector for mature, indexed vector search
 and a clean path to managed cloud databases. This trade accepts a
@@ -114,9 +121,9 @@ edges. The store computes backlinks by reverse lookup.
   call. It does not generate a written summary.
 - **Summarization**: `mem_summarize` (and `GET /api/notes/{id}/summary`)
   send the note body to an optional chat-completion endpoint and return
-  a short written summary. This feature is opt-in. Set `--complete-url`
-  (or `ENGRAM_COMPLETE_URL`) and `--complete-model` to enable it. Without
-  a configured endpoint, engram returns a 501 error for both the tool
+  a short written summary. This feature is opt-in. Set `ENGRAM_COMPLETE_URL`
+  and `ENGRAM_COMPLETE_MODEL` to enable it. Without a configured endpoint,
+  engram returns a 501 error for both the tool
   call and the REST endpoint. The `internal/complete` package mirrors
   `internal/embed`: it talks to an OpenAI-compatible
   `/v1/chat/completions` endpoint, and it accepts the same

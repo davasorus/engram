@@ -17,6 +17,7 @@ import (
 // Config holds the resolved settings for an engram server instance.
 type Config struct {
 	DSN             string
+	DBSSLMode       string // sslmode used when DSN is assembled from ENGRAM_DB_*
 	Dims            int
 	Addr            string
 	EmbedURLs       []string
@@ -38,6 +39,7 @@ type Config struct {
 	_minConns       int // internal, used for flag binding
 	ConnMaxLifetime time.Duration
 	ConnMaxIdleTime time.Duration
+	dsnFromParts    bool // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
 }
 
 // DefineFlags registers all engram server flags on fs and returns a Config
@@ -65,11 +67,13 @@ func DefineFlags(fs *flag.FlagSet) *Config {
 // Resolve applies environment-variable fallbacks and returns the final config.
 // Call this after flag.Parse().
 func (c *Config) Resolve() {
+	c.DBSSLMode = strings.ToLower(strings.TrimSpace(env("ENGRAM_DB_SSLMODE", "disable")))
 	if c.DSN == "" {
 		if dsn := env("ENGRAM_DSN", ""); dsn != "" {
 			c.DSN = dsn
 		} else {
-			c.DSN = resolveDSN()
+			c.DSN = resolveDSNWithSSLMode(c.DBSSLMode)
+			c.dsnFromParts = true
 		}
 	}
 	if c.EmbedModel == "" {
@@ -96,12 +100,18 @@ func (c *Config) Resolve() {
 
 // resolveDSN assembles a DSN from discrete ENGRAM_DB_* env vars.
 func resolveDSN() string {
+	return resolveDSNWithSSLMode(env("ENGRAM_DB_SSLMODE", "disable"))
+}
+
+// resolveDSNWithSSLMode is resolveDSN with an explicit TLS mode. The value is
+// still validated by Config.Validate before the server opens a connection.
+func resolveDSNWithSSLMode(mode string) string {
 	u := &url.URL{
 		Scheme:   "postgres",
 		User:     url.UserPassword(env("ENGRAM_DB_USER", "engram"), env("ENGRAM_DB_PASSWORD", "engram")),
 		Host:     net.JoinHostPort(env("ENGRAM_DB_HOST", "localhost"), env("ENGRAM_DB_PORT", "5432")),
 		Path:     env("ENGRAM_DB_NAME", "engram"),
-		RawQuery: "sslmode=disable",
+		RawQuery: url.Values{"sslmode": []string{mode}}.Encode(),
 	}
 	return u.String()
 }
@@ -112,6 +122,9 @@ func resolveDSN() string {
 func (c *Config) Validate() error {
 	if len(c.CompleteURLs) > 0 && strings.TrimSpace(c.CompleteModel) == "" {
 		return fmt.Errorf("completion URL is set but ENGRAM_COMPLETE_MODEL/-complete-model is empty")
+	}
+	if c.dsnFromParts && !validDBSSLMode(c.DBSSLMode) {
+		return fmt.Errorf("ENGRAM_DB_SSLMODE must be one of disable, allow, prefer, require, verify-ca, verify-full; got %q", c.DBSSLMode)
 	}
 	if c.Dims <= 0 {
 		return fmt.Errorf("ENGRAM_DIMS/-dims must be positive, got %d", c.Dims)
@@ -160,6 +173,16 @@ func validateProviderURL(raw string) error {
 		return fmt.Errorf("invalid provider URL %q: missing host", raw)
 	}
 	return nil
+}
+
+// validDBSSLMode reports whether mode is a libpq/pgx sslmode value.
+func validDBSSLMode(mode string) bool {
+	switch mode {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+		return true
+	default:
+		return false
+	}
 }
 
 // env returns the value of env key k, or def if empty.

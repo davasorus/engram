@@ -51,6 +51,21 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateDBSSLMode(t *testing.T) {
+	for _, mode := range []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"} {
+		t.Run(mode, func(t *testing.T) {
+			c := Config{Dims: 768, DBSSLMode: mode, dsnFromParts: true}
+			if err := c.Validate(); err != nil {
+				t.Fatalf("sslmode %q rejected: %v", mode, err)
+			}
+		})
+	}
+	c := Config{Dims: 768, DBSSLMode: "bogus", dsnFromParts: true}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "ENGRAM_DB_SSLMODE") {
+		t.Fatalf("invalid sslmode: Validate() = %v", err)
+	}
+}
+
 func TestValidateAllowsMatchingEmbedDimensions(t *testing.T) {
 	c := Config{Dims: 1024, EmbedDimensions: 1024, EmbedURLs: []string{"https://embed.example"}}
 	if err := c.Validate(); err != nil {

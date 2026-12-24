@@ -70,6 +70,11 @@ keeps the notes. Run `engram reembed -full` after a change. Set
 `ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports a
 `dimensions` request field.
 
+When engram builds the DSN from the discrete `ENGRAM_DB_*` variables,
+`ENGRAM_DB_SSLMODE` controls Postgres TLS (default `disable` for the local
+container). Use `require` or `verify-full` for remote Postgres. An explicit
+`ENGRAM_DSN`/`-dsn` is authoritative and should include its own `sslmode`.
+
 ## Quick start (Kubernetes-shaped)
 
 ```bash
