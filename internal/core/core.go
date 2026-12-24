@@ -23,6 +23,10 @@ type Note struct {
 	ContentHash string         `json:"content_hash,omitempty"`
 	Created     time.Time      `json:"created"`
 	Updated     time.Time      `json:"updated"`
+	// Warnings reports non-fatal metadata problems from the most recent
+	// write (for example, invalid body YAML). It is response-only and is
+	// not persisted; a subsequent read will not include it.
+	Warnings []string `json:"warnings,omitempty"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
 }

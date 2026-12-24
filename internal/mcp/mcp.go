@@ -88,11 +88,12 @@ type readIn struct {
 	ID string `json:"id" jsonschema:"the note id"`
 }
 type writeIn struct {
-	ID      string   `json:"id,omitempty" jsonschema:"note id; derived from title if omitted"`
-	Project string   `json:"project,omitempty" jsonschema:"project scope this memory belongs to; prefixes the derived id"`
-	Title   string   `json:"title" jsonschema:"note title (required)"`
-	Body    string   `json:"body" jsonschema:"markdown body"`
-	Tags    []string `json:"tags,omitempty" jsonschema:"optional tags"`
+	ID          string         `json:"id,omitempty" jsonschema:"note id; derived from title if omitted"`
+	Project     string         `json:"project,omitempty" jsonschema:"project scope this memory belongs to; prefixes the derived id"`
+	Title       string         `json:"title" jsonschema:"note title (required)"`
+	Body        string         `json:"body" jsonschema:"markdown body; leading YAML frontmatter becomes stored metadata"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty" jsonschema:"optional structured metadata; body YAML takes precedence on conflicting keys"`
+	Tags        []string       `json:"tags,omitempty" jsonschema:"optional tags; frontmatter tags take precedence when present"`
 }
 type patchIn struct {
 	ID     string `json:"id" jsonschema:"note id"`
@@ -155,7 +156,10 @@ func (a *Adapter) registerTools() {
 			Name:        "mem_write",
 			Description: "Create or update a memory note. The body is markdown; [[wikilinks]] are parsed into links, and the note is embedded for semantic search.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, any, error) {
-			n, err := a.eng.Write(ctx, core.WriteInput{ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body, Tags: in.Tags})
+			n, err := a.eng.Write(ctx, core.WriteInput{
+				ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body,
+				Frontmatter: in.Frontmatter, Tags: in.Tags,
+			})
 			if err != nil {
 				return errResult(err), nil, nil
 			}

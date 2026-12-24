@@ -214,12 +214,13 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 	project := fs.String("project", "", "project scope")
 	title := fs.String("title", "", "note title (required)")
 	tags := fs.String("tags", "", "comma-separated tags")
+	frontmatter := fs.String("frontmatter", "", "JSON object of structured metadata (optional)")
 	bodyFile := fs.String("body-file", "", "read the note body from this file (- for stdin)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *title == "" {
-		_, _ = fmt.Fprintln(out, "usage: engram write -title T [-id ID] [-project P] [-tags a,b] [-body-file F|-]")
+		_, _ = fmt.Fprintln(out, "usage: engram write -title T [-id ID] [-project P] [-tags a,b] [-frontmatter JSON] [-body-file F|-]")
 		return 2
 	}
 	// An empty -body-file writes an empty body (e.g. for a title-only
@@ -245,8 +246,15 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 	if *tags != "" {
 		tagList = strings.Split(*tags, ",")
 	}
+	var fm map[string]any
+	if *frontmatter != "" {
+		if err := json.Unmarshal([]byte(*frontmatter), &fm); err != nil {
+			return cliFail(out, fmt.Errorf("-frontmatter must be a JSON object: %w", err))
+		}
+	}
 	n, err := cliclient.New(server()).Write(ctx, core.WriteInput{
-		ID: *id, Project: *project, Title: *title, Body: string(body), Tags: tagList,
+		ID: *id, Project: *project, Title: *title, Body: string(body),
+		Frontmatter: fm, Tags: tagList,
 	})
 	if err != nil {
 		return cliFail(out, err)

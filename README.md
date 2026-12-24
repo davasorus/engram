@@ -137,6 +137,53 @@ shared/provider key for that endpoint.
   Run `engram help` for the full command list. Every subcommand accepts
   `-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
 
+### Frontmatter and structured metadata
+
+A note's body may start with a YAML frontmatter block. engram stores the body
+byte-for-byte and also exposes parsed metadata in the `frontmatter` JSON
+field. REST and MCP writes can additionally supply a `frontmatter` object;
+body YAML wins when both define the same key.
+
+```markdown
+---
+type: decision
+tags: [postgres, operations]
+---
+
+# Migration decision
+```
+
+Tag precedence is deliberate:
+
+1. Body frontmatter `tags`.
+2. First-class `tags` supplied by the API, MCP tool, or CLI.
+3. Tags inside the explicit `frontmatter` object.
+
+The effective tags are mirrored into `frontmatter.tags`, and a caller's title
+remains the display title even if the body has a `title` metadata key. Invalid
+body YAML does not fail the write: the body is preserved and the response
+contains a `warnings` array. Warnings are response-only and are not persisted.
+
+REST accepts the metadata object directly:
+
+```json
+{
+  "title": "Migration decision",
+  "body": "---\ntype: decision\n---\n...",
+  "frontmatter": {"owner": "agent"},
+  "tags": ["postgres"]
+}
+```
+
+The CLI mirrors the same field:
+
+```bash
+engram write -title "Migration decision" -frontmatter '{"owner":"agent"}' -body-file decision.md
+```
+
+The web editor exposes the explicit metadata object as JSON. YAML frontmatter
+that belongs to the note itself remains in the markdown body.
+
 ## Dependencies
 
 - `jackc/pgx` and `pgvector/pgvector-go` — Postgres driver and vector types.

@@ -5,6 +5,8 @@
   <input id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="{{.Note.Project}}">
   <input id="ed-tags" class="ed-tags" name="tags" placeholder="tags, comma, separated"
          value="{{range $i,$t := .Note.Tags}}{{if $i}}, {{end}}{{$t}}{{end}}">
+  <textarea id="ed-frontmatter" class="ed-frontmatter" name="frontmatter"
+            placeholder='optional metadata JSON, e.g. {"type":"decision"}'>{{.FrontmatterJSON}}</textarea>
 
   <div class="ed-cols">
     <div class="ed-body-wrap" style="position:relative">

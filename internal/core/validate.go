@@ -127,10 +127,19 @@ func validateWriteInput(in WriteInput) error {
 			return invalidf("invalid project: %s", err.Error())
 		}
 	}
-	if len(in.Tags) > MaxTags {
+	if err := validateTags(in.Tags); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateTags enforces the same bounds whether tags came from first-class
+// input or from frontmatter metadata.
+func validateTags(tags []string) error {
+	if len(tags) > MaxTags {
 		return invalidf("too many tags (max %d)", MaxTags)
 	}
-	for _, t := range in.Tags {
+	for _, t := range tags {
 		if strings.TrimSpace(t) == "" {
 			return invalidf("tags must not be empty")
 		}

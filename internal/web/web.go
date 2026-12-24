@@ -170,6 +170,13 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "stats.html", map[string]any{"Stats": st})
 }
 
+type noteEditData struct {
+	Note            *core.Note
+	FrontmatterJSON string
+	Query           string
+	Kind            string
+}
+
 func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 	n, err := s.eng.Read(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -183,11 +190,24 @@ func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, "edit.html", map[string]any{"Note": n})
+	s.render(w, "edit.html", noteEditData{Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter)})
 }
 
 func (s *Server) newNote(w http.ResponseWriter, r *http.Request) {
-	s.render(w, "edit.html", map[string]any{"Note": &core.Note{}})
+	s.render(w, "edit.html", noteEditData{Note: &core.Note{}, FrontmatterJSON: "{}"})
+}
+
+// frontmatterJSON serializes stored metadata for the editor. The bytes are
+// HTML-escaped by html/template when interpolated into the textarea.
+func frontmatterJSON(fm map[string]any) string {
+	if len(fm) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(fm)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // preview renders posted markdown to HTML for the editor's live preview.

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -330,6 +331,31 @@ func TestGetMissing404(t *testing.T) {
 	newAPI().ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/nope", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestWriteFrontmatterRoundTrip(t *testing.T) {
+	body := "---\ntype: decision\ntags: [body-tag]\n---\nbody"
+	payload := `{"title":"FM","body":` + strconv.Quote(body) + `,"tags":["caller"],"frontmatter":{"owner":"agent"}}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	newAPI().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("write status %d: %s", rec.Code, rec.Body.String())
+	}
+	var n core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &n); err != nil {
+		t.Fatal(err)
+	}
+	if n.Body != body {
+		t.Fatalf("body not preserved: %q", n.Body)
+	}
+	if n.Frontmatter["type"] != "decision" || n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("frontmatter: %#v", n.Frontmatter)
+	}
+	if len(n.Tags) != 1 || n.Tags[0] != "body-tag" {
+		t.Fatalf("tags: %v", n.Tags)
 	}
 }
 

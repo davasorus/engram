@@ -90,7 +90,13 @@ With the allowlist above, the agent sees exactly three tools:
 |--------------|--------------------------------------------|
 | `mem_search` | semantic/keyword lookup, returns ranked notes |
 | `mem_read`   | fetch full note body by id                 |
-| `mem_write`  | create/update a note (upsert by slug id)   |
+| `mem_write`  | create/update a note (upsert by slug id); accepts body YAML and optional `frontmatter` metadata |
+
+`mem_write` stores the markdown body verbatim. A leading YAML block is parsed
+into `frontmatter`; body keys win over keys in the optional `frontmatter`
+argument. Body `tags` wins over the first-class `tags` argument, which in turn
+wins over explicit frontmatter tags. Invalid body YAML returns a `warnings`
+entry but does not fail the write.
 
 `mem_patch`, `mem_list`, `mem_links`, `mem_delete`, `mem_suggest_links`,
 `mem_summarize`, and `mem_stats` stay reachable through REST and the web UI.

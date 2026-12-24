@@ -97,11 +97,12 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 }
 
 type writeBody struct {
-	ID      string   `json:"id"`
-	Project string   `json:"project"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	Tags    []string `json:"tags"`
+	ID          string         `json:"id"`
+	Project     string         `json:"project"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	Frontmatter map[string]any `json:"frontmatter"`
+	Tags        []string       `json:"tags"`
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -128,7 +129,10 @@ func (a *API) write(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
-	n, err := a.eng.Write(r.Context(), core.WriteInput{ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body, Tags: b.Tags})
+	n, err := a.eng.Write(r.Context(), core.WriteInput{
+		ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body,
+		Frontmatter: b.Frontmatter, Tags: b.Tags,
+	})
 	if err != nil {
 		writeEngErr(w, r, err)
 		return

@@ -86,6 +86,30 @@ A note record:
 Links are first-class. The write path parses links and stores them as
 edges. The store computes backlinks by reverse lookup.
 
+### Frontmatter precedence
+
+The markdown body remains authoritative. A leading YAML block is parsed into
+the `frontmatter` column without changing the body bytes. Writes may also
+carry an explicit `frontmatter` object (REST/MCP/CLI/web). The merge rules
+are shared by every adapter:
+
+1. A key in leading body YAML wins over the same key in explicit metadata.
+2. Explicit metadata fills keys the body does not declare.
+3. Body frontmatter `tags` wins; otherwise first-class `tags` wins over
+   explicit metadata `tags`.
+4. The effective tag list is mirrored into `frontmatter.tags`.
+5. The caller's `title` remains the display title. A body frontmatter
+   `title` is retained as metadata only.
+
+Invalid body YAML, or invalid body tags, produces a response-only `warnings`
+entry but does not reject the write. Explicit metadata that is not
+JSON-serializable is invalid input. YAML values such as timestamps are
+normalized through JSON before being stored as JSONB.
+
+`Patch` re-parses the edited body. Metadata derived from the old body is not
+fed back as explicit metadata, so removing a key from body YAML does not
+resurrect it on the next patch.
+
 ## Intelligence
 
 - **Embeddings** come from an OpenAI-compatible embeddings endpoint. By
@@ -144,6 +168,9 @@ edges. The store computes backlinks by reverse lookup.
   `GET /api/notes/{id}/summary`, `POST /api/reembed`, `GET /api/stats`,
   `GET /api/health`. Health reports `missing_vectors`; `?probe=1` adds
   `embedder: "ok"` or `"down"`.
+  `POST /api/notes` accepts `body`, first-class `tags`, and an optional
+  `frontmatter` JSON object; responses include merged `frontmatter`,
+  `tags`, and any response-only `warnings`.
   Project-scoped IDs are `project/slug`, so REST path parameters must be
   URL-encoded (e.g. `/api/notes/my-project%2Fmy-note`); the CLI escapes IDs
   and the web UI uses multi-segment `/note/{id...}` routes.

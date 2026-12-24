@@ -175,16 +175,20 @@ func (c *Client) Get(ctx context.Context, id string) (*core.Note, error) {
 
 // writeBody mirrors internal/rest's request shape.
 type writeBody struct {
-	ID      string   `json:"id,omitempty"`
-	Project string   `json:"project,omitempty"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	Tags    []string `json:"tags,omitempty"`
+	ID          string         `json:"id,omitempty"`
+	Project     string         `json:"project,omitempty"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
 }
 
 // Write calls POST /api/notes.
 func (c *Client) Write(ctx context.Context, in core.WriteInput) (*core.Note, error) {
-	payload, err := json.Marshal(writeBody{ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body, Tags: in.Tags})
+	payload, err := json.Marshal(writeBody{
+		ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body,
+		Frontmatter: in.Frontmatter, Tags: in.Tags,
+	})
 	if err != nil {
 		return nil, err
 	}

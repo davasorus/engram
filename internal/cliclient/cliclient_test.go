@@ -417,9 +417,13 @@ func TestGet_NotFound(t *testing.T) {
 }
 
 func TestWrite_Success(t *testing.T) {
+	var payload writeBody
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("method = %s; want POST", r.Method)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(core.Note{ID: "new-id", Title: "Test"})
@@ -431,13 +435,19 @@ func TestWrite_Success(t *testing.T) {
 		Project: "proj",
 		Title:   "Test",
 		Body:    "body",
-		Tags:    []string{"tag1"},
+		Frontmatter: map[string]any{
+			"owner": "agent",
+		},
+		Tags: []string{"tag1"},
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if note.ID != "new-id" {
 		t.Errorf("ID = %q; want new-id", note.ID)
+	}
+	if payload.Frontmatter["owner"] != "agent" {
+		t.Errorf("frontmatter was not sent: %#v", payload.Frontmatter)
 	}
 }
 
