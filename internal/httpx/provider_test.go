@@ -81,7 +81,7 @@ func TestProviderClientFollowsSameHostRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("same-host redirect failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
@@ -98,7 +98,7 @@ func TestProviderClientRejectsHTTPSDowngrade(t *testing.T) {
 	client.Transport = srv.Client().Transport
 	resp, err := client.Get(srv.URL)
 	if resp != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	if err == nil || !strings.Contains(err.Error(), "downgrades") {
 		t.Fatalf("downgrade redirect err = %v, want downgrade rejection", err)
