@@ -101,7 +101,7 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		Body:        in.Body,
 		Frontmatter: frontmatter,
 		Tags:        tags,
-		Links:       parseLinks(in.Body),
+		Links:       parseLinks(in.Body, in.Project),
 		ContentHash: hash,
 		Vector:      vector,
 	}
@@ -592,7 +592,7 @@ func (e *Engine) reembedOneTx(ctx context.Context, tx Tx, note Note) error {
 		return fmt.Errorf("reembed %q: %w", note.ID, err)
 	}
 	note.Vector = v
-	note.Links = parseLinks(note.Body)
+	note.Links = parseLinks(note.Body, note.Project)
 	note.ContentHash = hashBody(note.Body)
 	if tx != nil {
 		return e.store.UpsertTx(ctx, tx, note)
@@ -602,11 +602,11 @@ func (e *Engine) reembedOneTx(ctx context.Context, tx Tx, note Note) error {
 
 // --- helpers ----------------------------------------------------------------
 
-func parseLinks(body string) []string {
+func parseLinks(body, project string) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, m := range wikilinkRe.FindAllStringSubmatch(body, -1) {
-		t := strings.ToLower(strings.TrimSpace(m[1]))
+		t := LinkID(m[1], project)
 		if t != "" && !seen[t] {
 			seen[t] = true
 			out = append(out, t)
@@ -615,14 +615,53 @@ func parseLinks(body string) []string {
 	return out
 }
 
-func slug(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
+func slugPart(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
 	s = slugRe.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
+	return strings.Trim(s, "-")
+}
+
+func slug(title string) string {
+	s := slugPart(title)
 	if s == "" {
 		s = fmt.Sprintf("note-%d", time.Now().UnixNano())
 	}
 	return s
+}
+
+// LinkID canonicalizes a wikilink target to the note ID a title-only write
+// would derive. Targets containing a slash are treated as explicit
+// project/slug paths: each segment is normalized to the write slug form and
+// the path is preserved. Title-only targets are slugged and, when project is
+// supplied, scoped to that project. It returns "" when the target has no
+// usable slug.
+func LinkID(target, project string) string {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return ""
+	}
+	if strings.Contains(t, "/") {
+		// Explicit IDs may legitimately contain case, underscores, dots, or
+		// hyphens. Preserve an already-valid ID exactly; only slug friendly
+		// non-ID text (for example "engram/My Note") into ID form.
+		if validateID(t) == nil {
+			return t
+		}
+		parts := strings.Split(t, "/")
+		for i, part := range parts {
+			parts[i] = slugPart(part)
+		}
+		id := strings.Join(parts, "/")
+		if validateID(id) == nil {
+			return id
+		}
+		return ""
+	}
+	s := slugPart(t)
+	if s == "" {
+		return ""
+	}
+	return deriveID(s, project)
 }
 
 // deriveID builds the ID for a write whose ID was left empty. The slug is

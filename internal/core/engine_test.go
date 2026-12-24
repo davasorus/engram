@@ -180,7 +180,7 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	if got == nil || got.Title != "SQL AG Setup" {
 		t.Fatal("roundtrip lost data")
 	}
-	if len(got.Links) != 1 || got.Links[0] != "availability group" {
+	if len(got.Links) != 1 || got.Links[0] != "availability-group" {
 		t.Fatalf("links: %v", got.Links)
 	}
 	if len(got.Vector) == 0 {
@@ -392,6 +392,38 @@ func TestBacklinks(t *testing.T) {
 	}
 	if len(bl) != 1 || bl[0].Title != "Source" {
 		t.Fatalf("backlinks: %+v", bl)
+	}
+}
+
+func TestBacklinksProjectScopedCanonicalLinks(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	target, err := e.Write(ctx, core.WriteInput{Project: "engram", Title: "Target Note", Body: "target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := e.Write(ctx, core.WriteInput{
+		Project: "engram", Title: "Source Note",
+		Body: "see [[Target Note]] and [[engram/Other Note]]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"engram/target-note", "engram/other-note"}
+	if len(source.Links) != len(want) {
+		t.Fatalf("links = %v, want %v", source.Links, want)
+	}
+	for i := range want {
+		if source.Links[i] != want[i] {
+			t.Fatalf("links = %v, want %v", source.Links, want)
+		}
+	}
+	bl, err := e.Backlinks(ctx, target.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bl) != 1 || bl[0].ID != source.ID {
+		t.Fatalf("project-scoped backlinks = %+v, want %s", bl, source.ID)
 	}
 }
 
@@ -1721,5 +1753,28 @@ func TestReembedFailurePaths(t *testing.T) {
 	}
 	if _, err := e.Reembed(ctx, false); err == nil || !strings.Contains(err.Error(), "reembed") {
 		t.Fatalf("missing reembed failure = %v", err)
+	}
+}
+
+func TestLinkID(t *testing.T) {
+	tests := []struct {
+		target, project, want string
+	}{
+		{"My Note", "", "my-note"},
+		{"My Note", "engram", "engram/my-note"},
+		{"engram/my-note", "", "engram/my-note"},
+		{"engram/My Note", "", "engram/my-note"},
+		{"  Spaced  ", "engram", "engram/spaced"},
+		{"", "engram", ""},
+		{"!!!", "", ""},
+		{"a/b/c", "", "a/b/c"},
+		{"../escape", "", ""},
+		{"engram/My_Note.v2", "", "engram/My_Note.v2"},
+		{"engram/My Note", "", "engram/my-note"},
+	}
+	for _, tc := range tests {
+		if got := core.LinkID(tc.target, tc.project); got != tc.want {
+			t.Errorf("LinkID(%q, %q) = %q, want %q", tc.target, tc.project, got, tc.want)
+		}
 	}
 }

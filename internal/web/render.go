@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/davasorus/engram/internal/core"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 )
@@ -127,12 +128,19 @@ func (c *renderCtx) substitute(s string) string {
 // then runs the result through goldmark with raw HTML disabled. Every emitted
 // HTML fragment is fully escaped and placeholder-substituted afterward.
 func RenderMarkdown(body string) string {
-	return renderMarkdown(body, 0)
+	return RenderMarkdownForProject(body, "")
+}
+
+// RenderMarkdownForProject renders a note body with wikilinks canonicalized
+// relative to the note's project. Title-style links become project-scoped IDs,
+// while explicit project/slug links are preserved.
+func RenderMarkdownForProject(body, project string) string {
+	return renderMarkdown(body, 0, project)
 }
 
 const maxCalloutDepth = 4
 
-func renderMarkdown(body string, depth int) string {
+func renderMarkdown(body string, depth int, project string) string {
 	ctx := &renderCtx{}
 
 	// 1. Callouts first: extract the whole blockquote so its body can be
@@ -146,7 +154,7 @@ func renderMarkdown(body string, depth int) string {
 				title = strings.ToUpper(typ[:1]) + typ[1:]
 			}
 			inner := stripBlockquote(sub[3])
-			rendered := renderMarkdown(inner, depth+1)
+			rendered := renderMarkdown(inner, depth+1, project)
 			return "\n\n" + ctx.blockPlaceholder(
 				`<blockquote><div class="callout callout-`+typ+`"><div class="callout-title">`+
 					html.EscapeString(title)+`</div>`+rendered+`</div></blockquote>`,
@@ -176,7 +184,7 @@ func renderMarkdown(body string, depth int) string {
 		if len(sub) > 2 && sub[2] != "" {
 			label = sub[2]
 		}
-		return "[" + ctx.placeholder(html.EscapeString(label)) + "](/note/" + slugForLink(target) + ")"
+		return "[" + ctx.placeholder(html.EscapeString(label)) + "](/note/" + linkURLPath(target, project) + ")"
 	})
 
 	// 4. Math -> placeholders KaTeX picks up. The inner TeX is escaped.
@@ -216,4 +224,15 @@ func slugForLink(title string) string {
 	s := strings.ToLower(strings.TrimSpace(title))
 	s = linkSlugRe.ReplaceAllString(s, "-")
 	return strings.Trim(s, "-")
+}
+
+// linkURLPath builds the /note/ suffix for a wikilink target. Explicit
+// project/slug IDs are kept; title-style links are canonicalized with the
+// current note's project so they resolve to the same ID write would create.
+func linkURLPath(target, project string) string {
+	id := core.LinkID(target, project)
+	if id == "" {
+		return slugForLink(target)
+	}
+	return id
 }

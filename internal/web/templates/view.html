@@ -10,13 +10,13 @@
     </div>
   </div>
   {{if .Note.Tags}}<div class="tags">{{range .Note.Tags}}<span class="tag">{{.}}</span>{{end}}</div>{{end}}
-  <div class="rendered">{{rendermd .Note.Body}}</div>
+  <div class="rendered">{{rendermdproject .Note.Body .Note.Project}}</div>
 </article>
 
 {{if .Note.Links}}
 <section class="links">
   <h3>Links to</h3>
-  <ul>{{range .Note.Links}}<li><a href="/note/{{.}}">{{.}}</a></li>{{end}}</ul>
+  <ul>{{range .Note.Links}}<li><a href="/note/{{notepath . $.Note.Project}}">{{.}}</a></li>{{end}}</ul>
 </section>
 {{end}}
 
