@@ -79,10 +79,14 @@ func (a *Adapter) HTTPHandler() http.Handler {
 // --- tool input types (the SDK derives JSON schemas from these) ------------
 
 type searchIn struct {
-	Query   string `json:"query" jsonschema:"the natural-language search query"`
-	Project string `json:"project,omitempty" jsonschema:"restrict to this project scope (optional; omit to search all)"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"max results (default 10)"`
-	Kind    string `json:"kind,omitempty" jsonschema:"'semantic' (default), 'keyword', or 'hybrid' (combines both)"`
+	Query        string `json:"query" jsonschema:"the natural-language search query"`
+	Project      string `json:"project,omitempty" jsonschema:"restrict to this project scope (optional; omit to search all)"`
+	Limit        int    `json:"limit,omitempty" jsonschema:"max results (default 10)"`
+	Kind         string `json:"kind,omitempty" jsonschema:"'semantic' (default), 'keyword', or 'hybrid' (combines both)"`
+	ExcerptChars int    `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of each note body to return; 0 returns the full body"`
+	IncludeBody  *bool  `json:"include_body,omitempty" jsonschema:"include note bodies in results (default true); set false to return metadata and scores only"`
+	IncludeLinks *bool  `json:"include_links,omitempty" jsonschema:"include outgoing wikilinks in results (default true)"`
+	MaxChars     int    `json:"max_chars,omitempty" jsonschema:"total character budget for all returned note bodies; 0 means no budget"`
 }
 type readIn struct {
 	ID string `json:"id" jsonschema:"the note id"`
@@ -121,17 +125,111 @@ type deleteIn struct {
 
 type statsIn struct{}
 
+// searchResult mirrors core.SearchHit's JSON shape while allowing mem_search's
+// context controls to omit or truncate note bodies. Body is a pointer so an
+// intentionally empty body remains visible when include_body is true, while
+// include_body=false omits the field entirely.
+type searchResult struct {
+	Note  searchResultNote `json:"note"`
+	Score float64          `json:"score"`
+	Kind  string           `json:"kind"`
+}
+
+type searchResultNote struct {
+	ID          string         `json:"id"`
+	Project     string         `json:"project,omitempty"`
+	Title       string         `json:"title"`
+	Body        *string        `json:"body,omitempty"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Links       []string       `json:"links,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	ContentHash string         `json:"content_hash,omitempty"`
+	Created     time.Time      `json:"created"`
+	Updated     time.Time      `json:"updated"`
+	Warnings    []string       `json:"warnings,omitempty"`
+}
+
+func shapeSearchResults(hits []core.SearchHit, in searchIn) []searchResult {
+	includeBody := in.IncludeBody == nil || *in.IncludeBody
+	includeLinks := in.IncludeLinks == nil || *in.IncludeLinks
+	excerptChars := clampContextChars(in.ExcerptChars)
+	maxChars := clampContextChars(in.MaxChars)
+	remaining := maxChars
+
+	out := make([]searchResult, 0, len(hits))
+	for _, h := range hits {
+		n := h.Note
+		result := searchResult{
+			Note: searchResultNote{
+				ID: n.ID, Project: n.Project, Title: n.Title,
+				Frontmatter: n.Frontmatter, Tags: n.Tags,
+				ContentHash: n.ContentHash, Created: n.Created,
+				Updated: n.Updated, Warnings: n.Warnings,
+			},
+			Score: h.Score,
+			Kind:  h.Kind,
+		}
+		if includeBody {
+			body := n.Body
+			if excerptChars > 0 {
+				body = truncateContext(body, excerptChars)
+			}
+			if maxChars > 0 {
+				body = truncateContext(body, remaining)
+				remaining -= len([]rune(body))
+				if remaining < 0 {
+					remaining = 0
+				}
+			}
+			result.Note.Body = &body
+		}
+		if includeLinks {
+			result.Note.Links = n.Links
+		}
+		out = append(out, result)
+	}
+	return out
+}
+
+// clampContextChars normalizes caller-provided context limits. Zero means
+// unlimited; values above the maximum note body size are capped.
+func clampContextChars(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > core.MaxBodyLen {
+		return core.MaxBodyLen
+	}
+	return n
+}
+
+// truncateContext shortens s to at most max runes, including the ellipsis
+// that marks truncation. max <= 0 returns an empty string.
+func truncateContext(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
 func (a *Adapter) registerTools() {
 	if a.enabled("mem_search") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_search",
-			Description: "Search the agent's memory by meaning (semantic), by keyword, or with hybrid rank fusion of both. Returns ranked notes with scores.",
+			Description: "Search the agent's memory by meaning (semantic), by keyword, or with hybrid rank fusion of both. Returns ranked notes with scores. Use excerpt_chars, include_body, include_links, and max_chars to keep responses within a context budget; use mem_read for full note content.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
 			hits, err := a.eng.Search(ctx, in.Project, in.Query, in.Limit, in.Kind)
 			if err != nil {
 				return errResult(err), nil, nil
 			}
-			return jsonResult(hits), nil, nil
+			return jsonResult(shapeSearchResults(hits, in)), nil, nil
 		})
 	}
 
