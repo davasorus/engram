@@ -153,7 +153,7 @@ func frontmatterTags(fm map[string]any) (tags []string, present, valid bool) {
 				out = append(out, s)
 			case fmt.Stringer:
 				out = append(out, s.String())
-			case float64, bool, json.Number:
+			case float64, bool:
 				out = append(out, fmt.Sprint(s))
 			default:
 				return nil, true, false
