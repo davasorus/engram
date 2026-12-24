@@ -393,11 +393,25 @@ ENGRAM_CLI_SERVER):
   delete <id>                     delete a note
   links <id>                      list backlinks to a note
   suggest [-limit N] <id>         suggest related notes to cross-link
-  summary <id>                    summarize a note (needs --complete-url)
+  summary <id>                    summarize a note (needs ENGRAM_COMPLETE_URL)
   reembed [-full]                 backfill missing vectors (-full: rebuild all)
   stats                           show summary counts (notes, projects, links)
 
 Run "engram <subcommand> -h" for a subcommand's own options.
+
+Server mode (no subcommand) is configured with flags or environment:
+  -addr / ENGRAM_ADDR                  HTTP listen address (default :8088)
+  -dsn / ENGRAM_DSN                    full Postgres connection string
+  ENGRAM_DB_HOST/PORT/USER/PASSWORD/NAME
+                                      discrete Postgres settings when -dsn
+                                      is not set; ENGRAM_DB_SSLMODE selects
+                                      disable/allow/prefer/require/verify-ca/
+                                      verify-full (default disable)
+  ENGRAM_EMBED_URL                     embedding endpoint(s)
+  ENGRAM_COMPLETE_URL                  completion endpoint(s)
+  ENGRAM_COMPLETE_MODEL                completion model id
+  ENGRAM_MCP_TOOLS                     optional MCP tool allowlist
+  -stdio / -healthcheck                alternate process modes
 `
 
 func cliHelp(_ context.Context, out io.Writer, _ []string) int {

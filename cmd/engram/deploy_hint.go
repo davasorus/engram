@@ -14,6 +14,9 @@ engram needs a pgvector-enabled Postgres. This image does not bundle one.
     ENGRAM_DSN           full postgres:// connection string, or
     ENGRAM_DB_HOST/PORT/USER/PASSWORD/NAME   discrete pieces (password can
                          then come from a real secret, not a string in git)
+                         ENGRAM_DB_SSLMODE optionally sets the TLS mode
+                         (default disable for a local DB; use require or
+                         verify-full for remote Postgres)
   Plus:
     ENGRAM_EMBED_URL     OpenAI-compatible embeddings endpoint (e.g. LM Studio).
                          Accepts a comma-separated list for fallback.
