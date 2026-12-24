@@ -142,6 +142,9 @@ edges. The store computes backlinks by reverse lookup.
 - **REST**: `GET/POST/PATCH/DELETE /api/notes`, `GET /api/search`,
   `GET /api/notes/{id}/links`, `GET /api/notes/{id}/suggestions`,
   `GET /api/notes/{id}/summary`, `POST /api/reembed`, `GET /api/stats`.
+  Project-scoped IDs are `project/slug`, so REST path parameters must be
+  URL-encoded (e.g. `/api/notes/my-project%2Fmy-note`); the CLI escapes IDs
+  and the web UI uses multi-segment `/note/{id...}` routes.
 - **Web UI**: the server renders markdown to HTML with goldmark
   (CommonMark and GFM, extended for `[[wikilinks]]` and callouts). The
   client renders mermaid diagrams and math (KaTeX). The UI favors

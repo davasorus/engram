@@ -108,6 +108,9 @@ shared/provider key for that endpoint.
   `GET|PATCH|DELETE /api/notes/{id}`, `GET /api/notes/{id}/links`,
   `GET /api/notes/{id}/suggestions`, `GET /api/notes/{id}/summary`,
   `POST /api/reembed`, `GET /api/stats`, `GET /api/health`.
+  Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
+  ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
+  UI do this automatically; direct REST callers must escape the full ID.
 - **Web UI** — browse notes, view rendered markdown (GFM, callouts, mermaid,
   KaTeX), run semantic, keyword, or hybrid search, and edit notes with a
   live-preview editor and wikilink autocomplete.
