@@ -59,6 +59,17 @@ runs only after a width change. The migration clears vectors because vectors
 from different models or widths cannot be compared. It keeps all note text
 and metadata. Run `engram reembed -full` after the migration.
 
+Changesets `021-embedding-meta`, `022-note-embedding-generation`, and
+`023-note-embedding-generation-index` add the embedding-generation state used
+to detect same-width model swaps. `embedding_meta` stores the current model
+and a monotonically increasing generation; each note stores the model and
+generation that produced its vector. Existing vectors are marked generation
+0 and excluded from semantic search until they are re-embedded, because their
+model provenance cannot be verified retroactively. The first write or search
+under a configured model records generation 1; later model changes advance the
+generation. Re-embed without `full=1` to backfill missing and stale-generation
+vectors, or with `full=1` to rebuild all vectors.
+
 ## Migrations run automatically, everywhere
 
 | Path | How migrations run |

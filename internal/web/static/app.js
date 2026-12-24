@@ -84,8 +84,17 @@ function fullsearch() {
     rerun() {
       var q = this.$refs.q;
       var project = document.getElementById("sp-project");
-      if (project) document.getElementById("qs-project").value = project.value;
+      var quickProject = document.getElementById("qs-project");
+      if (project && quickProject) quickProject.value = project.value;
       q.dispatchEvent(new Event("rerun"));
+    },
+    filters() {
+      return {
+        kind: document.querySelector("[name=sp-kind]:checked").value,
+        project: document.getElementById("sp-project").value,
+        tags: document.getElementById("sp-tags").value,
+        metadata: document.getElementById("sp-metadata").value
+      };
     },
   };
 }

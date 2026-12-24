@@ -106,6 +106,13 @@ chat-completion endpoint (`ENGRAM_COMPLETE_URL`); without it, engram returns
 Smaller models, such as Gemma-12B-class models, call tools more reliably
 when they have fewer tools to choose from.
 
+For larger agent toolsets, `mem_search` and `mem_list` accept `project`,
+`tags` (all required), RFC3339 time bounds, and a `metadata` containment
+object. `mem_list` supports keyset pagination: call it with
+`paginate: true` for the first `{notes,next_cursor}` page, then pass the
+returned `next_cursor` as `cursor` for each subsequent page. Omitting both
+preserves the legacy array response.
+
 ## 5. Add a system prompt block (agent side)
 
 Conventions matter more than plumbing. Use this block as a starting point:

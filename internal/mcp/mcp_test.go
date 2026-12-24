@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -17,7 +19,16 @@ import (
 
 // --- minimal fakes, just enough to construct a core.Engine -----------------
 
-type fakeStore struct{ notes map[string]core.Note }
+type fakeStore struct {
+	notes map[string]core.Note
+
+	// embedState gives tests realistic embedding-generation tracking without
+	// requiring a database. The recording fields let tests assert the exact
+	// filter/query the adapter forwarded.
+	embedState    core.EmbeddingState
+	lastListQuery core.ListQuery
+	lastSearch    core.NoteFilter
+}
 
 func newFakeStore() *fakeStore { return &fakeStore{notes: map[string]core.Note{}} }
 
@@ -40,20 +51,127 @@ func (s *fakeStore) Delete(_ context.Context, id string) error {
 	delete(s.notes, id)
 	return nil
 }
-func (s *fakeStore) List(_ context.Context, _ string, _, _ int) ([]core.Note, error) { return nil, nil }
-func (s *fakeStore) ListAfter(_ context.Context, _ string, _ int) ([]core.Note, error) {
-	return nil, nil
+func (s *fakeStore) List(ctx context.Context, project string, limit, offset int) ([]core.Note, error) {
+	return s.ListFiltered(ctx, core.ListQuery{
+		Filter: core.NoteFilter{Project: project}, Limit: limit, Offset: offset,
+	})
+}
+func (s *fakeStore) ListFiltered(_ context.Context, q core.ListQuery) ([]core.Note, error) {
+	s.lastListQuery = q
+	notes := make([]core.Note, 0, len(s.notes))
+	for _, n := range s.notes {
+		if noteMatchesFilter(n, q.Filter) {
+			notes = append(notes, n)
+		}
+	}
+	sort.Slice(notes, func(i, j int) bool {
+		if notes[i].Updated.Equal(notes[j].Updated) {
+			return notes[i].ID > notes[j].ID
+		}
+		return notes[i].Updated.After(notes[j].Updated)
+	})
+	start := 0
+	if q.After != nil {
+		start = len(notes)
+		for i, n := range notes {
+			if n.Updated.Before(q.After.Updated) ||
+				(n.Updated.Equal(q.After.Updated) && n.ID < q.After.ID) {
+				start = i
+				break
+			}
+		}
+	} else if q.Offset > 0 {
+		start = min(q.Offset, len(notes))
+	}
+	end := len(notes)
+	if q.Limit > 0 && start+q.Limit < end {
+		end = start + q.Limit
+	}
+	return notes[start:end], nil
+}
+func (s *fakeStore) ListAfter(_ context.Context, afterID string, limit int) ([]core.Note, error) {
+	notes := make([]core.Note, 0, len(s.notes))
+	for _, n := range s.notes {
+		if n.ID > afterID {
+			notes = append(notes, n)
+		}
+	}
+	sort.Slice(notes, func(i, j int) bool { return notes[i].ID < notes[j].ID })
+	if limit > 0 && len(notes) > limit {
+		notes = notes[:limit]
+	}
+	return notes, nil
 }
 func (s *fakeStore) Count(_ context.Context) (int, error)                 { return len(s.notes), nil }
 func (s *fakeStore) MissingVectorIDs(_ context.Context) ([]string, error) { return nil, nil }
 func (s *fakeStore) Stats(_ context.Context) (core.Stats, error) {
 	return core.Stats{TotalNotes: len(s.notes)}, nil
 }
+func (s *fakeStore) EmbeddingState(_ context.Context) (core.EmbeddingState, error) {
+	return s.embedState, nil
+}
+func (s *fakeStore) SetEmbeddingState(_ context.Context, model string, generation int64) error {
+	s.embedState = core.EmbeddingState{Model: model, Generation: generation}
+	return nil
+}
 func (s *fakeStore) SearchSemantic(_ context.Context, _ string, _ []float32, _ int) ([]core.SearchHit, error) {
+	return nil, nil
+}
+func (s *fakeStore) SearchSemanticFiltered(_ context.Context, f core.NoteFilter, _ []float32, _ int) ([]core.SearchHit, error) {
+	s.lastSearch = f
 	return nil, nil
 }
 func (s *fakeStore) KeywordSearch(_ context.Context, _ string, _ string, _ int) ([]core.Note, error) {
 	return nil, nil
+}
+func (s *fakeStore) KeywordSearchFiltered(_ context.Context, f core.NoteFilter, _ string, _ int) ([]core.Note, error) {
+	s.lastSearch = f
+	return nil, nil
+}
+
+// noteMatchesFilter mirrors the store's SQL filter semantics for the
+// in-memory fake: equality on project, all-tags containment, inclusive time
+// bounds, and JSONB-style metadata containment.
+func noteMatchesFilter(n core.Note, f core.NoteFilter) bool {
+	if f.Project != "" && n.Project != f.Project {
+		return false
+	}
+	for _, tag := range f.Tags {
+		if !contains(n.Tags, tag) {
+			return false
+		}
+	}
+	if f.CreatedAfter != nil && n.Created.Before(*f.CreatedAfter) {
+		return false
+	}
+	if f.CreatedBefore != nil && n.Created.After(*f.CreatedBefore) {
+		return false
+	}
+	if f.UpdatedAfter != nil && n.Updated.Before(*f.UpdatedAfter) {
+		return false
+	}
+	if f.UpdatedBefore != nil && n.Updated.After(*f.UpdatedBefore) {
+		return false
+	}
+	return metadataContains(n.Frontmatter, f.Metadata)
+}
+
+func metadataContains(have, want map[string]any) bool {
+	for k, v := range want {
+		if !reflect.DeepEqual(have[k], v) {
+			return false
+		}
+	}
+	return true
+}
+
+func contains(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 func (s *fakeStore) Backlinks(_ context.Context, _ string, _ string) ([]core.Backlink, error) {
 	return nil, nil
@@ -825,6 +943,12 @@ func (s *fakeStoreWithFail) List(_ context.Context, _ string, _, _ int) ([]core.
 	}
 	return nil, nil
 }
+func (s *fakeStoreWithFail) ListFiltered(_ context.Context, _ core.ListQuery) ([]core.Note, error) {
+	if s.fails["List"] {
+		return nil, fmt.Errorf("store error: List")
+	}
+	return nil, nil
+}
 func (s *fakeStoreWithFail) ListAfter(_ context.Context, _ string, _ int) ([]core.Note, error) {
 	if s.fails["List"] {
 		return nil, fmt.Errorf("store error: List")
@@ -844,13 +968,28 @@ func (s *fakeStoreWithFail) Stats(_ context.Context) (core.Stats, error) {
 	}
 	return core.Stats{TotalNotes: len(s.notes)}, nil
 }
+func (s *fakeStoreWithFail) EmbeddingState(_ context.Context) (core.EmbeddingState, error) {
+	return core.EmbeddingState{}, nil
+}
+func (s *fakeStoreWithFail) SetEmbeddingState(_ context.Context, _ string, _ int64) error {
+	return nil
+}
 func (s *fakeStoreWithFail) SearchSemantic(_ context.Context, _ string, _ []float32, _ int) ([]core.SearchHit, error) {
 	if s.fails["SearchSemantic"] {
 		return nil, fmt.Errorf("store error: SearchSemantic")
 	}
 	return nil, nil
 }
+func (s *fakeStoreWithFail) SearchSemanticFiltered(_ context.Context, _ core.NoteFilter, _ []float32, _ int) ([]core.SearchHit, error) {
+	if s.fails["SearchSemantic"] {
+		return nil, fmt.Errorf("store error: SearchSemantic")
+	}
+	return nil, nil
+}
 func (s *fakeStoreWithFail) KeywordSearch(_ context.Context, _ string, _ string, _ int) ([]core.Note, error) {
+	return nil, nil
+}
+func (s *fakeStoreWithFail) KeywordSearchFiltered(_ context.Context, _ core.NoteFilter, _ string, _ int) ([]core.Note, error) {
 	return nil, nil
 }
 func (s *fakeStoreWithFail) Backlinks(_ context.Context, _ string, _ string) ([]core.Backlink, error) {
@@ -965,4 +1104,225 @@ func TestMemSearch_ContextControls(t *testing.T) {
 			t.Fatalf("budgeted bodies = %#v, %#v", first, second)
 		}
 	})
+}
+
+// --- mem_list / mem_search filter and pagination coverage -------------------
+
+func callTool(t *testing.T, store core.Store, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	eng := core.NewEngine(store, fakeEmbedder{})
+	a := emcp.New(eng, nil)
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := a.Server().Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = clientSession.Close() }()
+
+	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("call %s: %v", name, err)
+	}
+	return res
+}
+
+func toolJSON(t *testing.T, res *mcp.CallToolResult, dst any) {
+	t.Helper()
+	if len(res.Content) == 0 {
+		t.Fatalf("tool result has no content: %+v", res)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if err := json.Unmarshal([]byte(text), dst); err != nil {
+		t.Fatalf("decode tool result: %v\n%s", err, text)
+	}
+}
+
+func seedListStore() *fakeStore {
+	st := newFakeStore()
+	st.notes = map[string]core.Note{
+		"proj/alpha": {
+			ID: "proj/alpha", Project: "proj", Title: "Alpha",
+			Tags:        []string{"red", "blue"},
+			Frontmatter: map[string]any{"type": "decision"},
+			Created:     time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+			Updated:     time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC),
+		},
+		"proj/beta": {
+			ID: "proj/beta", Project: "proj", Title: "Beta",
+			Tags:        []string{"red"},
+			Frontmatter: map[string]any{"type": "note"},
+			Created:     time.Date(2026, 2, 2, 3, 4, 5, 0, time.UTC),
+			Updated:     time.Date(2026, 2, 3, 3, 4, 5, 0, time.UTC),
+		},
+		"other/gamma": {
+			ID: "other/gamma", Project: "other", Title: "Gamma",
+			Tags:        []string{"red", "blue"},
+			Frontmatter: map[string]any{"type": "decision"},
+			Created:     time.Date(2026, 3, 2, 3, 4, 5, 0, time.UTC),
+			Updated:     time.Date(2026, 3, 3, 3, 4, 5, 0, time.UTC),
+		},
+	}
+	return st
+}
+
+func TestMemList_ForwardsFiltersAndReturnsMatches(t *testing.T) {
+	st := seedListStore()
+	res := callTool(t, st, "mem_list", map[string]any{
+		"project":        "proj",
+		"tags":           []string{"red", "blue"},
+		"metadata":       map[string]any{"type": "decision"},
+		"created_after":  "2026-01-01T00:00:00Z",
+		"updated_before": "2026-01-04T00:00:00Z",
+	})
+	if res.IsError {
+		t.Fatalf("mem_list returned an error result: %+v", res.Content)
+	}
+
+	var notes []core.Note
+	toolJSON(t, res, &notes)
+	if len(notes) != 1 || notes[0].ID != "proj/alpha" {
+		t.Fatalf("notes = %+v, want only proj/alpha", notes)
+	}
+
+	// Verify the adapter built a complete core filter rather than silently
+	// dropping any of the optional arguments.
+	f := st.lastListQuery.Filter
+	if f.Project != "proj" || !reflect.DeepEqual(f.Tags, []string{"red", "blue"}) {
+		t.Fatalf("forwarded filter = %+v", f)
+	}
+	if !reflect.DeepEqual(f.Metadata, map[string]any{"type": "decision"}) {
+		t.Fatalf("forwarded metadata = %#v", f.Metadata)
+	}
+	wantCreated := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	wantUpdated := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)
+	if f.CreatedAfter == nil || !f.CreatedAfter.Equal(wantCreated) {
+		t.Fatalf("created_after = %v, want %v", f.CreatedAfter, wantCreated)
+	}
+	if f.UpdatedBefore == nil || !f.UpdatedBefore.Equal(wantUpdated) {
+		t.Fatalf("updated_before = %v, want %v", f.UpdatedBefore, wantUpdated)
+	}
+}
+
+func TestMemList_PaginateStartsEnvelope(t *testing.T) {
+	st := seedListStore()
+	res := callTool(t, st, "mem_list", map[string]any{"paginate": true, "limit": 1})
+	if res.IsError {
+		t.Fatalf("mem_list paginate=true returned an error result: %+v", res.Content)
+	}
+
+	var page struct {
+		Notes      []core.Note `json:"notes"`
+		NextCursor string      `json:"next_cursor"`
+	}
+	toolJSON(t, res, &page)
+	if len(page.Notes) != 1 {
+		t.Fatalf("page notes = %d, want 1", len(page.Notes))
+	}
+	if page.NextCursor == "" {
+		t.Fatal("first paginated response has no next_cursor")
+	}
+	// The oldest note must not be forced onto the first page. This is the
+	// regression where paginate=true returned the legacy plain array.
+	if page.Notes[0].ID != "other/gamma" {
+		t.Fatalf("first page note = %q, want other/gamma", page.Notes[0].ID)
+	}
+}
+
+func TestMemList_CursorContinuesWithoutDuplicates(t *testing.T) {
+	st := seedListStore()
+	seen := map[string]bool{}
+	cursor := ""
+	for page := 0; page < 3; page++ {
+		args := map[string]any{"paginate": true, "limit": 1}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		res := callTool(t, st, "mem_list", args)
+		if res.IsError {
+			t.Fatalf("page %d returned an error result: %+v", page, res.Content)
+		}
+		var envelope core.NotePage
+		toolJSON(t, res, &envelope)
+		if len(envelope.Notes) != 1 {
+			t.Fatalf("page %d notes = %d, want 1", page, len(envelope.Notes))
+		}
+		id := envelope.Notes[0].ID
+		if seen[id] {
+			t.Fatalf("note %q appeared on more than one page", id)
+		}
+		seen[id] = true
+		if page < 2 && envelope.NextCursor == "" {
+			t.Fatalf("page %d unexpectedly has no next_cursor", page)
+		}
+		if page == 2 && envelope.NextCursor != "" {
+			t.Fatalf("last page next_cursor = %q, want empty", envelope.NextCursor)
+		}
+		cursor = envelope.NextCursor
+	}
+	if len(seen) != 3 {
+		t.Fatalf("saw %d distinct notes, want 3", len(seen))
+	}
+}
+
+func TestMemList_InvalidCursorReturnsError(t *testing.T) {
+	st := seedListStore()
+	res := callTool(t, st, "mem_list", map[string]any{
+		"paginate": true, "cursor": "!!!not-base64!!!",
+	})
+	if !res.IsError {
+		t.Fatal("expected error result for malformed cursor, got success")
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, "invalid_input") || !strings.Contains(text, "invalid cursor") {
+		t.Fatalf("error text = %q, want invalid_input cursor error", text)
+	}
+}
+
+func TestMemList_LegacyReturnsPlainArray(t *testing.T) {
+	st := seedListStore()
+	res := callTool(t, st, "mem_list", map[string]any{"project": "proj"})
+	if res.IsError {
+		t.Fatalf("mem_list returned an error result: %+v", res.Content)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	var notes []core.Note
+	if err := json.Unmarshal([]byte(text), &notes); err != nil {
+		t.Fatalf("legacy mem_list must return a plain array: %v\n%s", err, text)
+	}
+	if len(notes) != 2 {
+		t.Fatalf("legacy notes = %d, want 2", len(notes))
+	}
+	if strings.Contains(text, `"next_cursor"`) || strings.Contains(text, `"notes"`) {
+		t.Fatalf("legacy response unexpectedly contains pagination envelope fields: %s", text)
+	}
+}
+
+func TestMemSearch_ForwardsProjectAndTagFilters(t *testing.T) {
+	st := seedListStore()
+	res := callTool(t, st, "mem_search", map[string]any{
+		"query":    "needle",
+		"kind":     "keyword",
+		"project":  "proj",
+		"tags":     []string{"red", "blue"},
+		"metadata": map[string]any{"type": "decision"},
+	})
+	if res.IsError {
+		t.Fatalf("mem_search returned an error result: %+v", res.Content)
+	}
+	if st.lastSearch.Project != "proj" {
+		t.Fatalf("forwarded project = %q, want proj", st.lastSearch.Project)
+	}
+	if !reflect.DeepEqual(st.lastSearch.Tags, []string{"red", "blue"}) {
+		t.Fatalf("forwarded tags = %v", st.lastSearch.Tags)
+	}
+	if !reflect.DeepEqual(st.lastSearch.Metadata, map[string]any{"type": "decision"}) {
+		t.Fatalf("forwarded metadata = %#v", st.lastSearch.Metadata)
+	}
 }

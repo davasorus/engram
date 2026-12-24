@@ -1,0 +1,127 @@
+# Track the embedding model identity and generation for each vector.
+#
+# A same-dimension model swap is invisible to vector(N): vectors produced by
+# two different models can share a width and be compared as if compatible.
+# embedding_meta records the model name and a monotonically increasing
+# generation; each note records the generation that produced its vector.
+#
+# Existing rows become model 'unknown', generation 0. Their provenance cannot
+# be verified retroactively, so they are deliberately stale: the first
+# write/search under a configured model records generation 1, and generation-0
+# vectors are excluded from semantic results until re-embedded. This is safe
+# for upgraded databases because their old vectors cannot be proven compatible
+# with the configured model.
+#
+# For a same-width model swap on an already-migrated database, the engine sees
+# a non-empty old model and increments the generation.
+#
+# Run a full re-embed to move existing vectors onto the current generation.
+databaseChangeLog:
+  - changeSet:
+      id: 021-embedding-meta
+      author: engram
+      comment: singleton embedding model/generation metadata
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - tableExists:
+                tableName: embedding_meta
+      changes:
+        - createTable:
+            tableName: embedding_meta
+            columns:
+              - column:
+                  name: id
+                  type: BOOLEAN
+                  defaultValueBoolean: true
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: model
+                  type: TEXT
+                  defaultValue: ""
+                  constraints:
+                    nullable: false
+              - column:
+                  name: generation
+                  type: BIGINT
+                  defaultValueNumeric: 1
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated
+                  type: TIMESTAMPTZ
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              ALTER TABLE embedding_meta
+                ADD CONSTRAINT embedding_meta_singleton CHECK (id = TRUE);
+              INSERT INTO embedding_meta (id, model, generation)
+              VALUES (TRUE, '', 1)
+              ON CONFLICT (id) DO NOTHING;
+      rollback:
+        - dropTable:
+            tableName: embedding_meta
+
+  - changeSet:
+      id: 022-note-embedding-generation
+      author: engram
+      comment: per-note embedding model and generation provenance
+      preConditions:
+        - onFail: MARK_RAN
+        - tableExists:
+            tableName: notes
+        - not:
+            - columnExists:
+                tableName: notes
+                columnName: embedding_model
+      changes:
+        - addColumn:
+            tableName: notes
+            columns:
+              - column:
+                  name: embedding_model
+                  type: TEXT
+                  defaultValue: "unknown"
+                  constraints:
+                    nullable: false
+              - column:
+                  name: embedding_generation
+                  type: BIGINT
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+      rollback:
+        - dropColumn:
+            tableName: notes
+            columnName: embedding_model
+        - dropColumn:
+            tableName: notes
+            columnName: embedding_generation
+
+  - changeSet:
+      id: 023-note-embedding-generation-index
+      author: engram
+      preConditions:
+        - onFail: MARK_RAN
+        - tableExists:
+            tableName: notes
+        - not:
+            - indexExists:
+                indexName: idx_notes_embedding_generation
+      changes:
+        - createIndex:
+            indexName: idx_notes_embedding_generation
+            tableName: notes
+            columns:
+              - column:
+                  name: embedding_generation
+      rollback:
+        - dropIndex:
+            indexName: idx_notes_embedding_generation
+            tableName: notes

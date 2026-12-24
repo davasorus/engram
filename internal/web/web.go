@@ -13,11 +13,14 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/davasorus/engram/internal/core"
 )
+
+const webListLimit = 100
 
 //go:embed templates/*.html static/*
 var assets embed.FS
@@ -90,15 +93,100 @@ func (s *Server) Routes() *http.ServeMux {
 	return mux
 }
 
+type listPageData struct {
+	Notes         []core.Note
+	Count         int
+	Project       string
+	Kind          string
+	Query         string
+	Tags          string
+	Metadata      string
+	CreatedAfter  string
+	CreatedBefore string
+	UpdatedAfter  string
+	UpdatedBefore string
+	NextCursor    string
+	NextURL       string
+	PrevURL       string
+	HasPrev       bool
+	Paginated     bool
+}
+
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
-	notes, err := s.eng.List(r.Context(), "", 100, 0)
+	values := r.URL.Query()
+	filter, err := core.FilterFromQuery(values)
 	if err != nil {
-		log.Printf("web: index: %v", err)
-		http.Error(w, "internal server error", 500)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	page := core.NotePage{Notes: []core.Note{}}
+	cursor := values.Get("cursor")
+	_, hasCursor := values["cursor"]
+	if hasCursor {
+		decoded, err := core.DecodeCursor(cursor)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		page, err = s.eng.ListPage(r.Context(), core.ListQuery{Filter: filter, Limit: webListLimit, After: decoded})
+		if err != nil {
+			log.Printf("web: index: %v", err)
+			http.Error(w, "internal server error", 500)
+			return
+		}
+	} else {
+		// The home page always uses keyset pagination so the next-page link
+		// cannot be disturbed by notes written while browsing.
+		page, err = s.eng.ListPage(r.Context(), core.ListQuery{Filter: filter, Limit: webListLimit})
+		if err != nil {
+			log.Printf("web: index: %v", err)
+			http.Error(w, "internal server error", 500)
+			return
+		}
+	}
 	count, _ := s.eng.Count(r.Context())
-	s.render(w, "list.html", map[string]any{"Notes": notes, "Count": count, "Project": "", "Kind": ""})
+	nextURL := ""
+	if page.NextCursor != "" {
+		nextURL = pageURL(values, page.NextCursor)
+	}
+	data := listPageData{
+		Notes: page.Notes, Count: count, Project: filter.Project,
+		Tags: strings.Join(filter.Tags, ","), Metadata: values.Get("metadata"),
+		CreatedAfter: values.Get("created_after"), CreatedBefore: values.Get("created_before"),
+		UpdatedAfter: values.Get("updated_after"), UpdatedBefore: values.Get("updated_before"),
+		NextCursor: page.NextCursor, NextURL: nextURL,
+		HasPrev: hasCursor, PrevURL: pageURL(values, ""),
+		Paginated: true,
+	}
+	s.render(w, "list.html", data)
+}
+
+// pageURL builds a browse URL that preserves the active filters and moves the
+// keyset cursor forward. An empty cursor resets to the first page.
+func pageURL(values map[string][]string, cursor string) string {
+	out := url.Values{}
+	for _, key := range []string{"project", "tags", "created_after", "created_before", "updated_after", "updated_before", "metadata"} {
+		if v := values[key]; len(v) > 0 && v[0] != "" {
+			out.Set(key, v[0])
+		}
+	}
+	out.Set("cursor", cursor)
+	return "/?" + out.Encode()
+}
+
+// searchURL builds the "see all" link for a quick-search fragment. Building
+// the query in one place avoids double-escaping values before they reach
+// html/template; the template remains responsible for attribute escaping.
+func searchURL(q, kind string, values url.Values) string {
+	out := url.Values{}
+	for _, key := range []string{"project", "tags", "created_after", "created_before", "updated_after", "updated_before", "metadata"} {
+		if v := values.Get(key); v != "" {
+			out.Set(key, v)
+		}
+	}
+	out.Set("q", q)
+	out.Set("kind", kind)
+	return "/search?" + out.Encode()
 }
 
 func (s *Server) view(w http.ResponseWriter, r *http.Request) {
@@ -123,12 +211,16 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	kind := searchKind(r.URL.Query().Get("kind"))
-	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	filter, err := core.FilterFromQuery(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	var hits []core.SearchHit
 	if q != "" {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		var err error
-		hits, err = s.eng.Search(r.Context(), project, q, limit, kind)
+		hits, err = s.eng.SearchFiltered(r.Context(), filter, q, limit, kind)
 		if err != nil {
 			if core.IsInvalidInput(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -141,8 +233,13 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	vms := toVMs(hits)
 	s.render(w, "search.html", map[string]any{
-		"Query": q, "Kind": kind, "Project": project,
-		"Results": vms, "Count": len(vms),
+		"Query": q, "Kind": kind, "Project": filter.Project,
+		"Tags": strings.Join(filter.Tags, ","), "Metadata": r.URL.Query().Get("metadata"),
+		"CreatedAfter":  r.URL.Query().Get("created_after"),
+		"CreatedBefore": r.URL.Query().Get("created_before"),
+		"UpdatedAfter":  r.URL.Query().Get("updated_after"),
+		"UpdatedBefore": r.URL.Query().Get("updated_before"),
+		"Results":       vms, "Count": len(vms),
 	})
 }
 
@@ -151,7 +248,11 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	kind := searchKind(r.URL.Query().Get("kind"))
-	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	filter, err := core.FilterFromQuery(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	mode := r.URL.Query().Get("mode")
 	var hits []core.SearchHit
 	if q != "" {
@@ -160,7 +261,7 @@ func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 			limit = 6
 		}
 		var err error
-		hits, err = s.eng.Search(r.Context(), project, q, limit, kind)
+		hits, err = s.eng.SearchFiltered(r.Context(), filter, q, limit, kind)
 		if err != nil {
 			if core.IsInvalidInput(err) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -173,8 +274,14 @@ func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 	}
 	vms := toVMs(hits)
 	data := map[string]any{
-		"Query": q, "Kind": kind, "Project": project,
-		"Results": vms, "Count": len(vms),
+		"Query": q, "Kind": kind, "Project": filter.Project,
+		"Tags": strings.Join(filter.Tags, ","), "Metadata": r.URL.Query().Get("metadata"),
+		"CreatedAfter":  r.URL.Query().Get("created_after"),
+		"CreatedBefore": r.URL.Query().Get("created_before"),
+		"UpdatedAfter":  r.URL.Query().Get("updated_after"),
+		"UpdatedBefore": r.URL.Query().Get("updated_before"),
+		"SeeAllURL":     searchURL(q, kind, r.URL.Query()),
+		"Results":       vms, "Count": len(vms),
 	}
 	if mode == "dropdown" {
 		s.renderFragment(w, "search_dropdown", data)

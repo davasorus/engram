@@ -1,6 +1,17 @@
 {{define "title"}}engram — {{.Count}} notes{{end}}
 {{define "content"}}
-<h1>Memory <span class="dim">({{.Count}} notes)</span></h1>
+<h1>Memory <span class="dim">({{.Count}} notes)</span>{{if .Project}} <span class="project-badge" title="project scope">{{.Project}}</span>{{end}}</h1>
+<form class="listfilters" method="get" action="/">
+  <input type="text" name="project" placeholder="project" value="{{.Project}}">
+  <input type="text" name="tags" placeholder="all tags (comma-separated)" value="{{.Tags}}">
+  <input type="text" name="metadata" placeholder='metadata JSON, e.g. {"type":"decision"}' value="{{.Metadata}}">
+  <input type="text" name="created_after" placeholder="created after (RFC3339)" value="{{.CreatedAfter}}">
+  <input type="text" name="created_before" placeholder="created before (RFC3339)" value="{{.CreatedBefore}}">
+  <input type="text" name="updated_after" placeholder="updated after (RFC3339)" value="{{.UpdatedAfter}}">
+  <input type="text" name="updated_before" placeholder="updated before (RFC3339)" value="{{.UpdatedBefore}}">
+  <button type="submit">filter</button>
+  <a class="dim" href="/">clear</a>
+</form>
 <ul class="notelist">
 {{range .Notes}}
   <li>
@@ -10,8 +21,10 @@
     {{if .Tags}}<span class="tags">{{range .Tags}}<span class="tag">{{.}}</span>{{end}}</span>{{end}}
   </li>
 {{else}}
-  <li class="dim">No notes yet. The agent will fill this in — or <a href="/new">create one</a>.</li>
+  <li class="dim">No notes match. <a href="/">Clear filters</a> or <a href="/new">create one</a>.</li>
 {{end}}
 </ul>
+{{if .NextURL}}<div class="pager"><a href="{{.NextURL}}">next page →</a></div>{{end}}
+{{if .HasPrev}}<div class="pager"><a href="{{.PrevURL}}">← first page</a></div>{{end}}
 {{end}}
 {{template "base" .}}

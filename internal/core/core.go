@@ -29,6 +29,57 @@ type Note struct {
 	Warnings []string `json:"warnings,omitempty"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
+	// EmbeddingModel and EmbeddingGeneration identify the vector generation
+	// that produced Vector. They are internal index metadata, not note
+	// content, so they are omitted from normal JSON responses.
+	EmbeddingModel      string `json:"-"`
+	EmbeddingGeneration int64  `json:"-"`
+}
+
+// NoteFilter is the shared structured-filter contract for list, semantic,
+// keyword, and hybrid retrieval. Zero values are inactive. Tags require all
+// listed tags to be present; Metadata requires JSONB containment.
+type NoteFilter struct {
+	Project       string         `json:"project,omitempty"`
+	Tags          []string       `json:"tags,omitempty"`
+	CreatedAfter  *time.Time     `json:"created_after,omitempty"`
+	CreatedBefore *time.Time     `json:"created_before,omitempty"`
+	UpdatedAfter  *time.Time     `json:"updated_after,omitempty"`
+	UpdatedBefore *time.Time     `json:"updated_before,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+}
+
+// NoteCursor is the stable keyset position for note listing. Ordering is
+// (updated DESC, id DESC), so the cursor stores both values to avoid skips
+// and duplicates when many notes share a timestamp.
+type NoteCursor struct {
+	Updated time.Time `json:"u"`
+	ID      string    `json:"id"`
+}
+
+// ListQuery combines structured filters with either legacy offset paging or
+// keyset cursor paging. A non-nil After selects cursor mode and takes
+// precedence over Offset.
+type ListQuery struct {
+	Filter NoteFilter
+	Limit  int
+	Offset int
+	After  *NoteCursor
+}
+
+// NotePage is a cursor-aware list result. NextCursor is empty when there is
+// no subsequent page.
+type NotePage struct {
+	Notes      []Note `json:"notes"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// EmbeddingState identifies the vector generation currently used for new
+// writes and semantic retrieval. Generation changes when the configured
+// embedding model changes, including same-dimension swaps.
+type EmbeddingState struct {
+	Model      string `json:"embedding_model"`
+	Generation int64  `json:"embedding_generation"`
 }
 
 // SearchHit is a note plus its relevance to a query.
@@ -94,6 +145,11 @@ type Store interface {
 	// non-empty, only notes in that project are returned.
 	List(ctx context.Context, project string, limit, offset int) ([]Note, error)
 
+	// ListFiltered returns notes matching q.Filter ordered by Updated desc,
+	// ID desc. A non-nil q.After uses keyset pagination; otherwise q.Offset is
+	// used. Implementations should honor Limit for both modes.
+	ListFiltered(ctx context.Context, q ListQuery) ([]Note, error)
+
 	// ListAfter returns up to `limit` notes whose ID is lexicographically
 	// greater than `afterID`, ordered by ID asc. It is used for cursor-based
 	// pagination in bulk operations (e.g. reembedAll) so that concurrent
@@ -104,19 +160,29 @@ type Store interface {
 	Count(ctx context.Context) (int, error)
 
 	// MissingVectorIDs returns the IDs of notes with no embedding yet (e.g.
-	// written while the embedder was down). Reembed's default, cheap mode
-	// backfills only these instead of re-embedding every note.
+	// written while the embedder was down), plus notes whose vector belongs
+	// to an older embedding-model generation. Reembed's default, cheap mode
+	// backfills these instead of re-embedding every note.
 	MissingVectorIDs(ctx context.Context) ([]string, error)
 
 	// SearchSemantic runs vector KNN in the database and returns ranked hits.
 	// The backend does the ranking (e.g. pgvector HNSW), so this scales
 	// without pulling all vectors into the app. If project is non-empty,
-	// results are restricted to that project.
+	// results are restricted to that project. Vectors from older embedding
+	// generations are excluded once model state has been initialized.
 	SearchSemantic(ctx context.Context, project string, query []float32, limit int) ([]SearchHit, error)
+
+	// SearchSemanticFiltered is SearchSemantic with composable structured
+	// filters (tags, time ranges, metadata containment, project).
+	SearchSemanticFiltered(ctx context.Context, f NoteFilter, query []float32, limit int) ([]SearchHit, error)
 
 	// KeywordSearch does a full-text/substring match over title+body. If
 	// project is non-empty, results are restricted to that project.
 	KeywordSearch(ctx context.Context, project, q string, limit int) ([]Note, error)
+
+	// KeywordSearchFiltered is KeywordSearch with composable structured
+	// filters (tags, time ranges, metadata containment, project).
+	KeywordSearchFiltered(ctx context.Context, f NoteFilter, q string, limit int) ([]Note, error)
 
 	// Backlinks returns notes whose Links contain the given id/title.
 	// When title is non-empty, it is used as an additional search hint for
@@ -126,6 +192,15 @@ type Store interface {
 	// Stats returns summary counts over the whole store: notes, projects,
 	// links, notes missing a vector, and recent-activity volume.
 	Stats(ctx context.Context) (Stats, error)
+
+	// EmbeddingState returns the model identity and generation currently
+	// associated with stored vectors. Missing state is reported as zero
+	// values rather than an error.
+	EmbeddingState(ctx context.Context) (EmbeddingState, error)
+
+	// SetEmbeddingState records the model identity and generation that
+	// produced newly written vectors.
+	SetEmbeddingState(ctx context.Context, model string, generation int64) error
 
 	// Close releases resources.
 	Close() error

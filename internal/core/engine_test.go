@@ -8,7 +8,9 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/davasorus/engram/internal/core"
 )
@@ -16,25 +18,80 @@ import (
 // memStore is an in-memory core.Store for testing engine LOGIC without a real
 // Postgres. Semantic search uses a simple cosine so ranking is exercised; the
 // real pgvector path is verified separately against a live DB.
-type memStore struct{ notes map[string]core.Note }
+type memStore struct {
+	mu    *sync.RWMutex
+	notes map[string]core.Note
+	state core.EmbeddingState
+}
 
-func newMem() *memStore { return &memStore{notes: map[string]core.Note{}} }
+func newMem() *memStore {
+	return &memStore{mu: &sync.RWMutex{}, notes: map[string]core.Note{}}
+}
 
-func (m *memStore) Upsert(_ context.Context, n core.Note) error { m.notes[n.ID] = n; return nil }
+// Test-only literals sometimes omit mu; use a process-wide fallback so those
+// fakes remain safe under -race without repeating initialization boilerplate.
+var fallbackMemMu sync.RWMutex
+
+func (m *memStore) lock() {
+	if m.mu != nil {
+		m.mu.Lock()
+	} else {
+		fallbackMemMu.Lock()
+	}
+}
+func (m *memStore) unlock() {
+	if m.mu != nil {
+		m.mu.Unlock()
+	} else {
+		fallbackMemMu.Unlock()
+	}
+}
+func (m *memStore) rlock() {
+	if m.mu != nil {
+		m.mu.RLock()
+	} else {
+		fallbackMemMu.RLock()
+	}
+}
+func (m *memStore) runlock() {
+	if m.mu != nil {
+		m.mu.RUnlock()
+	} else {
+		fallbackMemMu.RUnlock()
+	}
+}
+
+func (m *memStore) Upsert(_ context.Context, n core.Note) error {
+	m.lock()
+	defer m.unlock()
+	m.notes[n.ID] = n
+	return nil
+}
 func (m *memStore) UpsertTx(_ context.Context, _ core.Tx, n core.Note) error {
+	m.lock()
+	defer m.unlock()
 	m.notes[n.ID] = n
 	return nil
 }
 func (m *memStore) BeginTx(_ context.Context) (core.Tx, error) { return nil, nil }
 func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
+	m.rlock()
+	defer m.runlock()
 	n, ok := m.notes[id]
 	if !ok {
 		return nil, nil
 	}
 	return &n, nil
 }
-func (m *memStore) Delete(_ context.Context, id string) error { delete(m.notes, id); return nil }
+func (m *memStore) Delete(_ context.Context, id string) error {
+	m.lock()
+	defer m.unlock()
+	delete(m.notes, id)
+	return nil
+}
 func (m *memStore) List(_ context.Context, _ string, limit, offset int) ([]core.Note, error) {
+	m.rlock()
+	defer m.runlock()
 	var out []core.Note
 	for _, n := range m.notes {
 		out = append(out, n)
@@ -51,6 +108,8 @@ func (m *memStore) List(_ context.Context, _ string, limit, offset int) ([]core.
 }
 
 func (m *memStore) ListAfter(_ context.Context, afterID string, limit int) ([]core.Note, error) {
+	m.rlock()
+	defer m.runlock()
 	var out []core.Note
 	for _, n := range m.notes {
 		if n.ID > afterID {
@@ -64,17 +123,25 @@ func (m *memStore) ListAfter(_ context.Context, afterID string, limit int) ([]co
 	return out, nil
 }
 
-func (m *memStore) Count(_ context.Context) (int, error) { return len(m.notes), nil }
+func (m *memStore) Count(_ context.Context) (int, error) {
+	m.rlock()
+	defer m.runlock()
+	return len(m.notes), nil
+}
 func (m *memStore) MissingVectorIDs(_ context.Context) ([]string, error) {
+	m.rlock()
+	defer m.runlock()
 	var ids []string
 	for id, n := range m.notes {
-		if len(n.Vector) == 0 {
+		if len(n.Vector) == 0 || (m.state.Model != "" && n.EmbeddingGeneration != m.state.Generation) {
 			ids = append(ids, id)
 		}
 	}
 	return ids, nil
 }
 func (m *memStore) SearchSemantic(_ context.Context, _ string, q []float32, limit int) ([]core.SearchHit, error) {
+	m.rlock()
+	defer m.runlock()
 	var hits []core.SearchHit
 	for _, n := range m.notes {
 		if len(n.Vector) == 0 {
@@ -89,6 +156,8 @@ func (m *memStore) SearchSemantic(_ context.Context, _ string, q []float32, limi
 	return hits, nil
 }
 func (m *memStore) KeywordSearch(_ context.Context, _ string, q string, limit int) ([]core.Note, error) {
+	m.rlock()
+	defer m.runlock()
 	var out []core.Note
 	ql := strings.ToLower(q)
 	for _, n := range m.notes {
@@ -97,6 +166,125 @@ func (m *memStore) KeywordSearch(_ context.Context, _ string, q string, limit in
 		}
 	}
 	return out, nil
+}
+func (m *memStore) ListFiltered(_ context.Context, q core.ListQuery) ([]core.Note, error) {
+	m.rlock()
+	defer m.runlock()
+	var out []core.Note
+	for _, n := range m.notes {
+		if !noteMatchesFilter(n, q.Filter) {
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Updated.Equal(out[j].Updated) {
+			return out[i].Updated.After(out[j].Updated)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if q.After != nil {
+		filtered := out[:0]
+		for _, n := range out {
+			if n.Updated.Before(q.After.Updated) || (n.Updated.Equal(q.After.Updated) && n.ID < q.After.ID) {
+				filtered = append(filtered, n)
+			}
+		}
+		out = filtered
+	} else if q.Offset > 0 {
+		if q.Offset >= len(out) {
+			return nil, nil
+		}
+		out = out[q.Offset:]
+	}
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
+}
+
+func (m *memStore) SearchSemanticFiltered(_ context.Context, f core.NoteFilter, q []float32, limit int) ([]core.SearchHit, error) {
+	m.rlock()
+	defer m.runlock()
+	var hits []core.SearchHit
+	for _, n := range m.notes {
+		if len(n.Vector) == 0 || !noteMatchesFilter(n, f) {
+			continue
+		}
+		hits = append(hits, core.SearchHit{Note: n, Score: cosine(q, n.Vector), Kind: "semantic"})
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+func (m *memStore) KeywordSearchFiltered(_ context.Context, f core.NoteFilter, q string, limit int) ([]core.Note, error) {
+	m.rlock()
+	defer m.runlock()
+	var out []core.Note
+	ql := strings.ToLower(q)
+	for _, n := range m.notes {
+		if !noteMatchesFilter(n, f) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(n.Title), ql) || strings.Contains(strings.ToLower(n.Body), ql) {
+			out = append(out, n)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func noteMatchesFilter(n core.Note, f core.NoteFilter) bool {
+	if f.Project != "" && n.Project != f.Project {
+		return false
+	}
+	for _, want := range f.Tags {
+		found := false
+		for _, tag := range n.Tags {
+			if tag == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if f.CreatedAfter != nil && n.Created.Before(*f.CreatedAfter) {
+		return false
+	}
+	if f.CreatedBefore != nil && n.Created.After(*f.CreatedBefore) {
+		return false
+	}
+	if f.UpdatedAfter != nil && n.Updated.Before(*f.UpdatedAfter) {
+		return false
+	}
+	if f.UpdatedBefore != nil && n.Updated.After(*f.UpdatedBefore) {
+		return false
+	}
+	for key, want := range f.Metadata {
+		got, ok := n.Frontmatter[key]
+		if !ok || fmt.Sprint(got) != fmt.Sprint(want) {
+			return false
+		}
+	}
+	return true
+}
+func (m *memStore) EmbeddingState(_ context.Context) (core.EmbeddingState, error) {
+	m.rlock()
+	defer m.runlock()
+	return m.state, nil
+}
+func (m *memStore) SetEmbeddingState(_ context.Context, model string, generation int64) error {
+	m.lock()
+	defer m.unlock()
+	m.state = core.EmbeddingState{Model: model, Generation: generation}
+	return nil
 }
 func (m *memStore) Backlinks(_ context.Context, idOrTitle string, _ string) ([]core.Backlink, error) {
 	key := strings.ToLower(strings.TrimSpace(idOrTitle))
@@ -1597,7 +1785,7 @@ func (m *failingUpsertStore) Upsert(context.Context, core.Note) error {
 
 func TestPatchFailurePaths(t *testing.T) {
 	ctx := context.Background()
-	e := core.NewEngine(&memStoreFailGet{memStore: memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
+	e := core.NewEngine(&memStoreFailGet{memStore: *newMem()}, fakeEmbedder{})
 	if _, err := e.Patch(ctx, "id", "a", "b"); err == nil || !strings.Contains(err.Error(), "get failed") {
 		t.Fatalf("store Get failure = %v", err)
 	}
@@ -1776,5 +1964,273 @@ func TestLinkID(t *testing.T) {
 		if got := core.LinkID(tc.target, tc.project); got != tc.want {
 			t.Errorf("LinkID(%q, %q) = %q, want %q", tc.target, tc.project, got, tc.want)
 		}
+	}
+}
+
+// mutableEmbedder lets a test change model identity without changing the
+// vector width, which is the case a same-dimension model swap exercises.
+type mutableEmbedder struct {
+	model string
+	vec   []float32
+}
+
+func (e *mutableEmbedder) Model() string { return e.model }
+func (e *mutableEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return append([]float32(nil), e.vec...), nil
+}
+
+func TestEmbeddingGenerationInitializesAndAdvancesOnSameWidthModelChange(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	emb := &mutableEmbedder{model: "model-a", vec: []float32{1, 0}}
+	e := core.NewEngine(m, emb)
+
+	n, err := e.Write(ctx, core.WriteInput{Title: "Note", Body: "body"})
+	if err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if n.EmbeddingModel != "model-a" || n.EmbeddingGeneration != 1 {
+		t.Fatalf("initial provenance = %q/%d, want model-a/1", n.EmbeddingModel, n.EmbeddingGeneration)
+	}
+	if m.state.Model != "model-a" || m.state.Generation != 1 {
+		t.Fatalf("stored state = %+v", m.state)
+	}
+
+	// Same vector width, different model: metadata must advance even when a
+	// process that only searches is the first to observe the new config.
+	searcherStore := newMem()
+	for k, v := range m.notes {
+		searcherStore.notes[k] = v
+	}
+	searcherStore.state = m.state
+	searcher := core.NewEngine(searcherStore, &mutableEmbedder{model: "model-b", vec: []float32{0, 1}})
+	if _, err := searcher.Search(ctx, "", "body", 5, "keyword"); err != nil {
+		t.Fatalf("keyword search should not initialize state: %v", err)
+	}
+	if searcherStore.state.Model != "model-a" {
+		t.Fatalf("keyword search unexpectedly changed state: %+v", searcherStore.state)
+	}
+	if _, err := searcher.Search(ctx, "", "body", 5, "semantic"); err != nil {
+		t.Fatalf("semantic search: %v", err)
+	}
+	if searcherStore.state.Model != "model-b" || searcherStore.state.Generation != 2 {
+		t.Fatalf("generation did not advance: %+v", searcherStore.state)
+	}
+}
+
+func TestEmbeddingStateWriteReusesOnlyCurrentGenerationVector(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	emb := &mutableEmbedder{model: "model-a", vec: []float32{1, 0}}
+	e := core.NewEngine(m, emb)
+
+	n, err := e.Write(ctx, core.WriteInput{Title: "Note", Body: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A metadata-only write should retain the vector and its provenance.
+	n2, err := e.Write(ctx, core.WriteInput{ID: n.ID, Title: "Note", Body: "body", Tags: []string{"meta"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n2.Vector) == 0 || n2.EmbeddingGeneration != 1 || n2.EmbeddingModel != "model-a" {
+		t.Fatalf("metadata write lost current vector/provenance: %+v", n2)
+	}
+
+	// Simulate a same-width model swap and a metadata-only write. The old
+	// vector must not be carried into the new generation.
+	m.state = core.EmbeddingState{Model: "model-b", Generation: 2}
+	e2 := core.NewEngine(m, &mutableEmbedder{model: "model-b", vec: []float32{0, 1}})
+	n3, err := e2.Write(ctx, core.WriteInput{ID: n.ID, Title: "Note", Body: "body", Tags: []string{"meta", "new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n3.EmbeddingGeneration != 2 || n3.EmbeddingModel != "model-b" {
+		t.Fatalf("stale provenance carried forward: %+v", n3)
+	}
+	if len(n3.Vector) != 2 || n3.Vector[0] != 0 || n3.Vector[1] != 1 {
+		t.Fatalf("old model vector reused after swap: %v", n3.Vector)
+	}
+}
+
+func TestEmbeddingGenerationChangeReembedAndSuggestLinks(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, &mutableEmbedder{model: "model-a", vec: []float32{1, 0}})
+
+	source, err := e.Write(ctx, core.WriteInput{Title: "Source", Body: "alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Write(ctx, core.WriteInput{Title: "Target", Body: "alpha related"}); err != nil {
+		t.Fatal(err)
+	}
+	m.state = core.EmbeddingState{Model: "model-b", Generation: 2}
+	m.notes[source.ID] = func() core.Note {
+		n := m.notes[source.ID]
+		n.Vector = []float32{1, 0}
+		n.EmbeddingModel = "model-a"
+		n.EmbeddingGeneration = 1
+		return n
+	}()
+
+	e2 := core.NewEngine(m, &mutableEmbedder{model: "model-b", vec: []float32{0, 1}})
+	if _, err := e2.SuggestLinks(ctx, source.ID, 5); err != nil {
+		t.Fatalf("suggest with stale source vector: %v", err)
+	}
+
+	count, err := e2.Reembed(ctx, false)
+	if err != nil {
+		t.Fatalf("cheap reembed: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("cheap reembed count = %d, want both stale vectors refreshed", count)
+	}
+	for id, n := range m.notes {
+		if n.EmbeddingGeneration != 2 || n.EmbeddingModel != "model-b" {
+			t.Fatalf("%s provenance after reembed = %q/%d", id, n.EmbeddingModel, n.EmbeddingGeneration)
+		}
+	}
+	ids, err := m.MissingVectorIDs(ctx)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("stale IDs after reembed = %v, %v", ids, err)
+	}
+}
+
+func TestListPageCursorStableWithTiedTimestamps(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		m.notes[id] = core.Note{ID: id, Title: id, Body: "body", Created: ts, Updated: ts}
+	}
+
+	seen := map[string]bool{}
+	var after *core.NoteCursor
+	pages := 0
+	for {
+		page, err := e.ListPage(ctx, core.ListQuery{Limit: 2, After: after})
+		if err != nil {
+			t.Fatalf("ListPage: %v", err)
+		}
+		if len(page.Notes) == 0 {
+			t.Fatal("empty page before completion")
+		}
+		for _, n := range page.Notes {
+			if seen[n.ID] {
+				t.Fatalf("duplicate %q across pages", n.ID)
+			}
+			seen[n.ID] = true
+		}
+		pages++
+		if page.NextCursor == "" {
+			break
+		}
+		after, err = core.DecodeCursor(page.NextCursor)
+		if err != nil {
+			t.Fatalf("decode next cursor: %v", err)
+		}
+		if pages > 5 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if len(seen) != 5 || pages != 3 {
+		t.Fatalf("saw %d notes in %d pages: %v", len(seen), pages, seen)
+	}
+}
+
+func TestListFilteredCombinesStructuredFilters(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	m.notes["match"] = core.Note{
+		ID: "p/match", Project: "p", Title: "Postgres decision", Body: "index tuning",
+		Tags: []string{"postgres", "decision"}, Frontmatter: map[string]any{"type": "decision"},
+		Created: base, Updated: base.Add(time.Hour), Vector: []float32{1},
+	}
+	m.notes["wrong-tag"] = core.Note{
+		ID: "p/wrong-tag", Project: "p", Title: "Postgres note", Body: "index tuning",
+		Tags: []string{"postgres"}, Frontmatter: map[string]any{"type": "decision"},
+		Created: base, Updated: base, Vector: []float32{1},
+	}
+	m.notes["wrong-meta"] = core.Note{
+		ID: "p/wrong-meta", Project: "p", Title: "Postgres note", Body: "index tuning",
+		Tags: []string{"postgres", "decision"}, Frontmatter: map[string]any{"type": "note"},
+		Created: base, Updated: base, Vector: []float32{1},
+	}
+	m.notes["wrong-project"] = core.Note{
+		ID: "q/match", Project: "q", Title: "Postgres decision", Body: "index tuning",
+		Tags: []string{"postgres", "decision"}, Frontmatter: map[string]any{"type": "decision"},
+		Created: base, Updated: base, Vector: []float32{1},
+	}
+
+	after := base.Add(-time.Minute)
+	before := base.Add(2 * time.Hour)
+	filter := core.NoteFilter{
+		Project: "p", Tags: []string{"postgres", "decision"},
+		Metadata:     map[string]any{"type": "decision"},
+		CreatedAfter: &after, UpdatedBefore: &before,
+	}
+	notes, err := e.ListFiltered(ctx, core.ListQuery{Filter: filter, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListFiltered: %v", err)
+	}
+	if len(notes) != 1 || notes[0].ID != "p/match" {
+		t.Fatalf("filtered notes = %+v", notes)
+	}
+	for _, kind := range []string{"semantic", "keyword", "hybrid"} {
+		hits, err := e.SearchFiltered(ctx, filter, "postgres", 10, kind)
+		if err != nil {
+			t.Fatalf("%s filtered search: %v", kind, err)
+		}
+		if len(hits) != 1 || hits[0].Note.ID != "p/match" {
+			t.Fatalf("%s filtered hits = %+v", kind, hits)
+		}
+	}
+}
+
+func TestEmbeddingStatusReportsModelMismatch(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	m.state = core.EmbeddingState{Model: "old", Generation: 3}
+	e := core.NewEngine(m, &mutableEmbedder{model: "new", vec: []float32{1}})
+	state, mismatch, err := e.EmbeddingStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mismatch || state.Generation != 3 || state.Model != "old" {
+		t.Fatalf("status = %+v, mismatch=%v", state, mismatch)
+	}
+}
+
+func TestWriteRefreshesUpdatedOnEveryWrite(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+
+	n, err := e.Write(ctx, core.WriteInput{Title: "Timestamped", Body: "body"})
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if n.Created.IsZero() || n.Updated.IsZero() {
+		t.Fatalf("timestamps not set: created=%v updated=%v", n.Created, n.Updated)
+	}
+	created, firstUpdated := n.Created, n.Updated
+
+	// Ensure the clock advances even on platforms with coarse timers.
+	time.Sleep(2 * time.Millisecond)
+	n, err = e.Write(ctx, core.WriteInput{
+		ID: n.ID, Title: n.Title, Body: n.Body, Tags: []string{"metadata-only"},
+	})
+	if err != nil {
+		t.Fatalf("metadata write: %v", err)
+	}
+	if !n.Updated.After(firstUpdated) {
+		t.Fatalf("Updated did not advance: first=%v second=%v", firstUpdated, n.Updated)
+	}
+	if !n.Created.Equal(created) {
+		t.Fatalf("Created changed from %v to %v", created, n.Created)
 	}
 }

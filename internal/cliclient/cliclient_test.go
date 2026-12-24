@@ -653,3 +653,32 @@ func TestStats_Success(t *testing.T) {
 		t.Errorf("TotalLinks = %d; want 3", stats.TotalLinks)
 	}
 }
+
+func TestSearchFilteredPreservesFractionalTimeBounds(t *testing.T) {
+	var got url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	created := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.FixedZone("offset", -7*60*60))
+	updated := time.Date(2026, 2, 3, 4, 5, 6, 987654321, time.UTC)
+	_, err := New(srv.URL).SearchFiltered(context.Background(), SearchOptions{
+		Filter: core.NoteFilter{
+			CreatedAfter:  &created,
+			UpdatedBefore: &updated,
+		},
+		Query: "precision",
+	})
+	if err != nil {
+		t.Fatalf("SearchFiltered: %v", err)
+	}
+	if want := created.UTC().Format(time.RFC3339Nano); got.Get("created_after") != want {
+		t.Errorf("created_after = %q, want %q", got.Get("created_after"), want)
+	}
+	if want := updated.Format(time.RFC3339Nano); got.Get("updated_before") != want {
+		t.Errorf("updated_before = %q, want %q", got.Get("updated_before"), want)
+	}
+}

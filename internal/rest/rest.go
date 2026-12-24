@@ -75,8 +75,12 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	kind := r.URL.Query().Get("kind")
-	project := r.URL.Query().Get("project")
-	hits, err := a.eng.Search(r.Context(), project, q, limit, kind)
+	filter, err := core.FilterFromQuery(r.URL.Query())
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	hits, err := a.eng.SearchFiltered(r.Context(), filter, q, limit, kind)
 	if err != nil {
 		writeEngErr(w, r, err)
 		return
@@ -85,10 +89,36 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	project := r.URL.Query().Get("project")
-	ns, err := a.eng.List(r.Context(), project, limit, offset)
+	values := r.URL.Query()
+	limit, _ := strconv.Atoi(values.Get("limit"))
+	offset, _ := strconv.Atoi(values.Get("offset"))
+	filter, err := core.FilterFromQuery(values)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	// Passing cursor (even an empty first-page value) opts into keyset
+	// pagination and returns a {notes,next_cursor} envelope. Without the
+	// parameter the legacy array response remains unchanged.
+	if values.Has("cursor") {
+		cursor, err := core.DecodeCursor(values.Get("cursor"))
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		page, err := a.eng.ListPage(r.Context(), core.ListQuery{
+			Filter: filter, Limit: limit, After: cursor,
+		})
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, page)
+		return
+	}
+	ns, err := a.eng.ListFiltered(r.Context(), core.ListQuery{
+		Filter: filter, Limit: limit, Offset: offset,
+	})
 	if err != nil {
 		writeEngErr(w, r, err)
 		return

@@ -130,37 +130,112 @@ func (c *Client) Health(ctx context.Context) (map[string]any, error) {
 
 // Search calls GET /api/search.
 func (c *Client) Search(ctx context.Context, project, query string, limit int, kind string) ([]core.SearchHit, error) {
+	return c.SearchFiltered(ctx, SearchOptions{
+		Filter: core.NoteFilter{Project: project}, Query: query, Limit: limit, Kind: kind,
+	})
+}
+
+// List calls GET /api/notes.
+func (c *Client) List(ctx context.Context, project string, limit, offset int) ([]core.Note, error) {
+	page, err := c.ListFiltered(ctx, ListOptions{
+		Filter: core.NoteFilter{Project: project}, Limit: limit, Offset: offset,
+	})
+	return page.Notes, err
+}
+
+// SearchOptions carries the structured search filters supported by REST.
+// Zero values are omitted.
+type SearchOptions struct {
+	Filter core.NoteFilter
+	Query  string
+	Limit  int
+	Kind   string
+}
+
+// ListOptions carries list filters and an optional keyset page request.
+// Paginate asks for the first cursor page; Cursor continues a prior page.
+type ListOptions struct {
+	Filter   core.NoteFilter
+	Limit    int
+	Offset   int
+	Cursor   string
+	Paginate bool
+}
+
+// addFilterParams encodes the shared filter contract into query parameters.
+func addFilterParams(q url.Values, f core.NoteFilter) error {
+	if f.Project != "" {
+		q.Set("project", f.Project)
+	}
+	if len(f.Tags) > 0 {
+		q.Set("tags", strings.Join(f.Tags, ","))
+	}
+	for _, p := range []struct {
+		key string
+		t   *time.Time
+	}{
+		{"created_after", f.CreatedAfter},
+		{"created_before", f.CreatedBefore},
+		{"updated_after", f.UpdatedAfter},
+		{"updated_before", f.UpdatedBefore},
+	} {
+		if p.t != nil {
+			q.Set(p.key, p.t.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	if len(f.Metadata) > 0 {
+		raw, err := json.Marshal(f.Metadata)
+		if err != nil {
+			return fmt.Errorf("metadata filter: %w", err)
+		}
+		q.Set("metadata", string(raw))
+	}
+	return nil
+}
+
+// SearchFiltered calls GET /api/search with structured filters.
+func (c *Client) SearchFiltered(ctx context.Context, opts SearchOptions) ([]core.SearchHit, error) {
 	q := url.Values{}
-	q.Set("q", query)
-	if project != "" {
-		q.Set("project", project)
+	q.Set("q", opts.Query)
+	if err := addFilterParams(q, opts.Filter); err != nil {
+		return nil, err
 	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
 	}
-	if kind != "" {
-		q.Set("kind", kind)
+	if opts.Kind != "" {
+		q.Set("kind", opts.Kind)
 	}
 	var out []core.SearchHit
 	err := c.do(ctx, http.MethodGet, "/api/search?"+q.Encode(), nil, &out)
 	return out, err
 }
 
-// List calls GET /api/notes.
-func (c *Client) List(ctx context.Context, project string, limit, offset int) ([]core.Note, error) {
+// ListFiltered calls GET /api/notes with structured filters. Without
+// pagination it decodes the legacy array response; with pagination it
+// decodes the {notes,next_cursor} envelope.
+func (c *Client) ListFiltered(ctx context.Context, opts ListOptions) (core.NotePage, error) {
 	q := url.Values{}
-	if project != "" {
-		q.Set("project", project)
+	if err := addFilterParams(q, opts.Filter); err != nil {
+		return core.NotePage{}, err
 	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
 	}
-	if offset > 0 {
-		q.Set("offset", strconv.Itoa(offset))
+	if opts.Offset > 0 {
+		q.Set("offset", strconv.Itoa(opts.Offset))
 	}
-	var out []core.Note
-	err := c.do(ctx, http.MethodGet, "/api/notes?"+q.Encode(), nil, &out)
-	return out, err
+	paginate := opts.Paginate || opts.Cursor != ""
+	if paginate {
+		// Presence of cursor (even empty) selects keyset mode server-side.
+		q.Set("cursor", opts.Cursor)
+		var page core.NotePage
+		err := c.do(ctx, http.MethodGet, "/api/notes?"+q.Encode(), nil, &page)
+		return page, err
+	}
+	var notes []core.Note
+	err := c.do(ctx, http.MethodGet, "/api/notes?"+q.Encode(), nil, &notes)
+	return core.NotePage{Notes: notes}, err
 }
 
 // Get calls GET /api/notes/{id}.
@@ -261,7 +336,8 @@ type reembedResponse struct {
 }
 
 // Reembed calls POST /api/reembed. When full is true, it rebuilds every
-// note's vector (?full=1); otherwise it only backfills notes missing one.
+// note's vector (?full=1); otherwise it backfills notes that are missing a
+// vector or whose vector belongs to an older embedding generation.
 func (c *Client) Reembed(ctx context.Context, full bool) (int, error) {
 	path := "/api/reembed"
 	if full {

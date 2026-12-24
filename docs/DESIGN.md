@@ -174,6 +174,13 @@ resurrect it on the next patch.
   Project-scoped IDs are `project/slug`, so REST path parameters must be
   URL-encoded (e.g. `/api/notes/my-project%2Fmy-note`); the CLI escapes IDs
   and the web UI uses multi-segment `/note/{id...}` routes.
+  `/api/search` and `/api/notes` accept composable filters: `project`,
+  comma-separated `tags`, RFC3339 time bounds (`created_after`,
+  `created_before`, `updated_after`, `updated_before`), and `metadata`
+  (JSON object containment). Without a `cursor` parameter, list/search
+  responses preserve their legacy shapes. Passing `cursor` (empty for the
+  first page) to `/api/notes` returns a `{notes,next_cursor}` keyset page
+  ordered by `(updated DESC, id DESC)`.
 - **Web UI**: the server renders markdown to HTML with goldmark
   (CommonMark and GFM, extended for `[[wikilinks]]` and callouts). The
   client renders mermaid diagrams and math (KaTeX). The UI favors
@@ -196,6 +203,14 @@ Subcommands: `health`, `search`, `list`, `get`, `write`, `patch`,
 `delete`, `links`, `suggest`, `summary`, `reembed`. Each accepts a
 `-server` flag (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
 Run `engram help` for the full list with per-command options.
+
+`search` and `list` accept the same structured-filter flags:
+`-project`, `-tags` (comma-separated, all required), RFC3339
+`-created-after`, `-created-before`, `-updated-after`,
+`-updated-before`, and `-metadata` (a JSON object). `list` also accepts
+`-offset` for legacy paging, plus `-cursor` and `-paginate` for keyset
+paging. `-paginate` returns a `{notes,next_cursor}` envelope; `-cursor`
+continues from a prior `next_cursor`.
 
 ## Packaging
 

@@ -41,6 +41,9 @@ func (m *ms) List(context.Context, string, int, int) ([]core.Note, error) {
 	}
 	return out, nil
 }
+func (m *ms) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.Note, error) {
+	return m.List(ctx, q.Filter.Project, q.Limit, q.Offset)
+}
 func (m *ms) ListAfter(context.Context, string, int) ([]core.Note, error) {
 	if m.err != nil {
 		return nil, m.err
@@ -60,17 +63,27 @@ func (m *ms) Stats(context.Context) (core.Stats, error) {
 	}
 	return core.Stats{TotalNotes: len(m.n)}, nil
 }
+func (m *ms) EmbeddingState(context.Context) (core.EmbeddingState, error) {
+	return core.EmbeddingState{}, nil
+}
+func (m *ms) SetEmbeddingState(context.Context, string, int64) error { return nil }
 func (m *ms) SearchSemantic(context.Context, string, []float32, int) ([]core.SearchHit, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
 	return nil, nil
 }
+func (m *ms) SearchSemanticFiltered(ctx context.Context, f core.NoteFilter, q []float32, limit int) ([]core.SearchHit, error) {
+	return m.SearchSemantic(ctx, f.Project, q, limit)
+}
 func (m *ms) KeywordSearch(context.Context, string, string, int) ([]core.Note, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
 	return nil, nil
+}
+func (m *ms) KeywordSearchFiltered(ctx context.Context, f core.NoteFilter, q string, limit int) ([]core.Note, error) {
+	return m.KeywordSearch(ctx, f.Project, q, limit)
 }
 func (m *ms) Backlinks(context.Context, string, string) ([]core.Backlink, error) { return nil, nil }
 func (m *ms) Close() error                                                       { return nil }

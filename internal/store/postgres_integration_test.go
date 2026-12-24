@@ -12,6 +12,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,9 +26,9 @@ import (
 )
 
 // applySchema creates the schema the store expects. Production schema is owned
-// by Liquibase (db/changelog); this mirrors changeset 001 so the store's query
-// paths can be exercised in isolation without running Liquibase in the test.
-// Kept deliberately in lockstep with db/changelog/changes/001-initial-schema.sql.
+// by Liquibase (db/changelog); this mirrors the current changesets so the
+// store's query paths can be exercised in isolation without running
+// Liquibase in the test.
 func applySchema(t *testing.T, ctx context.Context, dsn string, dims int) {
 	t.Helper()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -41,13 +42,22 @@ func applySchema(t *testing.T, ctx context.Context, dsn string, dims int) {
   id TEXT PRIMARY KEY, title TEXT NOT NULL,
   body TEXT NOT NULL, frontmatter JSONB NOT NULL DEFAULT '{}', tags JSONB NOT NULL DEFAULT '[]',
   content_hash TEXT NOT NULL DEFAULT '', embedding vector(%d),
+  embedding_model TEXT NOT NULL DEFAULT 'unknown',
+  embedding_generation BIGINT NOT NULL DEFAULT 0,
   created TIMESTAMPTZ NOT NULL DEFAULT now(), updated TIMESTAMPTZ NOT NULL DEFAULT now())`, dims),
 		// project is an additive migration (db/changelog 002) — nullable column.
 		`ALTER TABLE notes ADD COLUMN IF NOT EXISTS project TEXT`,
 		`CREATE TABLE IF NOT EXISTS links (src TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, dst TEXT NOT NULL, PRIMARY KEY (src, dst))`,
+		`CREATE TABLE IF NOT EXISTS embedding_meta (
+  id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id = TRUE),
+  model TEXT NOT NULL DEFAULT '',
+  generation BIGINT NOT NULL DEFAULT 1,
+  updated TIMESTAMPTZ NOT NULL DEFAULT now())`,
+		`INSERT INTO embedding_meta (id, model, generation) VALUES (TRUE, '', 1) ON CONFLICT (id) DO NOTHING`,
 		`CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_embedding_generation ON notes(embedding_generation)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body))`,
 	}
@@ -854,8 +864,8 @@ func TestPostgresStatsCoveredPaths(t *testing.T) {
 	if s.NotesMissingVector != 1 {
 		t.Fatalf("NotesMissingVector: expected 1, got %d", s.NotesMissingVector)
 	}
-	if s.UpdatedLast7Days != 6 {
-		t.Fatalf("UpdatedLast7Days: expected 6 (all notes get updated=now() during Upsert), got %d", s.UpdatedLast7Days)
+	if s.UpdatedLast7Days != 2 {
+		t.Fatalf("UpdatedLast7Days: expected 2 (stat-recent plus stat-link-src stamped now), got %d", s.UpdatedLast7Days)
 	}
 }
 
@@ -959,5 +969,399 @@ func TestPostgresBacklinksTitleHintAndNoDuplicates(t *testing.T) {
 	}
 	if len(bl) != 2 {
 		t.Fatalf("backlinks = %+v, want 2 distinct sources", bl)
+	}
+}
+
+// integrationNoteTimes pins created/updated so structured time filters and
+// keyset cursors can be exercised independently of wall-clock timing.
+func integrationNoteTimes(t *testing.T, ctx context.Context, st *store.Postgres, id string, created, updated time.Time) {
+	t.Helper()
+	tx, err := st.BeginTx(ctx)
+	if err != nil {
+		t.Fatalf("begin time-update tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := tx.Exec(ctx, `UPDATE notes SET created = $2, updated = $3 WHERE id = $1`, id, created, updated); err != nil {
+		t.Fatalf("set times for %s: %v", id, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit times for %s: %v", id, err)
+	}
+}
+
+func integrationNoteIDs(notes []core.Note) []string {
+	ids := make([]string, len(notes))
+	for i, n := range notes {
+		ids[i] = n.ID
+	}
+	return ids
+}
+
+func integrationHitIDs(hits []core.SearchHit) []string {
+	ids := make([]string, len(hits))
+	for i, h := range hits {
+		ids[i] = h.Note.ID
+	}
+	return ids
+}
+
+func integrationRequireIDs(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("ids = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ids = %v, want %v", got, want)
+		}
+	}
+}
+
+func integrationRequireIDSet(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	counts := make(map[string]int, len(got))
+	for _, id := range got {
+		counts[id]++
+	}
+	for _, id := range want {
+		if counts[id] != 1 {
+			t.Fatalf("id set = %v, want exactly %v", got, want)
+		}
+		delete(counts, id)
+	}
+	if len(counts) != 0 {
+		t.Fatalf("id set = %v, want exactly %v", got, want)
+	}
+}
+
+// TestPostgresStructuredFiltersAndFilteredSearch seeds a corpus where every
+// rejected note differs from the target in exactly one filter dimension. That
+// makes each part of the combined filter load-bearing for both list and search.
+func TestPostgresStructuredFiltersAndFilteredSearch(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	created := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	updated := time.Date(2026, 2, 2, 12, 0, 0, 0, time.UTC)
+	base := core.Note{
+		Project: "engram",
+		Title:   "Shared retrieval title",
+		Body:    "common retrieval body",
+		Frontmatter: map[string]any{
+			"type":  "decision",
+			"owner": "agent",
+			"meta":  map[string]any{"team": "platform", "tier": "gold"},
+		},
+		Tags:                []string{"go", "db"},
+		Vector:              []float32{1, 0, 0, 0},
+		EmbeddingModel:      "model-a",
+		EmbeddingGeneration: 1,
+		Created:             created,
+		Updated:             updated,
+	}
+	fixtures := []struct {
+		id     string
+		mutate func(*core.Note)
+	}{
+		{id: "flt-target"},
+		{id: "flt-other-project", mutate: func(n *core.Note) { n.Project = "other" }},
+		{id: "flt-missing-tag", mutate: func(n *core.Note) { n.Tags = []string{"go"} }},
+		{id: "flt-created-early", mutate: func(n *core.Note) {
+			n.Created = time.Date(2025, 12, 31, 12, 0, 0, 0, time.UTC)
+		}},
+		{id: "flt-created-late", mutate: func(n *core.Note) {
+			n.Created = time.Date(2026, 1, 4, 12, 0, 0, 0, time.UTC)
+		}},
+		{id: "flt-updated-early", mutate: func(n *core.Note) {
+			n.Updated = time.Date(2026, 1, 31, 12, 0, 0, 0, time.UTC)
+		}},
+		{id: "flt-updated-late", mutate: func(n *core.Note) {
+			n.Updated = time.Date(2026, 2, 4, 12, 0, 0, 0, time.UTC)
+		}},
+		{id: "flt-metadata", mutate: func(n *core.Note) {
+			n.Frontmatter = map[string]any{
+				"type": "runbook", "owner": "agent",
+				"meta": map[string]any{"team": "platform", "tier": "gold"},
+			}
+		}},
+	}
+	for _, f := range fixtures {
+		n := base
+		if f.mutate != nil {
+			f.mutate(&n)
+		}
+		n.ID = f.id
+		if err := st.Upsert(ctx, n); err != nil {
+			t.Fatalf("upsert %s: %v", n.ID, err)
+		}
+		// Upsert stamps Updated when the caller left it zero; otherwise it
+		// preserves the explicit timestamp. Pin both timestamps anyway so the
+		// fixture's intended filter placement is exact.
+		integrationNoteTimes(t, ctx, st, n.ID, n.Created, n.Updated)
+	}
+
+	createdAfter := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	createdBefore := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	updatedAfter := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	updatedBefore := time.Date(2026, 2, 3, 0, 0, 0, 0, time.UTC)
+	filter := core.NoteFilter{
+		Project:       "engram",
+		Tags:          []string{"go", "db"},
+		CreatedAfter:  &createdAfter,
+		CreatedBefore: &createdBefore,
+		UpdatedAfter:  &updatedAfter,
+		UpdatedBefore: &updatedBefore,
+		// Target has additional frontmatter keys, so matching requires JSONB
+		// containment rather than object equality.
+		Metadata: map[string]any{
+			"type": "decision",
+			"meta": map[string]any{"team": "platform"},
+		},
+	}
+
+	t.Run("list", func(t *testing.T) {
+		got, err := st.ListFiltered(ctx, core.ListQuery{Filter: filter, Limit: 20})
+		if err != nil {
+			t.Fatalf("ListFiltered: %v", err)
+		}
+		integrationRequireIDs(t, integrationNoteIDs(got), "flt-target")
+
+		all, err := st.ListFiltered(ctx, core.ListQuery{Limit: 20})
+		if err != nil {
+			t.Fatalf("unfiltered ListFiltered: %v", err)
+		}
+		if len(all) != len(fixtures) {
+			t.Fatalf("unfiltered list returned %d notes, want %d", len(all), len(fixtures))
+		}
+	})
+
+	t.Run("semantic", func(t *testing.T) {
+		got, err := st.SearchSemanticFiltered(ctx, filter, []float32{1, 0, 0, 0}, 20)
+		if err != nil {
+			t.Fatalf("SearchSemanticFiltered: %v", err)
+		}
+		integrationRequireIDs(t, integrationHitIDs(got), "flt-target")
+
+		all, err := st.SearchSemanticFiltered(ctx, core.NoteFilter{}, []float32{1, 0, 0, 0}, 20)
+		if err != nil {
+			t.Fatalf("unfiltered semantic search: %v", err)
+		}
+		if len(all) != len(fixtures) {
+			t.Fatalf("unfiltered semantic returned %d hits, want %d", len(all), len(fixtures))
+		}
+	})
+
+	t.Run("keyword", func(t *testing.T) {
+		got, err := st.KeywordSearchFiltered(ctx, filter, "common", 20)
+		if err != nil {
+			t.Fatalf("KeywordSearchFiltered: %v", err)
+		}
+		integrationRequireIDs(t, integrationNoteIDs(got), "flt-target")
+
+		all, err := st.KeywordSearchFiltered(ctx, core.NoteFilter{}, "common", 20)
+		if err != nil {
+			t.Fatalf("unfiltered keyword search: %v", err)
+		}
+		if len(all) != len(fixtures) {
+			t.Fatalf("unfiltered keyword returned %d notes, want %d", len(all), len(fixtures))
+		}
+	})
+}
+
+// TestPostgresKeysetPaginationTiedTimestamps pages through a large group of
+// identical timestamps. Offset paging can skip or duplicate rows here; the
+// (updated DESC, id DESC) cursor must visit every note exactly once.
+func TestPostgresKeysetPaginationTiedTimestamps(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	tied := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
+	fixtures := []struct {
+		id      string
+		updated time.Time
+	}{
+		{id: "ks-new", updated: tied.Add(24 * time.Hour)},
+		{id: "ks-a", updated: tied},
+		{id: "ks-b", updated: tied},
+		{id: "ks-c", updated: tied},
+		{id: "ks-d", updated: tied},
+		{id: "ks-e", updated: tied},
+		{id: "ks-old", updated: tied.Add(-24 * time.Hour)},
+	}
+	for _, f := range fixtures {
+		n := core.Note{
+			ID: f.id, Project: "keyset", Title: f.id, Body: "keyset pagination",
+			Created: f.updated, Updated: f.updated, Vector: []float32{1, 0, 0, 0},
+		}
+		if err := st.Upsert(ctx, n); err != nil {
+			t.Fatalf("upsert %s: %v", f.id, err)
+		}
+		integrationNoteTimes(t, ctx, st, f.id, f.updated, f.updated)
+	}
+
+	want := []string{"ks-new", "ks-e", "ks-d", "ks-c", "ks-b", "ks-a", "ks-old"}
+	var got []string
+	var after *core.NoteCursor
+	var pageSizes []int
+	for page := 0; ; page++ {
+		if page > len(want) {
+			t.Fatalf("pagination did not terminate; got %v", got)
+		}
+		notes, err := st.ListFiltered(ctx, core.ListQuery{
+			Filter: core.NoteFilter{Project: "keyset"},
+			Limit:  2,
+			After:  after,
+		})
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		if len(notes) == 0 {
+			break
+		}
+		pageSizes = append(pageSizes, len(notes))
+		got = append(got, integrationNoteIDs(notes)...)
+		last := notes[len(notes)-1]
+		after = &core.NoteCursor{Updated: last.Updated, ID: last.ID}
+	}
+
+	integrationRequireIDs(t, got, want...)
+	if !slices.Equal(pageSizes, []int{2, 2, 2, 1}) {
+		t.Fatalf("page sizes = %v, want [2 2 2 1]", pageSizes)
+	}
+}
+
+// TestPostgresEmbeddingGenerationLifecycle covers model/generation metadata,
+// generation-aware semantic retrieval and stale-vector accounting, and the
+// provenance Upsert persists on each note.
+func TestPostgresEmbeddingGenerationLifecycle(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	if err := st.SetEmbeddingState(ctx, "model-a", 1); err != nil {
+		t.Fatalf("SetEmbeddingState: %v", err)
+	}
+	state, err := st.EmbeddingState(ctx)
+	if err != nil {
+		t.Fatalf("EmbeddingState: %v", err)
+	}
+	if state.Model != "model-a" || state.Generation != 1 {
+		t.Fatalf("embedding state = %+v, want model-a/1", state)
+	}
+
+	current := core.Note{
+		ID: "gen-current", Title: "Current", Body: "current generation",
+		Vector: []float32{1, 0, 0, 0}, EmbeddingModel: "model-a", EmbeddingGeneration: 1,
+		Created: time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC),
+		Updated: time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC),
+	}
+	stale := core.Note{
+		ID: "gen-stale", Title: "Stale", Body: "old generation",
+		Vector: []float32{0.9, 0.1, 0, 0}, EmbeddingModel: "model-old", EmbeddingGeneration: 0,
+	}
+	missing := core.Note{
+		ID: "gen-missing", Title: "Missing", Body: "no vector",
+		EmbeddingModel: "model-a", EmbeddingGeneration: 1,
+	}
+	for _, n := range []core.Note{current, stale, missing} {
+		if err := st.Upsert(ctx, n); err != nil {
+			t.Fatalf("upsert %s: %v", n.ID, err)
+		}
+	}
+
+	// Upsert must persist provenance rather than substituting the defaults.
+	gotCurrent, err := st.Get(ctx, current.ID)
+	if err != nil || gotCurrent == nil {
+		t.Fatalf("Get current: %v", err)
+	}
+	if gotCurrent.EmbeddingModel != "model-a" || gotCurrent.EmbeddingGeneration != 1 {
+		t.Fatalf("current provenance = %q/%d, want model-a/1",
+			gotCurrent.EmbeddingModel, gotCurrent.EmbeddingGeneration)
+	}
+	if !gotCurrent.Updated.Equal(current.Updated) {
+		t.Fatalf("explicit Updated = %s, want %s", gotCurrent.Updated, current.Updated)
+	}
+
+	hits, err := st.SearchSemantic(ctx, "", []float32{1, 0, 0, 0}, 10)
+	if err != nil {
+		t.Fatalf("semantic before state advance: %v", err)
+	}
+	integrationRequireIDs(t, integrationHitIDs(hits), current.ID)
+
+	// Advancing the state invalidates every existing vector, including the
+	// one that was current a moment ago.
+	if err := st.SetEmbeddingState(ctx, "model-b", 2); err != nil {
+		t.Fatalf("advance SetEmbeddingState: %v", err)
+	}
+	state, err = st.EmbeddingState(ctx)
+	if err != nil {
+		t.Fatalf("EmbeddingState after advance: %v", err)
+	}
+	if state.Model != "model-b" || state.Generation != 2 {
+		t.Fatalf("advanced embedding state = %+v, want model-b/2", state)
+	}
+
+	hits, err = st.SearchSemantic(ctx, "", []float32{1, 0, 0, 0}, 10)
+	if err != nil {
+		t.Fatalf("semantic after state advance: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("old-generation vectors were searchable: %+v", integrationHitIDs(hits))
+	}
+
+	missingIDs, err := st.MissingVectorIDs(ctx)
+	if err != nil {
+		t.Fatalf("MissingVectorIDs: %v", err)
+	}
+	integrationRequireIDSet(t, missingIDs, current.ID, stale.ID, missing.ID)
+
+	stats, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.TotalNotes != 3 {
+		t.Fatalf("TotalNotes = %d, want 3", stats.TotalNotes)
+	}
+	if stats.NotesMissingVector != 3 {
+		t.Fatalf("NotesMissingVector = %d, want 3 (null plus two stale generations)", stats.NotesMissingVector)
+	}
+
+	fresh := core.Note{
+		ID: "gen-fresh", Title: "Fresh", Body: "new generation",
+		Vector: []float32{1, 0, 0, 0}, EmbeddingModel: "model-b", EmbeddingGeneration: 2,
+	}
+	if err := st.Upsert(ctx, fresh); err != nil {
+		t.Fatalf("upsert fresh: %v", err)
+	}
+	gotFresh, err := st.Get(ctx, fresh.ID)
+	if err != nil || gotFresh == nil {
+		t.Fatalf("Get fresh: %v", err)
+	}
+	if gotFresh.EmbeddingModel != "model-b" || gotFresh.EmbeddingGeneration != 2 {
+		t.Fatalf("fresh provenance = %q/%d, want model-b/2",
+			gotFresh.EmbeddingModel, gotFresh.EmbeddingGeneration)
+	}
+
+	hits, err = st.SearchSemantic(ctx, "", []float32{1, 0, 0, 0}, 10)
+	if err != nil {
+		t.Fatalf("semantic with fresh generation: %v", err)
+	}
+	integrationRequireIDs(t, integrationHitIDs(hits), fresh.ID)
+
+	// The freshly written generation-2 vector must not count as missing,
+	// while the older vectors remain stale.
+	missingIDs, err = st.MissingVectorIDs(ctx)
+	if err != nil {
+		t.Fatalf("MissingVectorIDs after fresh write: %v", err)
+	}
+	integrationRequireIDSet(t, missingIDs, current.ID, stale.ID, missing.ID)
+	stats, err = st.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats after fresh write: %v", err)
+	}
+	if stats.NotesMissingVector != 3 {
+		t.Fatalf("NotesMissingVector after fresh write = %d, want 3", stats.NotesMissingVector)
 	}
 }
