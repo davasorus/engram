@@ -34,7 +34,7 @@ func resolveMetadata(in WriteInput) (map[string]any, []string, []string, error) 
 	}
 
 	// Start with body metadata and let explicit metadata fill gaps only.
-	merged := make(map[string]any, len(explicitFM)+len(bodyFM)+1)
+	merged := make(map[string]any, len(bodyFM))
 	for k, v := range bodyFM {
 		merged[k] = v
 	}
