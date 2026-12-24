@@ -65,12 +65,15 @@ function quicksearch() {
     open: false,
     close() { this.open = false; },
     clear() { this.$refs.q.value = ""; document.getElementById("qs-dropdown").innerHTML = ""; this.open = false; },
-    rerun() { this.$refs.q.dispatchEvent(new Event("keyup")); },   // re-fire htmx with new kind
+    rerun() { this.$refs.q.dispatchEvent(new Event("rerun")); },   // re-fire htmx with new kind
     goFull() {
       var q = this.$refs.q.value.trim();
       if (!q) return;
       var kind = document.querySelector("[name=qs-kind]").value;
-      window.location.href = "/search?" + new URLSearchParams({ q: q, kind: kind });
+      var project = document.getElementById("qs-project") ? document.getElementById("qs-project").value : "";
+      var params = { q: q, kind: kind };
+      if (project) params.project = project;
+      window.location.href = "/search?" + new URLSearchParams(params);
     },
   };
 }
@@ -78,7 +81,12 @@ function quicksearch() {
 // Full /search page: re-run search when the mode radio changes.
 function fullsearch() {
   return {
-    rerun() { this.$refs.q.dispatchEvent(new Event("keyup")); },
+    rerun() {
+      var q = this.$refs.q;
+      var project = document.getElementById("sp-project");
+      if (project) document.getElementById("qs-project").value = project.value;
+      q.dispatchEvent(new Event("rerun"));
+    },
   };
 }
 

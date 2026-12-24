@@ -2,7 +2,11 @@
 {{define "content"}}
 <div class="editor" data-id="{{.Note.ID}}" x-data="wikilinks">
   <input id="ed-title" class="ed-title" name="title" placeholder="Title" value="{{.Note.Title}}">
-  <input id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="{{.Note.Project}}">
+  <input id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="{{.Project}}"
+         hx-post="/preview" hx-trigger="keyup changed delay:300ms"
+         hx-include="#ed-body"
+         hx-target="#ed-preview" hx-swap="innerHTML"
+         hx-vals='js:{project: document.getElementById("ed-project").value}'>
   <input id="ed-tags" class="ed-tags" name="tags" placeholder="tags, comma, separated"
          value="{{range $i,$t := .Note.Tags}}{{if $i}}, {{end}}{{$t}}{{end}}">
   <textarea id="ed-frontmatter" class="ed-frontmatter" name="frontmatter"
@@ -12,8 +16,9 @@
     <div class="ed-body-wrap" style="position:relative">
       <textarea id="ed-body" class="ed-body" name="body"
                 placeholder='Write markdown… [[wikilinks]], $math$, ```mermaid```'
-                hx-post="/preview" hx-trigger="keyup changed delay:300ms"
+                hx-post="/preview" hx-trigger="keyup changed delay:300ms, preview"
                 hx-target="#ed-preview" hx-swap="innerHTML"
+                hx-vals='js:{project: document.getElementById("ed-project").value}'
                 @keyup="onKeyup($event)" @keydown="onKeydown($event)"
                 x-ref="ta">{{.Note.Body}}</textarea>
 
@@ -27,7 +32,7 @@
       </div>
     </div>
 
-    <div id="ed-preview" class="ed-preview rendered">{{rendermd .Note.Body}}</div>
+    <div id="ed-preview" class="ed-preview rendered">{{rendermdproject .Note.Body .Project}}</div>
   </div>
 
   <div class="ed-actions">

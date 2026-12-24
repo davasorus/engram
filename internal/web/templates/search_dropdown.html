@@ -15,7 +15,7 @@
     </li>
   {{end}}
   </ul>
-  <a class="qs-viewall" href="/search?q={{.Query}}&kind={{.Kind}}">See all results →</a>
+  <a class="qs-viewall" href="/search?q={{.Query}}&kind={{.Kind}}{{if .Project}}&project={{.Project}}{{end}}">See all results →</a>
   {{else}}
   <div class="qs-empty">No matches for “{{.Query}}”.</div>
   {{end}}

@@ -38,6 +38,13 @@ func New(eng *core.Engine) (*Server, error) {
 			s, _ := v.(string)
 			return template.HTML(RenderMarkdown(s))
 		},
+		"rendermdproject": func(v any, project string) template.HTML {
+			s, _ := v.(string)
+			return template.HTML(RenderMarkdownForProject(s, project))
+		},
+		"notepath": func(target, project string) string {
+			return linkURLPath(target, project)
+		},
 	}
 
 	// Each page template defines {{"content"}} and {{"title"}}. Because those
@@ -91,7 +98,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count, _ := s.eng.Count(r.Context())
-	s.render(w, "list.html", map[string]any{"Notes": notes, "Count": count})
+	s.render(w, "list.html", map[string]any{"Notes": notes, "Count": count, "Project": "", "Kind": ""})
 }
 
 func (s *Server) view(w http.ResponseWriter, r *http.Request) {
@@ -110,32 +117,41 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("web: view backlinks: %v", err)
 	}
-	s.render(w, "view.html", map[string]any{"Note": n, "Backlinks": bl})
+	s.render(w, "view.html", map[string]any{"Note": n, "Backlinks": bl, "Project": n.Project, "Kind": ""})
 }
 
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	kind := r.URL.Query().Get("kind")
+	kind := searchKind(r.URL.Query().Get("kind"))
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	var hits []core.SearchHit
 	if q != "" {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		var err error
-		hits, err = s.eng.Search(r.Context(), "", q, limit, kind)
+		hits, err = s.eng.Search(r.Context(), project, q, limit, kind)
 		if err != nil {
+			if core.IsInvalidInput(err) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			log.Printf("web: search: %v", err)
 			http.Error(w, "internal server error", 500)
 			return
 		}
 	}
 	vms := toVMs(hits)
-	s.render(w, "search.html", map[string]any{"Query": q, "Kind": kind, "Results": vms, "Count": len(vms)})
+	s.render(w, "search.html", map[string]any{
+		"Query": q, "Kind": kind, "Project": project,
+		"Results": vms, "Count": len(vms),
+	})
 }
 
 // searchFragment serves result fragments for HTMX. mode=dropdown renders the
 // compact nav quick-search; otherwise the full /search results list.
 func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	kind := r.URL.Query().Get("kind")
+	kind := searchKind(r.URL.Query().Get("kind"))
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	mode := r.URL.Query().Get("mode")
 	var hits []core.SearchHit
 	if q != "" {
@@ -144,20 +160,38 @@ func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 			limit = 6
 		}
 		var err error
-		hits, err = s.eng.Search(r.Context(), "", q, limit, kind)
+		hits, err = s.eng.Search(r.Context(), project, q, limit, kind)
 		if err != nil {
+			if core.IsInvalidInput(err) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			log.Printf("web: searchFragment: %v", err)
 			http.Error(w, "internal server error", 500)
 			return
 		}
 	}
 	vms := toVMs(hits)
-	data := map[string]any{"Query": q, "Kind": kind, "Results": vms, "Count": len(vms)}
+	data := map[string]any{
+		"Query": q, "Kind": kind, "Project": project,
+		"Results": vms, "Count": len(vms),
+	}
 	if mode == "dropdown" {
 		s.renderFragment(w, "search_dropdown", data)
 		return
 	}
 	s.renderFragment(w, "search_results", data)
+}
+
+// searchKind normalizes the requested search mode. Unknown values fall back
+// to semantic so the selected radio always matches the query that ran.
+func searchKind(kind string) string {
+	switch kind {
+	case "keyword", "hybrid":
+		return kind
+	default:
+		return "semantic"
+	}
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +201,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	s.render(w, "stats.html", map[string]any{"Stats": st})
+	s.render(w, "stats.html", map[string]any{"Stats": st, "Project": "", "Kind": ""})
 }
 
 type noteEditData struct {
@@ -175,6 +209,7 @@ type noteEditData struct {
 	FrontmatterJSON string
 	Query           string
 	Kind            string
+	Project         string
 }
 
 func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
@@ -190,11 +225,14 @@ func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, "edit.html", noteEditData{Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter)})
+	s.render(w, "edit.html", noteEditData{Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter), Project: n.Project})
 }
 
 func (s *Server) newNote(w http.ResponseWriter, r *http.Request) {
-	s.render(w, "edit.html", noteEditData{Note: &core.Note{}, FrontmatterJSON: "{}"})
+	s.render(w, "edit.html", noteEditData{
+		Note: &core.Note{}, FrontmatterJSON: "{}",
+		Project: strings.TrimSpace(r.URL.Query().Get("project")),
+	})
 }
 
 // frontmatterJSON serializes stored metadata for the editor. The bytes are
@@ -215,26 +253,29 @@ func frontmatterJSON(fm map[string]any) string {
 // Bodies are bounded with the same limit as the REST write API.
 func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPreviewBytes)
-	var md string
+	var md, project string
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
 		var body struct {
-			Body string `json:"body"`
+			Body    string `json:"body"`
+			Project string `json:"project"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeBodyError(w, err, "bad json")
 			return
 		}
 		md = body.Body
+		project = strings.TrimSpace(body.Project)
 	} else {
 		if err := r.ParseForm(); err != nil {
 			writeBodyError(w, err, "bad form")
 			return
 		}
 		md = r.FormValue("body")
+		project = strings.TrimSpace(r.FormValue("project"))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(RenderMarkdown(md)))
+	_, _ = w.Write([]byte(RenderMarkdownForProject(md, project)))
 }
 
 // writeBodyError maps an oversized request body to 413 and other parse
