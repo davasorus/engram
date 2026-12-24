@@ -43,6 +43,9 @@ jobs:
       - name: release script fixture tests
         run: bash scripts/test-release-plan.sh
 
+      - name: coverage report fixture tests
+        run: bash scripts/test-coverage-report.sh
+
       - name: lint .env.example
         run: |
           while IFS= read -r line; do
@@ -118,7 +121,7 @@ jobs:
           if [ -s cover.out ]; then
             awk -f scripts/linecov.awk cover.out | sort > linecov.tsv
             COV=$(awk -F'\t' '$1=="TOTAL" {print $4}' linecov.tsv)
-            COV_LINES=$(awk -F'\t' '$1=="TOTAL" {printf "%d of %d lines", $2, $3}' linecov.tsv)
+            COV_LINES=$(awk -F'\t' '$1=="TOTAL" {printf "%d / %d", $2, $3}' linecov.tsv)
             STMT=$(go tool cover -func=cover.out | awk '/^total:/ {gsub("%","",$3); print $3}')
           fi
           COV=${COV:-0}
@@ -172,10 +175,7 @@ jobs:
             echo
             echo "### 📊 Code Coverage"
             echo
-            echo "| Scope | Line Coverage | Threshold | Status |"
-            echo "|-------|--------------:|----------:|--------|"
-            echo "| **Total** (${COV_LINES}) | **${COV}%** | ${COVERAGE_MIN}% | $TIER |"
-            awk -F'\t' -v mn="$COVERAGE_MIN" '$1=="DIR" {printf "| %s (%d/%d) | %.1f%% | %s%% | %s |\n", $2, $3, $4, $5, mn, ($5+0 >= mn+0 ? "✅" : "⚠️")}' linecov.tsv
+            awk -F'\t' -v mn="$COVERAGE_MIN" -v tg="$COVERAGE_TARGET" -v total_tier="$TIER" -f scripts/coverage-report.awk linecov.tsv
             echo
             echo "*Line coverage matches Coveralls. Go statement coverage: ${STMT}%. Tiers: 🌟 100% | ✅ ${COVERAGE_TARGET}-99% | ⚠️ ${COVERAGE_MIN}-$((COVERAGE_TARGET-1))% | ❌ <${COVERAGE_MIN}%. The gate applies to the total; per-package marks are informational.*"
             echo
