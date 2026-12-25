@@ -849,6 +849,12 @@ func (e *Engine) SearchFiltered(ctx context.Context, f NoteFilter, query string,
 	if err != nil {
 		return nil, err
 	}
+	if len(hits) == 0 {
+		// A successful embedding can still yield no semantic hits (for example
+		// before any note has a vector). Fall back to keyword search rather
+		// than reporting an empty vault when a literal match exists.
+		return e.keyword(ctx, f, query, limit)
+	}
 	return hits, nil
 }
 

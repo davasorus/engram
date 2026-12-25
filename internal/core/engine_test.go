@@ -1682,6 +1682,12 @@ func (m *memStoreFailSemantic) SearchSemantic(_ context.Context, _ string, _ []f
 	return nil, fmt.Errorf("semantic search failed")
 }
 
+type memStoreEmptySemantic struct{ memStore }
+
+func (m *memStoreEmptySemantic) SearchSemantic(_ context.Context, _ string, _ []float32, _ int) ([]core.SearchHit, error) {
+	return nil, nil
+}
+
 type memStoreFailKeyword struct{ memStore }
 
 func (m *memStoreFailKeyword) KeywordSearch(context.Context, string, string, int) ([]core.Note, error) {
@@ -1828,6 +1834,18 @@ func TestSearchValidationAndFallbackPaths(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].Kind != "keyword" {
 		t.Fatalf("fallback hits = %+v", hits)
+	}
+
+	// A successful embedding can still produce no semantic hits (for example
+	// before any note has a vector). Fall back to keyword rather than returning
+	// an empty response.
+	e = core.NewEngine(&memStoreEmptySemantic{memStore: *m}, fakeEmbedder{})
+	hits, err = e.Search(ctx, "", "searchable", 10, "semantic")
+	if err != nil {
+		t.Fatalf("empty semantic result should fall back: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Note.ID != "kw" || hits[0].Kind != "keyword" {
+		t.Fatalf("empty-result fallback hits = %+v", hits)
 	}
 
 	e = core.NewEngine(&memStoreFailSemantic{memStore: *m}, fakeEmbedder{})

@@ -3,15 +3,24 @@
 # Image names are fully qualified so they resolve regardless of a host's
 # unqualified-search-registries configuration.
 
-FROM docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+ARG TARGETOS TARGETARCH
+# VERSION/COMMIT are stamped into the binary so `engram` and the MCP server
+# report the same version as the image tag, not "dev"/"none".
+ARG VERSION=dev
+ARG COMMIT=none
 WORKDIR /src
 # Cache deps first.
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 # Static, stripped binary. Templates/static assets are embedded via //go:embed,
-# so the binary is self-contained. Version/commit stamped for -ldflags.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/engram ./cmd/engram
+# so the binary is self-contained. Cross-compile from the builder's native
+# platform so multi-arch image builds do not need QEMU emulation.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+      -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+      -o /out/engram ./cmd/engram
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/engram /engram

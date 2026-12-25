@@ -12,12 +12,9 @@ name: prepare-release
 # squash merge cannot hide release-worthy commits. The same analyzer supplies
 # the release notes later, so version selection and the changelog agree.
 #
-# Before the tag is created, the `gate` job requires manual approval via the
-# `release` GitHub Environment. Nothing is pushed until a human reviews the
-# proposed version and the bump reason, then approves.
-#
-# Once the tag is pushed, the `release` workflow (GoReleaser) builds artifacts,
-# container images, and a GitHub Release using the analyzer's notes.
+# Nothing is tagged until the exact proposed commit has passed CI. Then the
+# `gate` job requires manual approval via the `release` GitHub Environment.
+# The tag job refuses to proceed if `live` moved while approval was pending.
 #
 # Requires a repo secret RELEASE_PAT (contents: read/write on this repo) so
 # the push authenticates as a real account rather than github-actions[bot]
@@ -44,16 +41,25 @@ jobs:
   # ---- PROPOSE: compute the next tag and explain why. Creates nothing. ----
   propose:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       skip: ${{ steps.next.outputs.skip }}
       tag: ${{ steps.next.outputs.tag }}
       bump: ${{ steps.plan.outputs.bump }}
       reason: ${{ steps.plan.outputs.reason }}
+      sha: ${{ steps.capture.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: live
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: capture the exact proposed commit
+        id: capture
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: analyze release range
         id: plan
@@ -108,12 +114,35 @@ jobs:
         run: |
           scripts/release-plan.sh summary < release-plan.json >> "$GITHUB_STEP_SUMMARY"
 
-  # ---- GATE: a human reviews the proposal above and approves. Nothing tagged yet. ----
-  gate:
+  # ---- VERIFY: CI must have passed on the exact commit being released. ----
+  verify:
     needs: propose
     if: ${{ needs.propose.outputs.skip == 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.propose.outputs.sha }}
+          persist-credentials: false
+
+      - name: require successful CI for the proposed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
+        run: bash scripts/wait-for-ci.sh "$PROPOSED_SHA" 900
+
+  # ---- GATE: a human reviews the proposal and approves. Nothing tagged yet. ----
+  gate:
+    needs: [propose, verify]
+    if: ${{ needs.propose.outputs.skip == 'false' }}
+    runs-on: ubuntu-latest
     environment: release # required reviewer here -> pauses for approval
+    permissions:
+      contents: read
     steps:
       # REASON contains a commit subject, which a PR author controls. Pass it
       # through the environment: interpolating it into the script would let
@@ -122,6 +151,7 @@ jobs:
           TAG: ${{ needs.propose.outputs.tag }}
           BUMP: ${{ needs.propose.outputs.bump }}
           REASON: ${{ needs.propose.outputs.reason }}
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
         run: |
           {
             echo "## Gate approved"
@@ -129,28 +159,49 @@ jobs:
             echo "**Proposed version:** $TAG"
             echo "**Bump type:** $BUMP"
             echo "**Reason:** $REASON"
+            echo "**Proposed commit:** $PROPOSED_SHA"
             echo ""
             echo "[View proposal →](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # ---- TAG: only after approval. Pushing the tag triggers the `release` workflow. ----
+  # ---- TAG: only after approval. Pushing the tag triggers `release`. ----
   tag:
-    needs: [propose, gate]
+    needs: [propose, verify, gate]
+    if: ${{ needs.propose.outputs.skip == 'false' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
+      # Check out the commit the human approved, not whatever `live` happens
+      # to point at now. The next step aborts if the branch moved.
       - uses: actions/checkout@v7
         with:
-          ref: live
+          ref: ${{ needs.propose.outputs.sha }}
           fetch-depth: 0
           token: ${{ secrets.RELEASE_PAT }}
+
+      - name: refuse to tag if live moved during approval
+        env:
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/live:refs/remotes/origin/live
+          live_sha="$(git rev-parse refs/remotes/origin/live)"
+          if [[ "$live_sha" != "$PROPOSED_SHA" ]]; then
+            echo "live moved during release approval: approved $PROPOSED_SHA, found $live_sha" >&2
+            echo "Re-run prepare-release so the new head is reviewed and tested." >&2
+            exit 1
+          fi
 
       - name: bump ENGRAM_VERSION, commit, and tag
         env:
           TAG: ${{ needs.propose.outputs.tag }}
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
         run: |
           set -euo pipefail
           tag="$TAG"
           version="${tag#v}"
+          test "$(git rev-parse HEAD)" = "$PROPOSED_SHA"
           sed -i -E "s/^ENGRAM_VERSION=.*/ENGRAM_VERSION=${version}/" compose/.env.example
           git config user.name "engram-release[bot]"
           git config user.email "engram-release[bot]@users.noreply.github.com"
