@@ -1,15 +1,50 @@
 # Change the embedding width when ENGRAM_DIMS changes.
 #
 # Liquibase receives dims from the deployment (update -Ddims=${ENGRAM_DIMS}).
-# The precondition makes this changeset a no-op when the column already has
-# that width. A width change
-# clears vectors because vectors from a different model or width cannot be
-# compared. The note text and metadata stay intact. Re-embed after the
-# migration with `engram reembed -full` or POST /api/reembed?full=1.
+# A width change clears vectors because vectors from a different model or width
+# cannot be compared. The note text and metadata stay intact. Re-embed after
+# the migration with `engram reembed -full` or POST /api/reembed?full=1.
+#
+# A width change is destructive for the vector index. When any note already
+# has a vector, the operator must also pass -DconfirmDimsChange=1 (set
+# ENGRAM_CONFIRM_DIMS_CHANGE=1 for the deployment's migration step). Fresh
+# databases and stores with no vectors need no confirmation. The guard is a
+# separate changeset so its onFail=HALT cannot be downgraded by the
+# idempotency precondition on the actual ALTER.
 databaseChangeLog:
   - property:
       name: dims
       value: 768
+  - property:
+      name: confirmDimsChange
+      value: ""
+  - changeSet:
+      id: 020-embedding-dimensions-guard
+      author: engram
+      comment: refuse to clear existing vectors without an explicit confirmation
+      runAlways: true
+      preConditions:
+        - onFail: HALT
+          onFailMessage: >-
+            changing the embedding width clears existing vectors; rerun the
+            migration with ENGRAM_CONFIRM_DIMS_CHANGE=1
+            (-DconfirmDimsChange=1) to confirm the change
+        - sqlCheck:
+            expectedResult: "1"
+            sql: >
+              SELECT CASE
+                WHEN (SELECT atttypmod FROM pg_attribute
+                      WHERE attrelid = 'notes'::regclass
+                        AND attname = 'embedding') = ${dims}
+                  THEN 1
+                WHEN NOT EXISTS (SELECT 1 FROM notes WHERE embedding IS NOT NULL)
+                  THEN 1
+                WHEN '${confirmDimsChange}' = '1' THEN 1
+                ELSE 0
+              END
+      changes:
+        - sql:
+            sql: SELECT 1
   - changeSet:
       id: 020-embedding-dimensions
       author: engram

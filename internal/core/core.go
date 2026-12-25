@@ -7,6 +7,9 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,6 +30,9 @@ type Note struct {
 	// write (for example, invalid body YAML). It is response-only and is
 	// not persisted; a subsequent read will not include it.
 	Warnings []string `json:"warnings,omitempty"`
+	// ETag is response-only validator metadata. It changes whenever the
+	// persisted content changes and may be supplied back via If-Match.
+	ETag string `json:"etag,omitempty"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
 	// EmbeddingModel and EmbeddingGeneration identify the vector generation
@@ -42,12 +48,44 @@ type Note struct {
 	// it with the persisted row under the per-note lock and return
 	// ErrConflict if the note changed or disappeared since it was read.
 	Expect *NoteVersion `json:"-"`
+	// ExpectedEmbeddingModel is the model this process believes owns the
+	// vector generation. The store verifies it inside the write transaction
+	// so a second process configured with a different model cannot silently
+	// replace another process's vectors.
+	ExpectedEmbeddingModel string `json:"-"`
 }
 
 // NoteVersion identifies the persisted state a read-modify-write started from.
 type NoteVersion struct {
 	Updated     time.Time
 	ContentHash string
+}
+
+func (n *Note) ETagValue() string {
+	if n == nil {
+		return ""
+	}
+	return fmt.Sprintf(`W/"%d-%s"`, n.Updated.UTC().Truncate(time.Microsecond).UnixNano(), n.ContentHash)
+}
+
+// ParseETag decodes an entity tag produced by Note.ETag. Weak and strong
+// forms are accepted because proxies may strip or add the W/ prefix.
+func ParseETag(raw string) (*NoteVersion, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "W/")
+	s = strings.Trim(s, `"`)
+	stamp, hash, ok := strings.Cut(s, "-")
+	if !ok || stamp == "" || hash == "" {
+		return nil, fmt.Errorf("invalid note ETag")
+	}
+	nanos, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid note ETag")
+	}
+	return &NoteVersion{
+		Updated:     time.Unix(0, nanos).UTC().Truncate(time.Microsecond),
+		ContentHash: hash,
+	}, nil
 }
 
 // RevisionDelete and RevisionRestore are special operations in a portable
@@ -159,6 +197,12 @@ type Stats struct {
 	TotalLinks         int            `json:"total_links"`
 	NotesMissingVector int            `json:"notes_missing_vector"`
 	UpdatedLast7Days   int            `json:"updated_last_7_days"`
+}
+
+// Pinger is an optional cheap liveness capability. Stores that cannot ping
+// still support the ordinary API; health falls back to a real query.
+type Pinger interface {
+	Ping(ctx context.Context) error
 }
 
 // Health summarizes store reachability and vector backlog. The optional
@@ -308,7 +352,13 @@ type HistoryImporter interface {
 	ReplaceHistory(ctx context.Context, noteID string, revisions []Revision, tombstone *Tombstone) error
 }
 
-// VectorUpdater is an optional store capability for re-embedding. It writes
+// EmbeddingStateResolver atomically records the configured model and returns
+// the generation that writes must use. Implementations should serialize this
+// with other resolvers so two processes cannot both advance the generation.
+type EmbeddingStateResolver interface {
+	ResolveEmbeddingState(ctx context.Context, model string) (EmbeddingState, error)
+}
+
 // only derived index columns, and only if the note still holds the content the
 // vector was computed from. It reports false when the note was edited or
 // deleted in the meantime, so slow embedding calls can never overwrite a
@@ -317,7 +367,20 @@ type VectorUpdater interface {
 	UpdateVector(ctx context.Context, n Note) (bool, error)
 }
 
-// Tx abstracts a database transaction so the store can be used with both
+// SnapshotExporter is an optional capability for a consistent point-in-time
+// export. Implementations must hold one transaction/snapshot for all pages so
+// concurrent edits cannot move a note out of the result set.
+type SnapshotExporter interface {
+	ExportSnapshot(ctx context.Context, q ListQuery) ([]Note, error)
+}
+
+// VersionChecker verifies a caller-supplied note version while holding the
+// same lock used for writes. Stores that support conditional writes should
+// implement it so a no-op response cannot hide a concurrent content change.
+type VersionChecker interface {
+	CheckVersion(ctx context.Context, id string, version NoteVersion) error
+}
+
 // pgx transactions and the in-memory test store (which returns nil).
 type Tx interface {
 	Exec(ctx context.Context, sql string, args ...any) error

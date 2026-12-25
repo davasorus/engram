@@ -96,7 +96,9 @@ With the allowlist above, the agent sees exactly three tools:
 into `frontmatter`; body keys win over keys in the optional `frontmatter`
 argument. Body `tags` wins over the first-class `tags` argument, which in turn
 wins over explicit frontmatter tags. Invalid body YAML returns a `warnings`
-entry but does not fail the write.
+entry but does not fail the write. To avoid overwriting a concurrent edit,
+pass `if_hash` with the `content_hash` returned by `mem_read`; a stale hash
+returns a conflict.
 
 `mem_patch`, `mem_list`, `mem_links`, `mem_delete`, `mem_suggest_links`,
 `mem_summarize`, `mem_stats`, `mem_history`, `mem_restore`, and
@@ -148,8 +150,10 @@ test' tagged source:agent." Then confirm in the web UI
 
 ## Security posture
 
-REST and MCP have no authentication by design; this fits a single-user
-homelab. Keep the port bound to localhost or the LAN. Do not forward port
-8088 through anything public. If that requirement changes, add auth in
-front of engram, for example through a reverse proxy, before you expose
-the service.
+By default, engram binds `127.0.0.1:8088` and keeps `/api/health` open for
+local probes. To expose it to other machines, set `ENGRAM_ADDR` (or
+`ENGRAM_BIND` in compose) and `ENGRAM_AUTH_TOKEN`; clients then send
+`Authorization: Bearer <token>`. The server refuses a non-loopback listener
+without a token unless `ENGRAM_ALLOW_UNAUTHENTICATED=1` is set explicitly.
+`ENGRAM_ALLOWED_HOSTS` adds hostnames for a same-host reverse proxy. Do not
+forward port 8088 to the public internet.

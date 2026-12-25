@@ -356,3 +356,146 @@ func TestTruncateRunes(t *testing.T) {
 	}
 	_ = time.Now()
 }
+
+func TestWriteConditionalExpect(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	n, err := e.Write(ctx, core.WriteInput{Title: "Note", Body: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := &core.NoteVersion{ContentHash: "stale", Updated: n.Updated}
+	if _, err := e.Write(ctx, core.WriteInput{
+		ID: n.ID, Title: n.Title, Body: "two", Expect: stale,
+	}); !core.IsConflict(err) {
+		t.Fatalf("stale content hash error = %v, want conflict", err)
+	}
+	if _, err := e.Write(ctx, core.WriteInput{
+		ID: n.ID, Title: n.Title, Body: "two",
+		Expect: &core.NoteVersion{ContentHash: n.ContentHash},
+	}); err != nil {
+		t.Fatalf("current content hash write: %v", err)
+	}
+	if _, err := e.Write(ctx, core.WriteInput{
+		ID: n.ID, Title: n.Title, Body: "two", Expect: stale,
+	}); !core.IsConflict(err) {
+		t.Fatalf("reused stale write error = %v, want conflict", err)
+	}
+}
+
+func TestWriteRejectsNULAndInvalidUTF8(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(newMem(), fakeEmbedder{})
+	for _, tc := range []struct {
+		name string
+		in   core.WriteInput
+	}{
+		{"title nul", core.WriteInput{Title: "bad\x00title", Body: "body"}},
+		{"body nul", core.WriteInput{Title: "ok", Body: "bad\x00body"}},
+		{"title utf8", core.WriteInput{Title: string([]byte{0xff, 0xfe}), Body: "body"}},
+		{"body utf8", core.WriteInput{Title: "ok", Body: string([]byte{0xff, 0xfe})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := e.Write(ctx, tc.in); !core.IsInvalidInput(err) {
+				t.Fatalf("error = %v, want invalid input", err)
+			}
+		})
+	}
+}
+
+func TestWriteDerivedIDCollision(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(newMem(), fakeEmbedder{})
+	first, err := e.Write(ctx, core.WriteInput{Title: "Deploy Notes!", Body: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.Write(ctx, core.WriteInput{Title: "deploy: notes", Body: "second"})
+	if !core.IsConflict(err) {
+		t.Fatalf("collision error = %v, want conflict", err)
+	}
+	if second != nil {
+		t.Fatalf("colliding write returned a note: %+v", second)
+	}
+	if got := mustRead(t, e, first.ID); got == nil || got.Body != "first" {
+		t.Fatalf("existing note changed: %+v", got)
+	}
+}
+
+func mustRead(t *testing.T, e *core.Engine, id string) *core.Note {
+	t.Helper()
+	n, err := e.Read(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestWriteIdenticalDoesNotRefreshUpdated(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	e := core.NewEngine(m, fakeEmbedder{})
+	n, err := e.Write(ctx, core.WriteInput{Title: "Same", Body: "body", Tags: []string{"a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := n.Updated
+	time.Sleep(2 * time.Millisecond)
+	again, err := e.Write(ctx, core.WriteInput{Title: "Same", Body: "body", Tags: []string{"a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Updated.Equal(before) {
+		t.Fatalf("identical write refreshed Updated: before=%v after=%v", before, again.Updated)
+	}
+}
+
+func TestWriteEmbeddingFailureWarns(t *testing.T) {
+	ctx := context.Background()
+	e := core.NewEngine(newMem(), failingEmbedder{})
+	n, err := e.Write(ctx, core.WriteInput{Title: "Warn", Body: "body"})
+	if err != nil {
+		t.Fatalf("degraded write failed: %v", err)
+	}
+	if len(n.Warnings) == 0 || !strings.Contains(n.Warnings[0], "embedding failed") {
+		t.Fatalf("warnings = %v", n.Warnings)
+	}
+}
+
+type failingEmbedder struct{}
+
+func (failingEmbedder) Model() string { return "fail" }
+func (failingEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return nil, fmt.Errorf("provider down")
+}
+
+func TestWritePropagatesExpectedEmbeddingModel(t *testing.T) {
+	ctx := context.Background()
+	m := newMem()
+	m.state = core.EmbeddingState{Model: "model-a", Generation: 2}
+	e := core.NewEngine(m, &mutableEmbedder{model: "model-b", vec: []float32{1}})
+	n, err := e.Write(ctx, core.WriteInput{Title: "Model", Body: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.ExpectedEmbeddingModel != "model-b" {
+		t.Fatalf("expected model = %q", n.ExpectedEmbeddingModel)
+	}
+}
+
+type failingVectorUpdater struct{ memStore }
+
+func (s *failingVectorUpdater) UpdateVector(context.Context, core.Note) (bool, error) {
+	return false, core.ErrEmbeddingModelConflict
+}
+
+func TestReembedVectorChecksModelConflict(t *testing.T) {
+	ctx := context.Background()
+	m := &failingVectorUpdater{memStore: *newMem()}
+	m.notes["n"] = core.Note{ID: "n", Title: "N", Body: "body"}
+	e := core.NewEngine(m, fakeEmbedder{})
+	if _, err := e.Reembed(ctx, true); !core.IsEmbeddingModelConflict(err) {
+		t.Fatalf("reembed error = %v, want model conflict", err)
+	}
+}

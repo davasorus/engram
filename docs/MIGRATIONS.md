@@ -59,6 +59,13 @@ runs only after a width change. The migration clears vectors because vectors
 from different models or widths cannot be compared. It keeps all note text
 and metadata. Run `engram reembed -full` after the migration.
 
+Before that destructive ALTER, the `020-embedding-dimensions-guard` changeset
+requires `ENGRAM_CONFIRM_DIMS_CHANGE=1` (`-DconfirmDimsChange=1`) when the
+column has a different width and any note has a vector. Without it, the
+migration halts before changing the column. Fresh databases and stores with
+no vectors do not need confirmation. Compose and the kube initContainer pass
+the setting through to Liquibase; unset it after the migration.
+
 Changesets `021-embedding-meta`, `022-note-embedding-generation`, and
 `023-note-embedding-generation-index` add the embedding-generation state used
 to detect same-width model swaps. `embedding_meta` stores the current model

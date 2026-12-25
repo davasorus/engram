@@ -1,6 +1,6 @@
 {{define "title"}}edit — engram{{end}}
 {{define "content"}}
-<div class="editor" data-id="{{.Note.ID}}" x-data="wikilinks">
+<div class="editor" data-id="{{.Note.ID}}" data-etag="{{.ETag}}" x-data="wikilinks">
   <input id="ed-title" class="ed-title" name="title" placeholder="Title" value="{{.Note.Title}}">
   <input id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="{{.Project}}"
          hx-post="/preview" hx-trigger="keyup changed delay:300ms"

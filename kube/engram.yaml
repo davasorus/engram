@@ -35,6 +35,9 @@ data:
   # Must match the embed model's output width (nomic-embed-text-v1.5 = 768).
   # A change clears existing vectors. Run `engram reembed -full` afterward.
   ENGRAM_DIMS: "768"
+  # Set to "1" only when intentionally changing ENGRAM_DIMS. The migration
+  # clears existing vectors because their width/model no longer matches.
+  ENGRAM_CONFIRM_DIMS_CHANGE: ""
   # Optional OpenAI-compatible request width. Keep this equal to ENGRAM_DIMS
   # when the provider supports the dimensions parameter. Blank omits it.
   ENGRAM_EMBED_DIMENSIONS: ""
@@ -188,6 +191,7 @@ spec:
             - "--changelog-file=changelog/changelog-master.yaml"
             - "update"
             - "-Ddims=$(ENGRAM_DIMS)"
+            - "-DconfirmDimsChange=$(ENGRAM_CONFIRM_DIMS_CHANGE)"
           envFrom:
             - configMapRef: { name: engram-config }
           env:

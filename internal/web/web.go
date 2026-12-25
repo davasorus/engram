@@ -365,6 +365,7 @@ type noteEditData struct {
 	Query           string
 	Kind            string
 	Project         string
+	ETag            string
 }
 
 func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
@@ -380,7 +381,10 @@ func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, "edit.html", noteEditData{Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter), Project: n.Project})
+	s.render(w, "edit.html", noteEditData{
+		Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter), Project: n.Project,
+		ETag: n.ETagValue(),
+	})
 }
 
 func (s *Server) newNote(w http.ResponseWriter, r *http.Request) {

@@ -70,6 +70,7 @@ services:
       - --changelog-file=changelog/changelog-master.yaml
       - update
       - -Ddims=${ENGRAM_DIMS:-768}
+      - -DconfirmDimsChange=${ENGRAM_CONFIRM_DIMS_CHANGE:-}
     restart: "no"
 
   engram:
@@ -100,6 +101,7 @@ services:
       ENGRAM_DB_NAME: "${POSTGRES_DB:-engram}"
       ENGRAM_DB_SSLMODE: "${ENGRAM_DB_SSLMODE:-disable}"
       ENGRAM_DIMS: "${ENGRAM_DIMS:-768}"
+      ENGRAM_CONFIRM_DIMS_CHANGE: "${ENGRAM_CONFIRM_DIMS_CHANGE:-}"
       ENGRAM_EMBED_URL: "${ENGRAM_EMBED_URL:-http://localhost:1234}"
       ENGRAM_EMBED_MODEL: "${ENGRAM_EMBED_MODEL:-text-embedding-nomic-embed-text-v1.5}"
       ENGRAM_EMBED_DIMENSIONS: "${ENGRAM_EMBED_DIMENSIONS:-}"
