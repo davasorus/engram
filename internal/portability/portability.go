@@ -19,8 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/davasorus/engram/internal/core"
 	"gopkg.in/yaml.v3"
+
+	"github.com/davasorus/engram/internal/core"
 )
 
 // FormatVersion is the JSONL export schema version. Additive changes keep
