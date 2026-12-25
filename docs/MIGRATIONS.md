@@ -117,7 +117,7 @@ trusting the compose runtime's dependency handling.
 podman build -f db/Dockerfile -t engram-migrate:local .
 podman run --rm --network host engram-migrate:local \
   --url=jdbc:postgresql://localhost:55432/engram \
-  --username=engram --password='P@ssw0rd' \
+  --username=engram --password="$POSTGRES_PASSWORD" \
   --changelog-file=changelog/changelog-master.yaml \
   update
 ```
