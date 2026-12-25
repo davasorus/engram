@@ -1,4 +1,7 @@
 .git
 compose/.env
+**/.env
+node_modules/
 *.md
 /dist
+kube/.env

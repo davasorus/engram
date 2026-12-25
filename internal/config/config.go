@@ -16,30 +16,33 @@ import (
 
 // Config holds the resolved settings for an engram server instance.
 type Config struct {
-	DSN             string
-	DBSSLMode       string // sslmode used when DSN is assembled from ENGRAM_DB_*
-	Dims            int
-	Addr            string
-	EmbedURLs       []string
-	EmbedModel      string
-	EmbedDimensions int
-	CompleteURLs    []string
-	CompleteModel   string
-	APIKey          string
-	EmbedAPIKey     string
-	CompleteAPIKey  string
-	EmbedAPIKeys    []string // positional per EmbedURLs entry; empty = shared fallback
-	CompleteAPIKeys []string // positional per CompleteURLs entry; empty = shared fallback
-	MCPTools        []string // MCP tool allowlist (empty = all)
-	Stdio           bool
-	Healthcheck     bool
-	MaxConns        int32
-	MinConns        int32
-	_maxConns       int // internal, used for flag binding
-	_minConns       int // internal, used for flag binding
-	ConnMaxLifetime time.Duration
-	ConnMaxIdleTime time.Duration
-	dsnFromParts    bool // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
+	DSN                  string
+	DBSSLMode            string // sslmode used when DSN is assembled from ENGRAM_DB_*
+	Dims                 int
+	Addr                 string
+	AuthToken            string   // bearer token required on /mcp, /api, and the UI when set
+	AllowUnauthenticated bool     // explicit opt-out of the non-loopback auth requirement
+	AllowedHosts         []string // extra Host header values accepted by the DNS-rebinding guard
+	EmbedURLs            []string
+	EmbedModel           string
+	EmbedDimensions      int
+	CompleteURLs         []string
+	CompleteModel        string
+	APIKey               string
+	EmbedAPIKey          string
+	CompleteAPIKey       string
+	EmbedAPIKeys         []string // positional per EmbedURLs entry; empty = shared fallback
+	CompleteAPIKeys      []string // positional per CompleteURLs entry; empty = shared fallback
+	MCPTools             []string // MCP tool allowlist (empty = all)
+	Stdio                bool
+	Healthcheck          bool
+	MaxConns             int32
+	MinConns             int32
+	_maxConns            int // internal, used for flag binding
+	_minConns            int // internal, used for flag binding
+	ConnMaxLifetime      time.Duration
+	ConnMaxIdleTime      time.Duration
+	dsnFromParts         bool // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
 }
 
 // DefineFlags registers all engram server flags on fs and returns a Config
@@ -48,7 +51,7 @@ func DefineFlags(fs *flag.FlagSet) *Config {
 	c := &Config{}
 	fs.StringVar(&c.DSN, "dsn", "", "Postgres connection string")
 	fs.IntVar(&c.Dims, "dims", envInt("ENGRAM_DIMS", 768), "embedding vector dimensionality")
-	fs.StringVar(&c.Addr, "addr", env("ENGRAM_ADDR", ":8088"), "HTTP listen address")
+	fs.StringVar(&c.Addr, "addr", env("ENGRAM_ADDR", "127.0.0.1:8088"), "HTTP listen address")
 	fs.StringVar(&c.EmbedModel, "embed-model", env("ENGRAM_EMBED_MODEL", "text-embedding-nomic-embed-text-v1.5"), "embedding model id")
 	fs.IntVar(&c.EmbedDimensions, "embed-dimensions", envInt("ENGRAM_EMBED_DIMENSIONS", 0), "optional provider-side embedding width")
 	fs.StringVar(&c.CompleteModel, "complete-model", env("ENGRAM_COMPLETE_MODEL", ""), "chat-completion model id")
@@ -93,6 +96,9 @@ func (c *Config) Resolve() {
 	c.EmbedAPIKeys = splitKeyList(env("ENGRAM_EMBED_API_KEYS", ""))
 	c.CompleteAPIKeys = splitKeyList(env("ENGRAM_COMPLETE_API_KEYS", ""))
 	c.MCPTools = splitCSV(env("ENGRAM_MCP_TOOLS", ""))
+	c.AuthToken = strings.TrimSpace(env("ENGRAM_AUTH_TOKEN", ""))
+	c.AllowUnauthenticated = envBool("ENGRAM_ALLOW_UNAUTHENTICATED", false)
+	c.AllowedHosts = splitCSV(env("ENGRAM_ALLOWED_HOSTS", ""))
 	// Apply pool settings from parsed flags (env fallback already in defaults)
 	c.MaxConns = int32(c._maxConns)
 	c.MinConns = int32(c._minConns)
@@ -120,6 +126,11 @@ func resolveDSNWithSSLMode(mode string) string {
 // at runtime, so the server fails fast with a clear message instead of
 // appearing healthy and erroring on every write/summarize call.
 func (c *Config) Validate() error {
+	// A non-loopback listener without authentication hands the vault to
+	// anyone who can route to the host. Require an explicit opt-out.
+	if !c.Loopback() && c.AuthToken == "" && !c.AllowUnauthenticated {
+		return fmt.Errorf("refusing to listen on %s without authentication: set ENGRAM_AUTH_TOKEN, or set ENGRAM_ALLOW_UNAUTHENTICATED=1 to accept the risk", c.Addr)
+	}
 	if len(c.CompleteURLs) > 0 && strings.TrimSpace(c.CompleteModel) == "" {
 		return fmt.Errorf("completion URL is set but ENGRAM_COMPLETE_MODEL/-complete-model is empty")
 	}
@@ -185,6 +196,25 @@ func validDBSSLMode(mode string) bool {
 	}
 }
 
+// Loopback reports whether Addr binds only a loopback interface. Wildcard
+// and empty hosts are reachable from the network and therefore do not count.
+// An empty Addr is treated as loopback because Resolve always fills the
+// default before validation runs.
+func (c *Config) Loopback() bool {
+	host, _, err := net.SplitHostPort(c.Addr)
+	if err != nil {
+		return c.Addr == ""
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // env returns the value of env key k, or def if empty.
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -200,6 +230,17 @@ func envInt(k string, def int) int {
 		}
 	}
 	return def
+}
+
+func envBool(k string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
 
 func envDuration(k string, def time.Duration) time.Duration {

@@ -1568,3 +1568,37 @@ func TestPortabilityMethods_RequestConstructionErrors(t *testing.T) {
 		t.Error("PurgeHistory: expected request construction error")
 	}
 }
+
+func TestCLISendsAuthToken(t *testing.T) {
+	t.Setenv("ENGRAM_AUTH_TOKEN", "secret")
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL).Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if gotAuth != "Bearer secret" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer secret")
+	}
+}
+
+func TestCLIOmitsAuthTokenWhenUnset(t *testing.T) {
+	t.Setenv("ENGRAM_AUTH_TOKEN", "")
+	var hasAuth bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, hasAuth = r.Header["Authorization"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL).Health(context.Background()); err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if hasAuth {
+		t.Fatal("Authorization header must be absent without ENGRAM_AUTH_TOKEN")
+	}
+}

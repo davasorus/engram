@@ -25,7 +25,7 @@ const (
 	webHistoryLimit = 100
 )
 
-//go:embed templates/*.html static/*
+//go:embed templates/*.html static
 var assets embed.FS
 
 // maxPreviewBytes bounds live-preview request bodies, matching the REST API's

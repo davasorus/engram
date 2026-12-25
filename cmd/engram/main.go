@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -134,7 +135,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}
 
 	// HTTP mode: MCP (streamable) + REST + web UI on one listener.
-	handler, err := buildHandler(eng, mcpAdapter)
+	handler, err := buildHandler(eng, mcpAdapter, cfg)
 	if err != nil {
 		log.Printf("web: %v", err)
 		return 1
@@ -151,9 +152,9 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		// routes are bounded individually in buildHandler.
 	}
 	log.Printf("engram %s (%s): listening on %s  (dsn set, embed=%s/%s)", version, commit, cfg.Addr, strings.Join(cfg.EmbedURLs, ","), cfg.EmbedModel)
-	log.Printf("  UI:   http://localhost%s/", cfg.Addr)
-	log.Printf("  MCP:  http://localhost%s/mcp/", cfg.Addr)
-	log.Printf("  REST: http://localhost%s/api/", cfg.Addr)
+	log.Printf("  UI:   http://%s/", healthcheckHost(cfg.Addr))
+	log.Printf("  MCP:  http://%s/mcp/", healthcheckHost(cfg.Addr))
+	log.Printf("  REST: http://%s/api/", healthcheckHost(cfg.Addr))
 	if err := d.serve(srv); err != nil {
 		log.Printf("serve: %v", err)
 		return 1
@@ -215,8 +216,10 @@ func newEngine(st core.Store, cfg *config.Config) *core.Engine {
 // bulkRequestTimeout bounds whole-vault operations: re-embed, import, export.
 const bulkRequestTimeout = 30 * time.Minute
 
-// buildHandler mounts MCP, REST and the web UI on one mux.
-func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, error) {
+// buildHandler mounts MCP, REST and the web UI on one mux behind one network
+// boundary: a Host allowlist stops DNS rebinding and, when configured, a
+// bearer token authenticates every surface except health.
+func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter, cfg *config.Config) (http.Handler, error) {
 	webUI, err := web.New(eng)
 	if err != nil {
 		return nil, err
@@ -230,8 +233,9 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 	csrf := http.NewCrossOriginProtection()
 
 	root := http.NewServeMux()
-	root.Handle("/mcp", mcpAdapter.HTTPHandler())
-	root.Handle("/mcp/", mcpAdapter.HTTPHandler())
+	mcpHandler := mcpAdapter.HTTPHandler()
+	root.Handle("/mcp", mcpHandler)
+	root.Handle("/mcp/", mcpHandler)
 	// Bound request handling/writes on ordinary request/response routes.
 	// MCP is excluded because its SSE streams are intentionally long-lived.
 	api := rest.New(eng).Routes()
@@ -242,18 +246,96 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 		root.Handle(route, http.TimeoutHandler(api, bulkRequestTimeout, `{"error":"request timeout"}`))
 	}
 	root.Handle("/", http.TimeoutHandler(webUI.Routes(), 60*time.Second, "request timeout"))
-	return securityHeaders(csrf.Handler(root)), nil
+	return securityHeaders(hostGuard(cfg, authGuard(cfg, csrf.Handler(root)))), nil
+}
+
+// healthPath is the only route reachable without authentication, so
+// container/orchestrator probes keep working when a token is configured.
+const healthPath = "/api/health"
+
+// hostGuard rejects requests whose Host header is not one this server expects.
+// A browser page on an attacker's domain can rebind DNS to 127.0.0.1 and then
+// issue same-origin requests; the Host header is the signal that catches it.
+func hostGuard(cfg *config.Config, next http.Handler) http.Handler {
+	allowed := map[string]bool{}
+	add := func(hostport string) {
+		host := strings.TrimSpace(hostport)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			return
+		}
+		allowed[strings.ToLower(host)] = true
+	}
+	add(cfg.Addr)
+	add("localhost")
+	add("127.0.0.1")
+	add("::1")
+	for _, h := range cfg.AllowedHosts {
+		add(h)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if !allowed[strings.ToLower(host)] {
+			writeJSONError(w, http.StatusForbidden, "forbidden host")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authGuard requires "Authorization: Bearer <token>" on every route except
+// health. An empty token disables the check (local default).
+func authGuard(cfg *config.Config, next http.Handler) http.Handler {
+	if cfg.AuthToken == "" {
+		return next
+	}
+	want := []byte(cfg.AuthToken)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got, ok := bearerToken(r.Header.Get("Authorization"))
+		if !ok || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="engram"`)
+			writeJSONError(w, http.StatusUnauthorized, "missing or invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bearerToken parses an Authorization header of the form "Bearer <token>".
+// The scheme is case-insensitive; surrounding whitespace is ignored.
+func bearerToken(header string) (string, bool) {
+	scheme, token, ok := strings.Cut(strings.TrimSpace(header), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	return token, token != ""
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = fmt.Fprintf(w, `{"error":%q}`+"\n", msg)
 }
 
 // contentSecurityPolicy is the browser security boundary for the web UI.
 // Alpine and htmx compile their expressions with Function(), so 'unsafe-eval'
 // is required; injected inline script is still blocked because 'unsafe-inline'
-// is absent. cdn.jsdelivr.net is allowed for the pinned mermaid/KaTeX assets.
+// is absent. Every script, style, and font is served from 'self'.
 const contentSecurityPolicy = "default-src 'self'; " +
-	"script-src 'self' 'unsafe-eval' https://cdn.jsdelivr.net; " +
-	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; " +
+	"script-src 'self' 'unsafe-eval'; " +
+	"style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data:; " +
-	"font-src 'self' data: https://cdn.jsdelivr.net; " +
+	"font-src 'self' data:; " +
 	"connect-src 'self'; " +
 	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 

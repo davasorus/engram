@@ -50,7 +50,7 @@ schema survive the upgrade.
 
 ```bash
 podman inspect engram --format '{{.Image}}'      # should be the new image id
-curl -s localhost:8088/api/health                # {"status":"ok",...}
+curl -s localhost:8088/api/health                # {"status":"ok"}
 podman logs engram-migrate                        # Liquibase "Update successful"
 ```
 

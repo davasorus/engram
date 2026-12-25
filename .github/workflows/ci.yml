@@ -44,7 +44,9 @@ jobs:
         run: bash scripts/test-release-plan.sh
 
       - name: coverage report fixture tests
-        run: bash scripts/test-coverage-report.sh
+        run: |
+          bash scripts/test-coverage-report.sh
+          bash scripts/test-check-coverage.sh
 
       - name: lint .env.example
         run: |
@@ -63,6 +65,10 @@ jobs:
         run: go tool -modfile=tools/go.mod kubeconform -strict kube/
 
       - name: validate compose manifest
+        # Throwaway values: compose.yml requires these and CI has no .env.
+        env:
+          POSTGRES_PASSWORD: ci-validate-only
+          ENGRAM_VERSION: ci-validate-only
         run: docker compose -f compose/compose.yml config --quiet
 
   tests:
@@ -131,7 +137,10 @@ jobs:
             else if (c+0 >= tg+0) print "✅ Good";
             else if (c+0 >= mn+0) print "⚠️ OK";
             else print "❌ Failed" }')
-          COV_OK=$(awk -v c="$COV" -v mn="$COVERAGE_MIN" 'BEGIN{print (c+0 >= mn+0) ? "true" : "false"}')
+          COV_OK=false
+          if [ -s linecov.tsv ] && bash scripts/check-coverage.sh linecov.tsv "$COVERAGE_MIN" "$COV"; then
+            COV_OK=true
+          fi
 
           RUN_OK=true
           if [ "$TEST_EXIT" != "0" ] || [ "$FAILED" -gt 0 ]; then RUN_OK=false; fi
@@ -145,7 +154,7 @@ jobs:
             fi
           elif [ "$COV_OK" = "false" ]; then
             EMOJI="❌"
-            STATUS_TEXT="Coverage ${COV}% is below minimum ${COVERAGE_MIN}%"
+            STATUS_TEXT="Coverage is below the ${COVERAGE_MIN}% minimum (total or package)"
           else
             EMOJI="✅"
             STATUS_TEXT="All tests passed: $PASSED/$TOTAL tests passed"
@@ -177,7 +186,7 @@ jobs:
             echo
             awk -F'\t' -v mn="$COVERAGE_MIN" -v tg="$COVERAGE_TARGET" -v total_tier="$TIER" -f scripts/coverage-report.awk linecov.tsv
             echo
-            echo "*Line coverage matches Coveralls. Go statement coverage: ${STMT}%. Tiers: 🌟 100% | ✅ ${COVERAGE_TARGET}-99% | ⚠️ ${COVERAGE_MIN}-$((COVERAGE_TARGET-1))% | ❌ <${COVERAGE_MIN}%. The gate applies to the total; per-package marks are informational.*"
+            echo "*Line coverage matches Coveralls. Go statement coverage: ${STMT}%. Tiers: 🌟 100% | ✅ ${COVERAGE_TARGET}-99% | ⚠️ ${COVERAGE_MIN}-$((COVERAGE_TARGET-1))% | ❌ <${COVERAGE_MIN}%. The gate applies to the total and every package.*"
             echo
             echo "### 📋 Project Details"
             echo "- **Coverage Threshold**: ${COVERAGE_MIN}% (Min) | ${COVERAGE_TARGET}% (Target)"

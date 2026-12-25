@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -26,14 +27,17 @@ import (
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
+	token   string
 }
 
 // New returns a Client for the given server base URL (e.g.
-// "http://localhost:8088"). A trailing slash is trimmed.
+// "http://localhost:8088"). A trailing slash is trimmed. When
+// ENGRAM_AUTH_TOKEN is set it is sent as a bearer token on every request.
 func New(baseURL string) *Client {
 	return &Client{
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
 		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		token:   strings.TrimSpace(os.Getenv("ENGRAM_AUTH_TOKEN")),
 	}
 }
 
@@ -61,6 +65,7 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 	return &Client{
 		BaseURL: c.BaseURL,
 		HTTP:    &http.Client{Timeout: d},
+		token:   c.token,
 	}
 }
 
@@ -78,8 +83,19 @@ const (
 
 // do sends a request and decodes a JSON response into out (if non-nil). A
 // non-2xx status is turned into a Go error carrying the server's message.
-func (c *Client) do(ctx context.Context, method, path string, body io.Reader, out any) error {
+func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	return req, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body io.Reader, out any) error {
+	req, err := c.newRequest(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
@@ -393,7 +409,7 @@ func (c *Client) Export(ctx context.Context, opts ExportOptions, w io.Writer) er
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return err
 	}
@@ -462,7 +478,7 @@ func (c *Client) Import(ctx context.Context, format, policy string, dryRun bool,
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, body)
+	req, err := c.newRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return nil, err
 	}

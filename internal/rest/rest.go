@@ -60,22 +60,11 @@ func (a *API) Routes() *http.ServeMux {
 	return mux
 }
 
-func (a *API) health(w http.ResponseWriter, r *http.Request) {
-	h, err := a.eng.Health(r.Context(), r.URL.Query().Get("probe") == "1")
-	if err != nil {
-		writeInternalError(r, err)
-		writeErr(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-	body := map[string]any{
-		"status":          "ok",
-		"notes":           h.Notes,
-		"missing_vectors": h.MissingVector,
-	}
-	if h.Embedder != "" {
-		body["embedder"] = h.Embedder
-	}
-	writeJSON(w, http.StatusOK, body)
+func (a *API) health(w http.ResponseWriter, _ *http.Request) {
+	// Health is intentionally a cheap liveness probe. Counts and embedder
+	// status live at /api/stats so a load balancer does not run the full
+	// statistics query set on every probe.
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
 func (a *API) search(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +388,14 @@ func (a *API) export(w http.ResponseWriter, r *http.Request) {
 	if include != "notes" && include != "history" {
 		writeErr(w, http.StatusBadRequest, "include must be notes or history")
 		return
+	}
+	if include == "history" {
+		for _, key := range []string{"tags", "created_after", "created_before", "updated_after", "updated_before", "metadata", "limit"} {
+			if values.Has(key) {
+				writeErr(w, http.StatusBadRequest, "include=history cannot be combined with "+key+"; deleted notes are not filtered")
+				return
+			}
+		}
 	}
 	if values.Has("limit") {
 		limit, err := strconv.Atoi(values.Get("limit"))

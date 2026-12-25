@@ -180,6 +180,9 @@ func TestDefineFlags(t *testing.T) {
 	_ = os.Unsetenv("ENGRAM_DSN")
 	_ = os.Unsetenv("ENGRAM_DIMS")
 	_ = os.Unsetenv("ENGRAM_ADDR")
+	_ = os.Unsetenv("ENGRAM_AUTH_TOKEN")
+	_ = os.Unsetenv("ENGRAM_ALLOW_UNAUTHENTICATED")
+	_ = os.Unsetenv("ENGRAM_ALLOWED_HOSTS")
 	_ = os.Unsetenv("ENGRAM_EMBED_MODEL")
 	_ = os.Unsetenv("ENGRAM_COMPLETE_MODEL")
 	_ = os.Unsetenv("ENGRAM_EMBED_URL")
@@ -200,8 +203,8 @@ func TestDefineFlags(t *testing.T) {
 	if c.Dims != 768 {
 		t.Errorf("Dims default = %d; want 768", c.Dims)
 	}
-	if c.Addr != ":8088" {
-		t.Errorf("Addr default = %q; want %q", c.Addr, ":8088")
+	if c.Addr != "127.0.0.1:8088" {
+		t.Errorf("Addr default = %q; want %q", c.Addr, "127.0.0.1:8088")
 	}
 	if c.EmbedModel != "text-embedding-nomic-embed-text-v1.5" {
 		t.Errorf("EmbedModel default = %q; want %q", c.EmbedModel, "text-embedding-nomic-embed-text-v1.5")
@@ -280,6 +283,7 @@ func TestResolve(t *testing.T) {
 		"ENGRAM_DB_USER", "ENGRAM_DB_PASSWORD",
 		"ENGRAM_DB_HOST", "ENGRAM_DB_PORT", "ENGRAM_DB_NAME",
 		"ENGRAM_DB_SSLMODE",
+		"ENGRAM_AUTH_TOKEN", "ENGRAM_ALLOW_UNAUTHENTICATED", "ENGRAM_ALLOWED_HOSTS",
 	} {
 		_ = os.Unsetenv(k)
 	}
@@ -505,6 +509,8 @@ func TestDefineFlagsWithEnvDefaults(t *testing.T) {
 			"ENGRAM_COMPLETE_MODEL", "ENGRAM_DB_MAX_CONNS",
 			"ENGRAM_DB_MIN_CONNS", "ENGRAM_DB_CONN_MAX_LIFETIME",
 			"ENGRAM_DB_CONN_MAX_IDLE_TIME",
+			"ENGRAM_AUTH_TOKEN", "ENGRAM_ALLOW_UNAUTHENTICATED",
+			"ENGRAM_ALLOWED_HOSTS",
 		} {
 			_ = os.Unsetenv(k)
 		}

@@ -698,7 +698,10 @@ ENGRAM_CLI_SERVER):
 Run "engram <subcommand> -h" for a subcommand's own options.
 
 Server mode (no subcommand) is configured with flags or environment:
-  -addr / ENGRAM_ADDR                  HTTP listen address (default :8088)
+  -addr / ENGRAM_ADDR                  HTTP listen address (default 127.0.0.1:8088)
+ENGRAM_AUTH_TOKEN                    bearer token for /mcp, /api, and UI
+ENGRAM_ALLOW_UNAUTHENTICATED         allow non-loopback bind without a token
+ENGRAM_ALLOWED_HOSTS                 extra Host values (comma-separated)
   -dsn / ENGRAM_DSN                    full Postgres connection string
   ENGRAM_DB_HOST/PORT/USER/PASSWORD/NAME
                                       discrete Postgres settings when -dsn
