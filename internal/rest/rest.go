@@ -770,6 +770,8 @@ func writeEngErr(w http.ResponseWriter, r *http.Request, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case core.IsNotFound(err):
 		writeErr(w, http.StatusNotFound, err.Error())
+	case core.IsConflict(err):
+		writeErr(w, http.StatusConflict, err.Error())
 	case core.IsNotConfigured(err):
 		writeErr(w, http.StatusNotImplemented, err.Error())
 	default:

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -451,43 +452,63 @@ func cliExport(ctx context.Context, out io.Writer, args []string) int {
 	if *limit < 0 {
 		return cliFail(out, fmt.Errorf("-limit must not be negative"))
 	}
-	w := out
-	var f *os.File
-	if *output != "" {
-		var err error
-		f, err = os.Create(*output)
-		if err != nil {
-			return cliFail(out, err)
-		}
-		defer func() { _ = f.Close() }()
-		w = f
-	}
-	c := cliclient.New(server())
-	if *id != "" {
-		if *project != "" || *tags != "" || *limit != 0 {
-			return cliFail(out, fmt.Errorf("-project, -tags, and -limit cannot be combined with -id"))
-		}
-		if *revision < 0 {
-			return cliFail(out, fmt.Errorf("-revision must not be negative"))
-		}
-		if err := c.Export(ctx, cliclient.ExportOptions{
-			Format: *format, ID: *id, Revision: *revision,
-			IncludeHistory: *includeHistory,
-		}, w); err != nil {
+	c := cliclient.New(server()).WithTimeout(bulkRequestTimeout)
+	run := func(opts cliclient.ExportOptions) int {
+		if err := exportTo(ctx, c, opts, *output, out); err != nil {
 			return cliFail(out, err)
 		}
 		return 0
 	}
+	if *id != "" {
+		if *project != "" || *tags != "" || *limit != 0 {
+			return cliFail(out, fmt.Errorf("-project, -tags, and -limit cannot be combined with -id"))
+		}
+		return run(cliclient.ExportOptions{
+			Format: *format, ID: *id, Revision: *revision,
+			IncludeHistory: *includeHistory,
+		})
+	}
 	if *revision != 0 {
 		return cliFail(out, fmt.Errorf("-revision requires -id"))
 	}
-	if err := c.Export(ctx, cliclient.ExportOptions{
+	return run(cliclient.ExportOptions{
 		Format: *format, Project: *project, Tags: *tags, Limit: *limit,
 		IncludeHistory: *includeHistory,
-	}, w); err != nil {
-		return cliFail(out, err)
+	})
+}
+
+// exportTo writes an export to stdout, or to path when it is set. A file is
+// written beside its destination and renamed only after a complete export, so
+// a failed run never destroys the previous backup.
+func exportTo(ctx context.Context, c *cliclient.Client, opts cliclient.ExportOptions, path string, stdout io.Writer) error {
+	if path == "" {
+		return c.Export(ctx, opts, stdout)
 	}
-	return 0
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() {
+		// A device or pipe such as /dev/stdout cannot be replaced by rename.
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := c.Export(ctx, opts, f); err != nil {
+			_ = f.Close()
+			return err
+		}
+		return f.Close()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".partial-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // no-op after the rename
+	if err := c.Export(ctx, opts, tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func cliImport(ctx context.Context, out io.Writer, args []string) int {
@@ -518,7 +539,7 @@ func cliImport(ctx context.Context, out io.Writer, args []string) int {
 		defer func() { _ = f.Close() }()
 		r = f
 	}
-	raw, err := cliclient.New(server()).Import(ctx, *format, *policy, *dryRun, r)
+	raw, err := cliclient.New(server()).WithTimeout(bulkRequestTimeout).Import(ctx, *format, *policy, *dryRun, r)
 	if err != nil {
 		return cliFail(out, err)
 	}
@@ -620,12 +641,9 @@ func cliReembed(ctx context.Context, out io.Writer, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	c := cliclient.New(server())
-	if *full {
-		// Full reembed can be slow on large stores; use a generous timeout
-		// so the client doesn't abort mid-operation.
-		c = c.WithTimeout(10 * time.Minute)
-	}
+	// Both modes call the provider once per note, so use the bulk timeout;
+	// aborting the client request would also cancel the server's work.
+	c := cliclient.New(server()).WithTimeout(bulkRequestTimeout)
 	n, err := c.Reembed(ctx, *full)
 	if err != nil {
 		return cliFail(out, err)

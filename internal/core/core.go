@@ -38,6 +38,16 @@ type Note struct {
 	// the engine and store. They never appear in API responses.
 	RevisionOp   string `json:"-"`
 	SkipRevision bool   `json:"-"`
+	// Expect, when set, makes the write conditional: the store must compare
+	// it with the persisted row under the per-note lock and return
+	// ErrConflict if the note changed or disappeared since it was read.
+	Expect *NoteVersion `json:"-"`
+}
+
+// NoteVersion identifies the persisted state a read-modify-write started from.
+type NoteVersion struct {
+	Updated     time.Time
+	ContentHash string
 }
 
 // RevisionDelete and RevisionRestore are special operations in a portable
@@ -296,6 +306,15 @@ type TombstonePager interface {
 // note's complete revision stream and tombstone state.
 type HistoryImporter interface {
 	ReplaceHistory(ctx context.Context, noteID string, revisions []Revision, tombstone *Tombstone) error
+}
+
+// VectorUpdater is an optional store capability for re-embedding. It writes
+// only derived index columns, and only if the note still holds the content the
+// vector was computed from. It reports false when the note was edited or
+// deleted in the meantime, so slow embedding calls can never overwrite a
+// concurrent edit or bring back a deleted note.
+type VectorUpdater interface {
+	UpdateVector(ctx context.Context, n Note) (bool, error)
 }
 
 // Tx abstracts a database transaction so the store can be used with both

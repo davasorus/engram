@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -62,6 +63,7 @@ func OpenWithPool(ctx context.Context, dsn string, dims int, poolCfg PoolConfig)
 	if poolCfg.MaxConnIdleTime > 0 {
 		cfg.MaxConnIdleTime = poolCfg.MaxConnIdleTime
 	}
+	cfg.AfterConnect = tuneVectorSearch
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
@@ -78,6 +80,22 @@ func OpenWithPool(ctx context.Context, dsn string, dims int, poolCfg PoolConfig)
 		return nil, err
 	}
 	return p, nil
+}
+
+// tuneVectorSearch configures HNSW scans on each new connection. pgvector
+// applies WHERE filters after the index scan and by default examines only 40
+// candidates, so a project- or tag-scoped search could return few or no rows
+// although matches exist, and no search could return more than 40.
+// Iterative scans (pgvector 0.8+) keep scanning until the limit is met; older
+// versions still get the larger candidate list.
+func tuneVectorSearch(ctx context.Context, conn *pgx.Conn) error {
+	if _, err := conn.Exec(ctx, fmt.Sprintf("SET hnsw.ef_search = %d", core.MaxSearchLimit)); err != nil {
+		return fmt.Errorf("set hnsw.ef_search: %w", err)
+	}
+	if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = strict_order"); err != nil {
+		log.Printf("store: iterative vector scans unavailable (needs pgvector 0.8+): %v", err)
+	}
+	return nil
 }
 
 // checkSchema verifies the expected schema is present. It does NOT create or
@@ -203,6 +221,14 @@ func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
 	if err := noteRevisionLock(ctx, tx, n.ID); err != nil {
 		return err
 	}
+	if err := checkExpected(ctx, tx, n); err != nil {
+		return err
+	}
+	if !n.SkipRevision {
+		if err := recordBaseline(ctx, tx, n.ID); err != nil {
+			return err
+		}
+	}
 	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
 	tags, _ := json.Marshal(orEmptySlice(n.Tags))
 
@@ -228,19 +254,8 @@ ON CONFLICT (id) DO UPDATE SET
 		return err
 	}
 
-	if _, err = tx.Exec(ctx, `DELETE FROM links WHERE src=$1`, n.ID); err != nil {
+	if err := replaceLinks(ctx, tx, n); err != nil {
 		return err
-	}
-	seen := map[string]bool{}
-	for _, l := range n.Links {
-		dst := strings.TrimSpace(l)
-		if dst == "" || seen[dst] {
-			continue
-		}
-		seen[dst] = true
-		if _, err = tx.Exec(ctx, `INSERT INTO links(src,dst) VALUES($1,$2) ON CONFLICT DO NOTHING`, n.ID, dst); err != nil {
-			return err
-		}
 	}
 	if !n.SkipRevision {
 		if err := recordRevision(ctx, tx, n); err != nil {
@@ -251,6 +266,91 @@ ON CONFLICT (id) DO UPDATE SET
 		return err
 	}
 	return nil
+}
+
+func replaceLinks(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM links WHERE src=$1`, n.ID); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, l := range n.Links {
+		dst := strings.TrimSpace(l)
+		if dst == "" || seen[dst] {
+			continue
+		}
+		seen[dst] = true
+		if _, err := tx.Exec(ctx, `INSERT INTO links(src,dst) VALUES($1,$2) ON CONFLICT DO NOTHING`, n.ID, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkExpected enforces Note.Expect. The caller holds noteRevisionLock, so
+// the row cannot change between this check and the write.
+func checkExpected(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	if n.Expect == nil {
+		return nil
+	}
+	var same bool
+	err := tx.QueryRow(ctx, `SELECT updated=$2 AND content_hash=$3 FROM notes WHERE id=$1`,
+		n.ID, n.Expect.Updated, n.Expect.ContentHash).Scan(&same)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !same) {
+		return core.ErrConflict
+	}
+	return err
+}
+
+// recordBaseline snapshots the current row before its first tracked change.
+// Notes written before revision history existed have no revisions; without a
+// baseline, their first edit would destroy the original content for good.
+func recordBaseline(ctx context.Context, tx pgx.Tx, noteID string) error {
+	_, err := tx.Exec(ctx, `
+INSERT INTO note_revisions
+  (note_id, revision, op, project, title, body, frontmatter, tags, links, content_hash, created, updated)
+SELECT id, 1, $2, project, title, body, frontmatter, tags,
+       COALESCE((SELECT jsonb_agg(dst ORDER BY dst) FROM links WHERE src=notes.id), '[]'::jsonb),
+       content_hash, created, updated
+FROM notes
+WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM note_revisions WHERE note_id=$1)`,
+		noteID, core.RevisionCreate)
+	return err
+}
+
+// UpdateVector stores a rebuilt vector and links if the note still holds the
+// title and body they were derived from. It never creates a note, touches
+// content columns, or appends a revision.
+func (p *Postgres) UpdateVector(ctx context.Context, n core.Note) (bool, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := noteRevisionLock(ctx, tx, n.ID); err != nil {
+		return false, err
+	}
+	var emb any
+	if len(n.Vector) > 0 {
+		emb = pgvector.NewVector(n.Vector)
+	}
+	model := n.EmbeddingModel
+	if model == "" {
+		model = "unknown"
+	}
+	tag, err := tx.Exec(ctx, `
+UPDATE notes SET embedding=$2, embedding_model=$3, embedding_generation=$4
+WHERE id=$1 AND title=$5 AND body=$6`,
+		n.ID, emb, model, n.EmbeddingGeneration, n.Title, n.Body)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if err := replaceLinks(ctx, tx, n); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // noteRevisionLock serializes revisions for one note. The advisory lock is

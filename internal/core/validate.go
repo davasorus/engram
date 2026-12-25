@@ -22,6 +22,13 @@ var ErrNotFound = errors.New("not found")
 // a runtime failure of a capability that is supposed to work.
 var ErrNotConfigured = errors.New("not configured")
 
+// ErrConflict marks a conditional write that lost a race: the note changed
+// between the read and the write. Callers should re-read and retry.
+var ErrConflict = errors.New("note was changed by another writer")
+
+// IsConflict reports whether err represents a lost write race.
+func IsConflict(err error) bool { return errors.Is(err, ErrConflict) }
+
 // IsNotConfigured reports whether err represents a missing optional backend.
 func IsNotConfigured(err error) bool {
 	return errors.Is(err, ErrNotConfigured)

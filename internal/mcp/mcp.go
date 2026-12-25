@@ -498,6 +498,9 @@ func errResult(err error) *mcp.CallToolResult {
 	case core.IsNotFound(err):
 		code = "not_found"
 		msg = err.Error()
+	case core.IsConflict(err):
+		code = "conflict"
+		msg = err.Error()
 	case core.IsNotConfigured(err):
 		code = "not_configured"
 		msg = err.Error()

@@ -73,12 +73,14 @@ jobs:
 
       - name: compute next version
         id: next
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           auto_tag="$(jq -r '.tag' release-plan.json)"
           auto_bump="$(jq -r '.bump' release-plan.json)"
-          if [[ -n "${{ inputs.version }}" ]]; then
-            v="${{ inputs.version }}"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            v="$INPUT_VERSION"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not semver: $v" >&2; exit 1; }
             tag="v${v}"
           else
@@ -113,13 +115,20 @@ jobs:
     runs-on: ubuntu-latest
     environment: release # required reviewer here -> pauses for approval
     steps:
-      - run: |
+      # REASON contains a commit subject, which a PR author controls. Pass it
+      # through the environment: interpolating it into the script would let
+      # the shell execute any $(...) or backticks inside the commit message.
+      - env:
+          TAG: ${{ needs.propose.outputs.tag }}
+          BUMP: ${{ needs.propose.outputs.bump }}
+          REASON: ${{ needs.propose.outputs.reason }}
+        run: |
           {
             echo "## Gate approved"
             echo ""
-            echo "**Proposed version:** ${{ needs.propose.outputs.tag }}"
-            echo "**Bump type:** ${{ needs.propose.outputs.bump }}"
-            echo "**Reason:** ${{ needs.propose.outputs.reason }}"
+            echo "**Proposed version:** $TAG"
+            echo "**Bump type:** $BUMP"
+            echo "**Reason:** $REASON"
             echo ""
             echo "[View proposal →](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -136,9 +145,11 @@ jobs:
           token: ${{ secrets.RELEASE_PAT }}
 
       - name: bump ENGRAM_VERSION, commit, and tag
+        env:
+          TAG: ${{ needs.propose.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ needs.propose.outputs.tag }}"
+          tag="$TAG"
           version="${tag#v}"
           sed -i -E "s/^ENGRAM_VERSION=.*/ENGRAM_VERSION=${version}/" compose/.env.example
           git config user.name "engram-release[bot]"

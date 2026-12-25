@@ -42,12 +42,22 @@ document.addEventListener("DOMContentLoaded", function () { renderRich(document)
 document.body && document.addEventListener("htmx:afterSwap", function (e) { renderRich(e.target); });
 
 // --- delete note -----------------------------------------------------------
-function deleteNote(id) {
-  var encoded = encodeURIComponent(id);
-  fetch("/api/notes/" + encoded, { method: "DELETE" }).then(function (r) {
-    if (r.ok) location.href = "/";
-  }).catch(function () { alert("delete failed"); });
-}
+// Delegated, like restore below: CSP blocks inline onclick handlers.
+document.addEventListener("click", function (e) {
+  var btn = e.target.closest ? e.target.closest(".delbtn") : null;
+  if (!btn) return;
+  var id = btn.getAttribute("data-note-id");
+  if (!id) return;
+  if (!confirm("Delete " + (btn.getAttribute("data-note-title") || id) + "?")) return;
+  btn.disabled = true;
+  fetch("/api/notes/" + encodeURIComponent(id), { method: "DELETE" }).then(function (r) {
+    if (!r.ok) throw new Error("delete failed (" + r.status + ")");
+    location.href = "/";
+  }).catch(function (err) {
+    alert(err.message || "delete failed");
+    btn.disabled = false;
+  });
+});
 
 // --- restore revision --------------------------------------------------------
 // Delegated so history rows can be rendered without inline script (CSP blocks
