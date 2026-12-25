@@ -57,8 +57,8 @@ engram stays useful when LM Studio is down.
 - **Writes succeed** without a vector. The system logs this and the note
   stays keyword-searchable.
 - **Semantic search falls back** to keyword search automatically.
-- `GET /api/health` reports `missing_vectors`. `GET /api/health?probe=1`
-  also tests the embedder.
+- `GET /api/health` is a cheap liveness probe returning only
+  `{"status":"ok"}`. `GET /api/stats` reports `notes_missing_vector`.
 - `POST /api/reembed` backfills missing vectors once LM Studio comes back.
   Add `?full=1` to re-embed every note; use this only after you change the
   embedding model.

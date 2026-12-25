@@ -70,6 +70,14 @@ keeps the notes. Run `engram reembed -full` after a change. Set
 `ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports a
 `dimensions` request field.
 
+By default engram binds `127.0.0.1:8088`. To serve other machines, set
+`ENGRAM_ADDR` (or `ENGRAM_BIND` in compose) and `ENGRAM_AUTH_TOKEN`; the
+server refuses a non-loopback listen address without a token unless
+`ENGRAM_ALLOW_UNAUTHENTICATED=1` is set. Clients send the token as
+`Authorization: Bearer <token>`; `/api/health` stays open for probes. A
+Host allowlist rejects DNS-rebinding requests; add a same-host reverse
+proxy's hostname to `ENGRAM_ALLOWED_HOSTS` when needed.
+
 When engram builds the DSN from the discrete `ENGRAM_DB_*` variables,
 `ENGRAM_DB_SSLMODE` controls Postgres TLS (default `disable` for the local
 container). Use `require` or `verify-full` for remote Postgres. An explicit
@@ -129,9 +137,9 @@ shared/provider key for that endpoint.
   `GET /api/notes/{id}/history`, `GET /api/notes/{id}/history/{revision}`,
   `POST /api/notes/{id}/restore`, `GET /api/tombstones`,
   `GET /api/export`, `POST /api/import`, `POST /api/revisions/purge`,
-  `POST /api/reembed`, `GET /api/stats`, `GET /api/health`. The
-  health response includes `missing_vectors`; add `?probe=1` to also check
-  the embedding provider (reported as `embedder: "ok"` or `"down"`).
+  `POST /api/reembed`, `GET /api/stats`, `GET /api/health`. Health is a
+  cheap liveness probe returning only `{"status":"ok"}`; stats reports
+  `notes_missing_vector`.
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.

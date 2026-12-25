@@ -196,8 +196,8 @@ resurrect it on the next patch.
   `GET /api/notes/{id}/history/{revision}`, `POST /api/notes/{id}/restore`,
   `GET /api/tombstones`, `POST /api/revisions/purge`,
   `GET /api/export`, `POST /api/import`, `POST /api/reembed`,
-  `GET /api/stats`, `GET /api/health`. Health reports `missing_vectors`;
-  `?probe=1` adds `embedder: "ok"` or `"down"`.
+  `GET /api/stats`, `GET /api/health`. Health is a cheap liveness probe
+  returning only `{"status":"ok"}`; stats reports `notes_missing_vector`.
   `POST /api/notes` accepts `body`, first-class `tags`, and an optional
   `frontmatter` JSON object; responses include merged `frontmatter`,
   `tags`, and any response-only `warnings`.

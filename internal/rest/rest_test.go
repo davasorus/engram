@@ -475,11 +475,8 @@ func TestHealth(t *testing.T) {
 	if body["status"] != "ok" {
 		t.Fatalf("health body: %v", body)
 	}
-	if body["missing_vectors"] != float64(0) {
-		t.Fatalf("missing_vectors = %v, want 0", body["missing_vectors"])
-	}
-	if _, ok := body["embedder"]; ok {
-		t.Fatalf("health without probe should omit embedder: %v", body)
+	if len(body) != 1 {
+		t.Fatalf("health without probe must return only status: %v", body)
 	}
 }
 
@@ -497,11 +494,10 @@ func TestHealthReportsMissingVectors(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if body["notes"] != float64(1) {
-		t.Fatalf("notes = %v, want 1", body["notes"])
-	}
-	if body["missing_vectors"] != float64(1) {
-		t.Fatalf("missing_vectors = %v, want 1", body["missing_vectors"])
+	// Health is intentionally minimal: counts live at /api/stats so a
+	// load-balancer probe does not run the full statistics query set.
+	if len(body) != 1 || body["status"] != "ok" {
+		t.Fatalf("health must return only status: %v", body)
 	}
 }
 
@@ -509,10 +505,9 @@ func TestHealthProbeReportsEmbedderStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		emb  core.Embedder
-		want string
 	}{
-		{name: "ok", emb: fakeEmbedder{}, want: "ok"},
-		{name: "down", emb: failingEmbedder{}, want: "down"},
+		{name: "ok", emb: fakeEmbedder{}},
+		{name: "down", emb: failingEmbedder{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := rest.New(core.NewEngine(newMem(), tc.emb)).Routes()
@@ -525,8 +520,10 @@ func TestHealthProbeReportsEmbedderStatus(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 				t.Fatalf("unmarshal: %v", err)
 			}
-			if body["embedder"] != tc.want {
-				t.Fatalf("embedder = %v, want %q", body["embedder"], tc.want)
+			// The probe is intentionally a no-op: health stays a cheap
+			// liveness check. Embedder status moved to operator logs/stats.
+			if len(body) != 1 || body["status"] != "ok" {
+				t.Fatalf("health must return only status: %v", body)
 			}
 		})
 	}
@@ -1179,7 +1176,6 @@ func TestRESTInternalErrorsDoNotLeakDetails(t *testing.T) {
 		req  *http.Request
 		fail string
 	}{
-		{"health", httptest.NewRequest(http.MethodGet, "/api/health", nil), "Count"},
 		{"stats", httptest.NewRequest(http.MethodGet, "/api/stats", nil), "Stats"},
 		{"write", httptest.NewRequest(http.MethodPost, "/api/notes", strings.NewReader(`{"title":"x"}`)), "Get"},
 		{"list", httptest.NewRequest(http.MethodGet, "/api/notes", nil), "List"},
@@ -1203,13 +1199,15 @@ func TestRESTInternalErrorsDoNotLeakDetails(t *testing.T) {
 
 // --- Phase 5: health error path ---
 
-// TestHealthStoreError confirms a store failure in Count returns 500.
+// TestHealthStoreError confirms health no longer depends on the store.
 func TestHealthStoreError(t *testing.T) {
 	api := newAPIWithFail("Count")
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/health", nil))
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	// Health no longer touches the store: it is a liveness probe and must
+	// stay cheap and available even while stats queries are failing.
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -172,7 +172,7 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 	t.Setenv("ENGRAM_COMPLETE_MODEL", "m")
 	t.Setenv("ENGRAM_MCP_TOOLS", "memory_search")
 	td := newTestDeps(0)
-	if code := run(context.Background(), []string{"-addr", ":0"}, &bytes.Buffer{}, td.deps); code != 0 {
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	srv := *td.servedSrv
@@ -201,7 +201,9 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 		{"/stats", http.StatusOK},      // web UI
 	} {
 		rec := httptest.NewRecorder()
-		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Host = "127.0.0.1"
+		srv.Handler.ServeHTTP(rec, req)
 		if rec.Code != tc.want {
 			t.Errorf("GET %s = %d, want %d", tc.path, rec.Code, tc.want)
 		}
@@ -211,7 +213,9 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 	// rejected by the MCP handler rather than falling through to the web UI's 404.
 	for _, p := range []string{"/mcp", "/mcp/"} {
 		rec := httptest.NewRecorder()
-		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Host = "127.0.0.1"
+		srv.Handler.ServeHTTP(rec, req)
 		if rec.Code == http.StatusOK || rec.Code == http.StatusNotFound {
 			t.Errorf("GET %s = %d, want an MCP-handler rejection", p, rec.Code)
 		}
@@ -220,7 +224,7 @@ func TestRun_HTTPRoutesWired(t *testing.T) {
 
 func TestRun_RejectsCrossOriginBrowserWrites(t *testing.T) {
 	td := newTestDeps(0)
-	if code := run(context.Background(), []string{"-addr", ":0"}, &bytes.Buffer{}, td.deps); code != 0 {
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	h := (*td.servedSrv).Handler
@@ -251,13 +255,13 @@ func TestRun_RejectsCrossOriginBrowserWrites(t *testing.T) {
 		origin string
 		fetch  string
 	}{
-		{"same-origin", "http://example.com", "same-origin"},
+		{"same-origin", "http://127.0.0.1", "same-origin"},
 		{"non-browser", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/api/notes", strings.NewReader(`{"title":"`+tc.name+`"}`))
-			req.Host = "example.com"
+			req.Host = "127.0.0.1"
 			req.Header.Set("Content-Type", "application/json")
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
@@ -275,12 +279,14 @@ func TestRun_RejectsCrossOriginBrowserWrites(t *testing.T) {
 
 func TestRun_HTTPRoutesSetSecurityHeaders(t *testing.T) {
 	td := newTestDeps(0)
-	if code := run(context.Background(), []string{"-addr", ":0"}, &bytes.Buffer{}, td.deps); code != 0 {
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	for _, p := range []string{"/", "/api/health", "/static/app.js"} {
 		rec := httptest.NewRecorder()
-		(*td.servedSrv).Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Host = "127.0.0.1"
+		(*td.servedSrv).Handler.ServeHTTP(rec, req)
 		if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") || !strings.Contains(got, "object-src 'none'") {
 			t.Errorf("GET %s CSP = %q", p, got)
 		}
@@ -290,6 +296,92 @@ func TestRun_HTTPRoutesSetSecurityHeaders(t *testing.T) {
 		if rec.Header().Get("X-Frame-Options") != "DENY" {
 			t.Errorf("GET %s missing X-Frame-Options", p)
 		}
+	}
+}
+
+func TestRun_RejectsUnapprovedHost(t *testing.T) {
+	td := newTestDeps(0)
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	h := (*td.servedSrv).Handler
+	for _, path := range []string{"/", "/api/notes", "/mcp"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "evil.example"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("GET %s with rebound Host = %d, want %d", path, rec.Code, http.StatusForbidden)
+		}
+	}
+
+	// An explicitly configured proxy hostname is accepted.
+	t.Setenv("ENGRAM_ALLOWED_HOSTS", "engram.example")
+	td2 := newTestDeps(0)
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td2.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Host = "engram.example"
+	(*td2.servedSrv).Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("allowed host = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestRun_RequiresAuthOutsideLoopback(t *testing.T) {
+	t.Run("non-loopback without token is rejected", func(t *testing.T) {
+		td := newTestDeps(0)
+		if code := run(context.Background(), []string{"-addr", "0.0.0.0:8088"}, &bytes.Buffer{}, td.deps); code != 2 {
+			t.Fatalf("exit = %d, want 2", code)
+		}
+		if *td.opens != 0 {
+			t.Fatal("store must not be opened when the listen guard rejects the config")
+		}
+	})
+	t.Run("non-loopback with token starts", func(t *testing.T) {
+		t.Setenv("ENGRAM_AUTH_TOKEN", "secret")
+		td := newTestDeps(0)
+		if code := run(context.Background(), []string{"-addr", "0.0.0.0:8088"}, &bytes.Buffer{}, td.deps); code != 0 {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+	})
+}
+
+func TestRun_AuthTokenProtectsSurfacesButNotHealth(t *testing.T) {
+	t.Setenv("ENGRAM_AUTH_TOKEN", "secret")
+	td := newTestDeps(0)
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	h := (*td.servedSrv).Handler
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/api/health", http.StatusOK},
+		{"/api/stats", http.StatusUnauthorized},
+		{"/", http.StatusUnauthorized},
+		{"/mcp", http.StatusUnauthorized},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Host = "127.0.0.1"
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("GET %s without token = %d, want %d", tc.path, rec.Code, tc.want)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+	req.Host = "127.0.0.1"
+	req.Header.Set("Authorization", "Bearer secret")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /api/stats with token = %d, want %d", rec.Code, http.StatusOK)
 	}
 }
 

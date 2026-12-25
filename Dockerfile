@@ -23,5 +23,5 @@ EXPOSE 8088
 # healthchecks, garbling them into a broken `/bin/sh -c '...'` invocation —
 # baking the check into the image sidesteps both problems.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["/engram", "-healthcheck", "-addr", ":8088"]
+  CMD ["/engram", "-healthcheck"]
 ENTRYPOINT ["/engram"]

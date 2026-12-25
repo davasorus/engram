@@ -73,6 +73,51 @@ func TestValidateAllowsMatchingEmbedDimensions(t *testing.T) {
 	}
 }
 
+func TestValidateNetworkExposure(t *testing.T) {
+	base := Config{Dims: 768, EmbedURLs: []string{"http://127.0.0.1:1234"}}
+	for _, tc := range []struct {
+		name string
+		mut  func(*Config)
+		want string
+	}{
+		{"loopback", func(c *Config) { c.Addr = "127.0.0.1:8088" }, ""},
+		{"localhost", func(c *Config) { c.Addr = "localhost:8088" }, ""},
+		{"wildcard", func(c *Config) { c.Addr = ":8088" }, "ENGRAM_AUTH_TOKEN"},
+		{"ipv4 wildcard", func(c *Config) { c.Addr = "0.0.0.0:8088" }, "ENGRAM_AUTH_TOKEN"},
+		{"ipv6 wildcard", func(c *Config) { c.Addr = "[::]:8088" }, "ENGRAM_AUTH_TOKEN"},
+		{"LAN", func(c *Config) { c.Addr = "192.168.1.10:8088" }, "ENGRAM_AUTH_TOKEN"},
+		{"LAN with token", func(c *Config) { c.Addr = "192.168.1.10:8088"; c.AuthToken = "t" }, ""},
+		{"LAN with opt-out", func(c *Config) { c.Addr = "192.168.1.10:8088"; c.AllowUnauthenticated = true }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.mut(&c)
+			err := c.Validate()
+			if tc.want == "" && err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("Validate() = %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnvBool(t *testing.T) {
+	t.Setenv("ENGRAM_ALLOW_UNAUTHENTICATED", "1")
+	if !envBool("ENGRAM_ALLOW_UNAUTHENTICATED", false) {
+		t.Fatal("1 should be true")
+	}
+	t.Setenv("ENGRAM_ALLOW_UNAUTHENTICATED", "off")
+	if envBool("ENGRAM_ALLOW_UNAUTHENTICATED", true) {
+		t.Fatal("off should be false")
+	}
+	t.Setenv("ENGRAM_ALLOW_UNAUTHENTICATED", "garbage")
+	if !envBool("ENGRAM_ALLOW_UNAUTHENTICATED", true) {
+		t.Fatal("unknown value should return the default")
+	}
+}
+
 func TestSplitKeyListPreservesEmptyPositions(t *testing.T) {
 	got := splitKeyList(" first , , third ")
 	want := []string{"first", "", "third"}

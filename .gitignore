@@ -1,5 +1,5 @@
-# local env (holds the DB password)
-compose/.env
+# local env (holds the DB password and auth token)
+**/.env
 # build output
 /engram
 /dist/
