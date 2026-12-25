@@ -75,6 +75,35 @@ curl -X POST 'http://localhost:8088/api/reembed?full=1'
 # Or: engram reembed -full
 ```
 
+## Upgrading to revision history
+
+Migration `005-revisions.yaml` adds `note_revisions` and
+`note_tombstones`. It creates new tables and does not alter or backfill
+existing note rows. Running the new engram image against a database that
+has not applied the migration fails fast: the startup schema check
+requires both tables.
+
+Existing notes keep their current content. They do not acquire a
+retroactive revision stream unless they are exported and re-imported as
+history. Their next mutation starts the stream normally. Deletes after
+the migration leave a tombstone and a final delete revision; deletes
+before the migration have no history to recover.
+
+Revision history is retained until an operator purges it. To delete old
+revisions while preserving each note's newest revision and every
+tombstone revision:
+
+```bash
+engram purge-history -before 2025-01-01T00:00:00Z
+# Or: curl -X POST 'http://localhost:8088/api/revisions/purge' \
+#      -H 'content-type: application/json' \
+#      -d '{"before":"2025-01-01T00:00:00Z"}'
+```
+
+Purging is irreversible. History exports can contain deleted and
+superseded content, so store them with the same controls as the database
+backup.
+
 ## Development upgrade (build from source)
 
 When you work on engram itself, use the dev overlay to build both images

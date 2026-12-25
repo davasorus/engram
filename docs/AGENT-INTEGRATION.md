@@ -99,10 +99,13 @@ wins over explicit frontmatter tags. Invalid body YAML returns a `warnings`
 entry but does not fail the write.
 
 `mem_patch`, `mem_list`, `mem_links`, `mem_delete`, `mem_suggest_links`,
-`mem_summarize`, and `mem_stats` stay reachable through REST and the web UI.
-These are human and maintenance operations. `mem_summarize` also needs a configured
-chat-completion endpoint (`ENGRAM_COMPLETE_URL`); without it, engram returns
-501 for summary requests.
+`mem_summarize`, `mem_stats`, `mem_history`, `mem_restore`, and
+`mem_tombstones` are omitted from this reduced agent allowlist. They remain
+available when the allowlist is widened, and the history operations have
+REST and CLI equivalents. The web UI exposes history for live notes.
+These are human and maintenance operations. `mem_summarize` also needs a
+configured chat-completion endpoint (`ENGRAM_COMPLETE_URL`); without it,
+engram returns 501 for summary requests.
 Smaller models, such as Gemma-12B-class models, call tools more reliably
 when they have fewer tools to choose from.
 

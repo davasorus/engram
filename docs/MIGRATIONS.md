@@ -70,6 +70,17 @@ under a configured model records generation 1; later model changes advance the
 generation. Re-embed without `full=1` to backfill missing and stale-generation
 vectors, or with `full=1` to rebuild all vectors.
 
+Changesets `024-note-revisions`, `025-note-tombstones`, and
+`026-revision-indexes` (in `db/changelog/changes/005-revisions.yaml`) add the
+immutable revision log, tombstone markers, and their lookup indexes.
+`note_revisions` intentionally has no foreign key to `notes`: history must
+outlive deletion. Its unique `(note_id, revision)` constraint and the per-note
+advisory lock in the write path allocate an ordered stream without
+concurrent writers sharing a revision number. Later purge operations can
+leave gaps in older history. Vectors are not stored in revisions; they are
+derived index data that restore and portability import rebuild through the
+configured embedder.
+
 ## Migrations run automatically, everywhere
 
 | Path | How migrations run |

@@ -87,7 +87,8 @@ podman play kube kube/engram.yaml       # runs on Podman
 Configure the agent's MCP client with an HTTP server at
 `http://<host>:8088/mcp/`. engram exposes these tools: `mem_search`,
 `mem_read`, `mem_write`, `mem_patch`, `mem_links`, `mem_list`, `mem_delete`,
-`mem_suggest_links`, `mem_summarize`, `mem_stats`.
+`mem_suggest_links`, `mem_summarize`, `mem_stats`, `mem_history`,
+`mem_restore`, `mem_tombstones`.
 
 `mem_summarize` needs a chat-completion endpoint. Set `ENGRAM_COMPLETE_URL` and
 `ENGRAM_COMPLETE_MODEL` to enable it. Without these values, engram returns 501
@@ -125,6 +126,9 @@ shared/provider key for that endpoint.
 - **REST** — `GET /api/search?q=&kind=semantic|keyword|hybrid`, `GET|POST /api/notes`,
   `GET|PATCH|DELETE /api/notes/{id}`, `GET /api/notes/{id}/links`,
   `GET /api/notes/{id}/suggestions`, `GET /api/notes/{id}/summary`,
+  `GET /api/notes/{id}/history`, `GET /api/notes/{id}/history/{revision}`,
+  `POST /api/notes/{id}/restore`, `GET /api/tombstones`,
+  `GET /api/export`, `POST /api/import`, `POST /api/revisions/purge`,
   `POST /api/reembed`, `GET /api/stats`, `GET /api/health`. The
   health response includes `missing_vectors`; add `?probe=1` to also check
   the embedding provider (reported as `embedder: "ok"` or `"down"`).
@@ -161,15 +165,68 @@ shared/provider key for that endpoint.
   engram delete meeting-notes
   ```
 
-  `search` and `list` share the structured-filter flags: `-project`,
-  `-tags` (comma-separated, all required), `-created-after`,
-  `-created-before`, `-updated-after`, `-updated-before` (RFC3339), and
-  `-metadata` (JSON object). `list` also accepts `-cursor`; `-paginate`
-  prints a `{notes,next_cursor}` envelope, while a plain `list` keeps the
-  legacy array output.
+  History and portability commands operate against the same server:
 
-  Run `engram help` for the full command list. Every subcommand accepts
-  `-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
+  ```bash
+  engram history meeting-notes
+  engram history -revision 3 meeting-notes
+  engram restore -revision 3 meeting-notes
+  engram tombstones -limit 25
+  engram export -output vault.jsonl
+  engram export -include-history -output vault-history.jsonl
+  engram import -file vault-history.jsonl -policy skip
+  engram purge-history -before 2025-01-01T00:00:00Z
+  ```
+
+`-include-history` exports each matching note's complete revision stream,
+plus tombstones and their recoverable history. Without it, export contains
+only current live notes. The note `limit` caps live-note iteration only:
+history and tombstone records for the selected notes are complete, and
+project-scoped history exports include all tombstones in that project even
+when a live-note limit is set. A single note can be exported with `-id`;
+`-revision` selects one historical snapshot and cannot be combined with the
+full-export filters. Importing an ordinary note export creates a new revision
+in the target vault. Importing a history export restores the recorded revision
+numbers, operations, timestamps, and deletion state atomically per note, then
+rebuilds embeddings. `-policy skip` never replaces an existing live or
+deleted note; use `overwrite` to replace the target's history explicitly.
+
+  `search` and `list` share the structured-filter flags: `-project`,
+`-tags` (comma-separated, all required), `-created-after`,
+`-created-before`, `-updated-after`, `-updated-before` (RFC3339), and
+`-metadata` (JSON object). `list` also accepts `-cursor`; `-paginate`
+prints a `{notes,next_cursor}` envelope, while a plain `list` keeps the
+legacy array output.
+
+Run `engram help` for the full command list. Every subcommand accepts
+`-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
+
+### History, retention, and portability
+
+Every content mutation is stored as an immutable revision in Postgres. Reads,
+searches, and re-embedding do not create revisions. Deleting a note removes it
+from the live vault but leaves a final delete revision and a tombstone, so the
+content remains recoverable. Restoring always appends a new revision; it never
+rewrites existing history. The web UI exposes a history page for live notes and
+can restore an older revision. Deleted notes currently have no web history
+page; use the REST API, MCP tools, or CLI with the tombstone's note ID.
+
+History grows until an operator purges it. `purge-history` removes revisions
+recorded before the supplied RFC3339 cutoff, while preserving each note's latest
+revision and any revision referenced by a tombstone. Purging is irreversible
+and does not affect live note content. Example: `engram purge-history -before
+2025-01-01T00:00:00Z`.
+
+JSONL exports are versioned, line-delimited records. The default export contains
+live notes only; `include=history` adds revision records and tombstone records.
+Embeddings are deliberately excluded and regenerated on import. Markdown export
+is a JSON bundle containing a manifest and individual `.md` files; its manifest
+preserves IDs, timestamps, revision metadata, and tombstone metadata. A file
+whose body already starts with YAML frontmatter is exported verbatim and is not
+wrapped a second time.
+
+Exports can contain sensitive historical content, including note versions that
+are no longer live. Treat them with the same care as a database backup.
 
 ### Frontmatter and structured metadata
 
