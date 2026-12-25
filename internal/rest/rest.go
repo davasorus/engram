@@ -4,16 +4,20 @@
 package rest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/portability"
 )
 
 // maxBodyBytes bounds the size of a request body the server will read. It
@@ -43,6 +47,13 @@ func (a *API) Routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/notes/{id}/links", a.links)
 	mux.HandleFunc("GET /api/notes/{id}/suggestions", a.suggestions)
 	mux.HandleFunc("GET /api/notes/{id}/summary", a.summary)
+	mux.HandleFunc("GET /api/notes/{id}/history", a.history)
+	mux.HandleFunc("GET /api/notes/{id}/history/{revision}", a.revision)
+	mux.HandleFunc("POST /api/notes/{id}/restore", a.restore)
+	mux.HandleFunc("GET /api/tombstones", a.tombstones)
+	mux.HandleFunc("GET /api/export", a.export)
+	mux.HandleFunc("POST /api/import", a.importNotes)
+	mux.HandleFunc("POST /api/revisions/purge", a.purgeRevisions)
 	mux.HandleFunc("POST /api/reembed", a.reembed)
 	mux.HandleFunc("GET /api/stats", a.stats)
 	mux.HandleFunc("GET /api/health", a.health)
@@ -246,6 +257,482 @@ func (a *API) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (a *API) history(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()
+	limit, err := parseNonNegativeQuery(values, "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var before int64
+	if values.Has("before") {
+		before, err = strconv.ParseInt(values.Get("before"), 10, 64)
+		if err != nil || before < 0 {
+			writeErr(w, http.StatusBadRequest, "before must be a non-negative integer")
+			return
+		}
+	}
+	var revs []core.Revision
+	if values.Has("before") {
+		revs, err = a.eng.HistoryPage(r.Context(), r.PathValue("id"), before, limit)
+	} else {
+		revs, err = a.eng.History(r.Context(), r.PathValue("id"), limit)
+	}
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	if revs == nil {
+		revs = []core.Revision{}
+	}
+	writeJSON(w, http.StatusOK, revs)
+}
+
+func (a *API) revision(w http.ResponseWriter, r *http.Request) {
+	revision, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
+	if err != nil || revision <= 0 {
+		writeErr(w, http.StatusBadRequest, "revision must be a positive integer")
+		return
+	}
+	rev, err := a.eng.Revision(r.Context(), r.PathValue("id"), revision)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	if rev == nil {
+		writeErr(w, http.StatusNotFound, "revision not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, rev)
+}
+
+func (a *API) restore(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Revision int64 `json:"revision"`
+	}
+	// An empty body means "restore latest"; a non-empty body must be one
+	// valid JSON object with no trailing values.
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
+				writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
+				return
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				writeErr(w, http.StatusBadRequest, "invalid JSON body")
+				return
+			}
+			if body.Revision < 0 {
+				writeErr(w, http.StatusBadRequest, "revision must not be negative")
+				return
+			}
+		}
+	}
+	n, err := a.eng.Restore(r.Context(), r.PathValue("id"), body.Revision)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, n)
+}
+
+func (a *API) tombstones(w http.ResponseWriter, r *http.Request) {
+	limit, err := parseNonNegativeQuery(r.URL.Query(), "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	stones, err := a.eng.Tombstones(r.Context(), limit)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	if stones == nil {
+		stones = []core.Tombstone{}
+	}
+	writeJSON(w, http.StatusOK, stones)
+}
+
+// parseNonNegativeQuery parses an optional integer query parameter. An
+// absent parameter returns zero (the server's normal default); a present
+// malformed or negative value is a client error rather than silently
+// selecting the default.
+func parseNonNegativeQuery(values url.Values, key string) (int, error) {
+	if !values.Has(key) {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(values.Get(key))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", key)
+	}
+	return n, nil
+}
+
+// export returns portable content. By default it streams JSONL for the
+// current notes; include=history adds revision streams and tombstones;
+// format=markdown returns a JSON bundle with a manifest and individual
+// markdown files. A single note can be exported by ID, optionally at a
+// specific revision.
+func (a *API) export(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()
+	format := strings.ToLower(values.Get("format"))
+	if format == "" {
+		format = "jsonl"
+	}
+	if format != "jsonl" && format != "markdown" {
+		writeErr(w, http.StatusBadRequest, "format must be jsonl or markdown")
+		return
+	}
+	include := strings.ToLower(strings.TrimSpace(values.Get("include")))
+	if include == "" {
+		include = "notes"
+	}
+	if include != "notes" && include != "history" {
+		writeErr(w, http.StatusBadRequest, "include must be notes or history")
+		return
+	}
+	if values.Has("limit") {
+		limit, err := strconv.Atoi(values.Get("limit"))
+		if err != nil || limit < 0 {
+			writeErr(w, http.StatusBadRequest, "limit must be a non-negative integer")
+			return
+		}
+	}
+
+	var records []portability.Record
+	if id := values.Get("id"); id != "" {
+		if values.Has("project") || values.Has("tags") || values.Has("limit") {
+			writeErr(w, http.StatusBadRequest, "project, tags, and limit cannot be combined with id")
+			return
+		}
+		if values.Has("revision") {
+			revision, err := strconv.ParseInt(values.Get("revision"), 10, 64)
+			if err != nil || revision <= 0 {
+				writeErr(w, http.StatusBadRequest, "revision must be a positive integer")
+				return
+			}
+			rev, err := a.eng.Revision(r.Context(), id, revision)
+			if err != nil {
+				writeEngErr(w, r, err)
+				return
+			}
+			if rev == nil {
+				writeErr(w, http.StatusNotFound, "revision not found")
+				return
+			}
+			records = append(records, portability.RevisionRecord(*rev))
+			writeExport(w, format, records)
+			return
+		}
+		if include == "history" {
+			recs, found, err := a.exportOneHistory(r, id)
+			if err != nil {
+				writeEngErr(w, r, err)
+				return
+			}
+			if !found {
+				writeErr(w, http.StatusNotFound, "note not found")
+				return
+			}
+			writeExport(w, format, recs)
+			return
+		}
+		n, err := a.eng.Read(r.Context(), id)
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		if n == nil {
+			writeErr(w, http.StatusNotFound, "note not found")
+			return
+		}
+		records = append(records, portability.NoteRecord(*n))
+	} else {
+		if values.Has("revision") {
+			writeErr(w, http.StatusBadRequest, "revision requires id")
+			return
+		}
+		limit, _ := strconv.Atoi(values.Get("limit"))
+		filter, err := core.FilterFromQuery(values)
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		// A full export means the whole matching vault, not one default
+		// list page. Walk the keyset cursor until exhausted, honoring an
+		// optional caller-provided total note limit.
+		var cursor *core.NoteCursor
+		noteCount := 0
+		for {
+			pageSize := core.MaxListLimit
+			if limit > 0 {
+				remaining := limit - noteCount
+				if remaining <= 0 {
+					break
+				}
+				if remaining < pageSize {
+					pageSize = remaining
+				}
+			}
+			page, err := a.eng.ListPage(r.Context(), core.ListQuery{
+				Filter: filter, Limit: pageSize, After: cursor,
+			})
+			if err != nil {
+				writeEngErr(w, r, err)
+				return
+			}
+			for _, n := range page.Notes {
+				if include == "history" {
+					recs, found, err := a.exportOneHistory(r, n.ID)
+					if err != nil {
+						writeEngErr(w, r, err)
+						return
+					}
+					if found {
+						records = append(records, recs...)
+					} else {
+						records = append(records, portability.NoteRecord(n))
+					}
+				} else {
+					records = append(records, portability.NoteRecord(n))
+				}
+				noteCount++
+			}
+			if page.NextCursor == "" || (limit > 0 && noteCount >= limit) {
+				break
+			}
+			cursor, err = core.DecodeCursor(page.NextCursor)
+			if err != nil {
+				writeEngErr(w, r, err)
+				return
+			}
+		}
+		if include == "history" {
+			strecs, err := a.exportTombstoneHistory(r, filter.Project)
+			if err != nil {
+				writeEngErr(w, r, err)
+				return
+			}
+			records = append(records, strecs...)
+		}
+	}
+	writeExport(w, format, records)
+}
+
+func writeExport(w http.ResponseWriter, format string, records []portability.Record) {
+	if format == "markdown" {
+		writeJSON(w, http.StatusOK, portability.Markdown(records))
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Disposition", `attachment; filename="engram-export.jsonl"`)
+	w.WriteHeader(http.StatusOK)
+	_ = portability.WriteJSONL(w, records)
+}
+
+// exportOneHistory returns a note's full revision stream. A live note with
+// no recorded revisions is exported as a normal note record so pre-history
+// vaults remain portable. Deleted notes are found through their revision
+// stream and tombstone.
+func (a *API) exportOneHistory(r *http.Request, id string) ([]portability.Record, bool, error) {
+	var out []portability.Record
+	after := int64(0)
+	for {
+		revs, err := a.eng.ExportRevisions(r.Context(), id, after, core.MaxListLimit)
+		if err != nil {
+			if core.IsNotConfigured(err) {
+				n, readErr := a.eng.Read(r.Context(), id)
+				if readErr != nil {
+					return nil, false, readErr
+				}
+				if n == nil {
+					return nil, false, nil
+				}
+				return []portability.Record{portability.NoteRecord(*n)}, true, nil
+			}
+			return nil, false, err
+		}
+		if len(revs) == 0 {
+			break
+		}
+		for _, rev := range revs {
+			out = append(out, portability.RevisionRecord(rev))
+		}
+		after = revs[len(revs)-1].Revision
+		if len(revs) < core.MaxListLimit {
+			break
+		}
+	}
+	stone, err := a.eng.ExportTombstone(r.Context(), id)
+	if err != nil {
+		if core.IsNotConfigured(err) {
+			if len(out) == 0 {
+				n, readErr := a.eng.Read(r.Context(), id)
+				if readErr != nil {
+					return nil, false, readErr
+				}
+				if n == nil {
+					return nil, false, nil
+				}
+				out = append(out, portability.NoteRecord(*n))
+			}
+			return out, true, nil
+		}
+		return nil, false, err
+	}
+	if stone != nil {
+		out = append(out, portability.TombstoneRecord(*stone))
+	}
+	if len(out) == 0 {
+		n, err := a.eng.Read(r.Context(), id)
+		if err != nil {
+			return nil, false, err
+		}
+		if n == nil {
+			return nil, false, nil
+		}
+		out = append(out, portability.NoteRecord(*n))
+	}
+	return out, true, nil
+}
+
+// exportTombstoneHistory streams all deleted-note states, including the
+// revision streams that hold their recoverable content.
+func (a *API) exportTombstoneHistory(r *http.Request, project string) ([]portability.Record, error) {
+	var out []portability.Record
+	after := ""
+	for {
+		stones, err := a.eng.ExportTombstones(r.Context(), after, core.MaxListLimit)
+		if err != nil {
+			if core.IsNotConfigured(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if len(stones) == 0 {
+			break
+		}
+		for _, stone := range stones {
+			if project != "" && stone.Project != project {
+				continue
+			}
+			revs, err := a.eng.ExportRevisions(r.Context(), stone.NoteID, 0, core.MaxListLimit)
+			if err != nil {
+				return nil, err
+			}
+			// A very long history needs paging by the caller's store; the
+			// revision pager is also used for live notes above.
+			for _, rev := range revs {
+				out = append(out, portability.RevisionRecord(rev))
+			}
+			for len(revs) == core.MaxListLimit {
+				revs, err = a.eng.ExportRevisions(r.Context(), stone.NoteID, revs[len(revs)-1].Revision, core.MaxListLimit)
+				if err != nil {
+					return nil, err
+				}
+				for _, rev := range revs {
+					out = append(out, portability.RevisionRecord(rev))
+				}
+			}
+			out = append(out, portability.TombstoneRecord(stone))
+		}
+		after = stones[len(stones)-1].NoteID
+		if len(stones) < core.MaxListLimit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (a *API) importNotes(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()
+	policy, err := portability.ParsePolicy(values.Get("policy"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	opts := portability.ImportOptions{
+		Policy: policy,
+		DryRun: values.Get("dry_run") == "1" || values.Get("dry_run") == "true",
+	}
+	format := strings.ToLower(strings.TrimSpace(values.Get("format")))
+	if format == "" {
+		format = "jsonl"
+	}
+	if format != "jsonl" && format != "markdown" {
+		writeErr(w, http.StatusBadRequest, "format must be jsonl or markdown")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, portability.MaxImportBytes)
+	var records []portability.Record
+	if format == "markdown" {
+		var bundle portability.MarkdownBundle
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&bundle); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid markdown bundle")
+			return
+		}
+		records, err = portability.RecordsFromMarkdownBundle(bundle)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		records, err = portability.ReadJSONL(r.Body)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	result, err := portability.NewImporter(a.eng).Import(r.Context(), records, opts)
+	if err != nil && policy == portability.PolicyFail {
+		writeJSON(w, http.StatusConflict, result)
+		return
+	}
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (a *API) purgeRevisions(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Before string `json:"before"`
+		DryRun bool   `json:"dry_run"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
+		return
+	}
+	before, err := time.Parse(time.RFC3339, strings.TrimSpace(body.Before))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "before must be an RFC3339 timestamp")
+		return
+	}
+	if body.DryRun {
+		// Dry-run is intentionally not implemented for deletion: counting
+		// requires the same query, so callers should use a conservative
+		// cutoff and the retention guidance in docs.
+		writeErr(w, http.StatusBadRequest, "dry_run is not supported for purge")
+		return
+	}
+	n, err := a.eng.PurgeHistory(r.Context(), before)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"purged": n})
 }
 
 func (a *API) reembed(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,7 @@ package cliclient
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -920,5 +921,170 @@ func TestSearchFilteredPreservesFractionalTimeBounds(t *testing.T) {
 	}
 	if want := updated.Format(time.RFC3339Nano); got.Get("updated_before") != want {
 		t.Errorf("updated_before = %q, want %q", got.Get("updated_before"), want)
+	}
+}
+
+// --- revision history and portability -------------------------------------
+
+func TestHistoryAndRestore(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/notes/n1/history":
+			if r.URL.Query().Get("limit") != "10" {
+				t.Errorf("limit = %q", r.URL.Query().Get("limit"))
+			}
+			_ = json.NewEncoder(w).Encode([]core.Revision{{NoteID: "n1", Revision: 2, Title: "v2"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/notes/n1/history/2":
+			_ = json.NewEncoder(w).Encode(core.Revision{NoteID: "n1", Revision: 2, Title: "v2"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/notes/n1/restore":
+			var body map[string]int64
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("restore body: %v", err)
+			}
+			if body["revision"] != 2 {
+				t.Errorf("restore payload = %v", body)
+			}
+			_ = json.NewEncoder(w).Encode(core.Note{ID: "n1", Title: "v2", Created: created})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	c := newTestClient(t, ts)
+	ctx := context.Background()
+
+	revs, err := c.History(ctx, "n1", 10)
+	if err != nil || len(revs) != 1 || revs[0].Revision != 2 {
+		t.Fatalf("History = %+v, %v", revs, err)
+	}
+	rev, err := c.Revision(ctx, "n1", 2)
+	if err != nil || rev.Title != "v2" {
+		t.Fatalf("Revision = %+v, %v", rev, err)
+	}
+	n, err := c.Restore(ctx, "n1", 2)
+	if err != nil || n.Title != "v2" {
+		t.Fatalf("Restore = %+v, %v", n, err)
+	}
+}
+
+func TestTombstonesAndPurgeHistory(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tombstones":
+			if r.URL.Query().Get("limit") != "5" {
+				t.Errorf("limit = %q", r.URL.Query().Get("limit"))
+			}
+			_ = json.NewEncoder(w).Encode([]core.Tombstone{{NoteID: "gone", Revision: 4}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/revisions/purge":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("purge body: %v", err)
+			}
+			if body["before"] != "2026-01-01T00:00:00Z" {
+				t.Errorf("before = %q", body["before"])
+			}
+			_, _ = w.Write([]byte(`{"purged":7}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	c := newTestClient(t, ts)
+	ctx := context.Background()
+
+	stones, err := c.Tombstones(ctx, 5)
+	if err != nil || len(stones) != 1 || stones[0].NoteID != "gone" {
+		t.Fatalf("Tombstones = %+v, %v", stones, err)
+	}
+	n, err := c.PurgeHistory(ctx, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || n != 7 {
+		t.Fatalf("PurgeHistory = %d, %v", n, err)
+	}
+}
+
+func TestExportStreamsAndChecksQuery(t *testing.T) {
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = w.Write([]byte("{\"id\":\"a\"}\n"))
+	}))
+	c := newTestClient(t, ts)
+	var buf strings.Builder
+	err := c.Export(context.Background(), ExportOptions{
+		Format: "jsonl", ID: "p/n", Revision: 3, Project: "p", Tags: "a,b", Limit: 9,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if buf.String() != "{\"id\":\"a\"}\n" {
+		t.Fatalf("Export body = %q", buf.String())
+	}
+	for key, want := range map[string]string{
+		"format": "jsonl", "id": "p/n", "revision": "3",
+		"project": "p", "tags": "a,b", "limit": "9",
+	} {
+		if gotQuery.Get(key) != want {
+			t.Errorf("query %s = %q, want %q", key, gotQuery.Get(key), want)
+		}
+	}
+}
+
+func TestExportLimitFailsBeforeCompleting(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 100)))
+	}))
+	c := newTestClient(t, ts)
+	old := maxExportBytes
+	maxExportBytes = 16
+	t.Cleanup(func() { maxExportBytes = old })
+
+	var buf strings.Builder
+	err := c.Export(context.Background(), ExportOptions{Format: "jsonl"}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "export exceeds") {
+		t.Fatalf("err = %v, want export limit", err)
+	}
+}
+
+func TestImportSendsFormatPolicyAndBody(t *testing.T) {
+	var gotQuery url.Values
+	var gotBody string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"imported":1}`))
+	}))
+	c := newTestClient(t, ts)
+	raw, err := c.Import(context.Background(), "jsonl", "overwrite", true, strings.NewReader("record\n"))
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	if string(raw) != `{"imported":1}` {
+		t.Fatalf("Import result = %s", raw)
+	}
+	if gotQuery.Get("format") != "jsonl" || gotQuery.Get("policy") != "overwrite" || gotQuery.Get("dry_run") != "1" {
+		t.Fatalf("import query = %v", gotQuery)
+	}
+	if gotBody != "record\n" {
+		t.Fatalf("import body = %q", gotBody)
+	}
+}
+
+func TestImportHTTPErrorPreservesStructuredResult(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"failed":1,"errors":[{"id":"a","error":"note already exists"}]}`))
+	}))
+	c := newTestClient(t, ts)
+	raw, err := c.Import(context.Background(), "jsonl", "fail", false, strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("err = %v, want HTTP 409", err)
+	}
+	if string(raw) != `{"failed":1,"errors":[{"id":"a","error":"note already exists"}]}` {
+		t.Fatalf("raw = %s", raw)
 	}
 }

@@ -225,7 +225,7 @@ func TestNew_EmptyAllowlistExposesAllTools(t *testing.T) {
 	a := emcp.New(eng, nil)
 
 	got := listToolNames(t, a)
-	want := []string{"mem_delete", "mem_links", "mem_list", "mem_patch", "mem_read", "mem_search", "mem_stats", "mem_suggest_links", "mem_summarize", "mem_write"}
+	want := []string{"mem_delete", "mem_history", "mem_links", "mem_list", "mem_patch", "mem_read", "mem_restore", "mem_search", "mem_stats", "mem_suggest_links", "mem_summarize", "mem_tombstones", "mem_write"}
 	sort.Strings(want)
 	if len(got) != len(want) {
 		t.Fatalf("got %d tools %v, want %d %v", len(got), got, len(want), want)
@@ -1000,7 +1000,117 @@ func (s *fakeStoreWithFail) Backlinks(_ context.Context, _ string, _ string) ([]
 }
 func (s *fakeStoreWithFail) Close() error { return nil }
 
-// searchContextStore returns deterministic keyword hits for mem_search
+// revisionFakeStore extends the MCP fake with optional history support.
+type revisionFakeStore struct {
+	*fakeStore
+	revisions []core.Revision
+	stones    []core.Tombstone
+}
+
+func newRevisionFakeStore() *revisionFakeStore {
+	return &revisionFakeStore{fakeStore: newFakeStore()}
+}
+
+func (s *revisionFakeStore) ListRevisions(_ context.Context, noteID string, limit int) ([]core.Revision, error) {
+	out := make([]core.Revision, 0, len(s.revisions))
+	for _, rev := range s.revisions {
+		if rev.NoteID == noteID {
+			out = append(out, rev)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionFakeStore) GetRevision(_ context.Context, noteID string, revision int64) (*core.Revision, error) {
+	for i := len(s.revisions) - 1; i >= 0; i-- {
+		if s.revisions[i].NoteID == noteID && (revision <= 0 || s.revisions[i].Revision == revision) {
+			rev := s.revisions[i]
+			return &rev, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *revisionFakeStore) ListTombstones(_ context.Context, limit int) ([]core.Tombstone, error) {
+	out := append([]core.Tombstone(nil), s.stones...)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionFakeStore) PurgeRevisions(context.Context, time.Time) (int, error) { return 0, nil }
+
+func TestMemHistoryRestoreAndTombstones(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	st := newRevisionFakeStore()
+	st.notes["gone"] = core.Note{ID: "gone", Title: "Gone", Body: "recover", Created: created, Updated: created}
+	st.revisions = []core.Revision{
+		{
+			NoteID: "gone", Revision: 2, Op: core.RevisionDelete,
+			Title: "Gone", Body: "recover", Created: created, Updated: created.Add(time.Hour),
+		},
+		{
+			NoteID: "gone", Revision: 1, Op: core.RevisionCreate,
+			Title: "Gone", Body: "original", Created: created, Updated: created,
+		},
+	}
+	st.stones = []core.Tombstone{{NoteID: "gone", Title: "Gone", Revision: 2, DeletedAt: created.Add(time.Hour)}}
+
+	res := callTool(t, st, "mem_history", map[string]any{"id": "gone", "limit": 1})
+	if res.IsError {
+		t.Fatalf("mem_history error: %+v", res.Content)
+	}
+	var revs []core.Revision
+	toolJSON(t, res, &revs)
+	if len(revs) != 1 || revs[0].Revision != 2 {
+		t.Fatalf("mem_history = %+v", revs)
+	}
+
+	res = callTool(t, st, "mem_history", map[string]any{"id": "gone", "revision": 1})
+	if res.IsError {
+		t.Fatalf("mem_history revision error: %+v", res.Content)
+	}
+	var rev core.Revision
+	toolJSON(t, res, &rev)
+	if rev.Revision != 1 || rev.Body != "original" {
+		t.Fatalf("mem_history revision = %+v", rev)
+	}
+
+	res = callTool(t, st, "mem_history", map[string]any{"id": "gone", "revision": 99})
+	if !res.IsError {
+		t.Fatal("missing revision should return an error")
+	}
+	if text := res.Content[0].(*mcp.TextContent).Text; !strings.Contains(text, "not_found") {
+		t.Fatalf("missing revision error = %q", text)
+	}
+
+	res = callTool(t, st, "mem_tombstones", map[string]any{"limit": 5})
+	if res.IsError {
+		t.Fatalf("mem_tombstones error: %+v", res.Content)
+	}
+	var stones []core.Tombstone
+	toolJSON(t, res, &stones)
+	if len(stones) != 1 || stones[0].NoteID != "gone" || stones[0].Revision != 2 {
+		t.Fatalf("mem_tombstones = %+v", stones)
+	}
+
+	// Restore writes through the fake store, which records a new live note.
+	delete(st.notes, "gone")
+	res = callTool(t, st, "mem_restore", map[string]any{"id": "gone", "revision": 1})
+	if res.IsError {
+		t.Fatalf("mem_restore error: %+v", res.Content)
+	}
+	var restored core.Note
+	toolJSON(t, res, &restored)
+	if restored.ID != "gone" || restored.Body != "original" || !restored.Created.Equal(created) {
+		t.Fatalf("restored = %+v", restored)
+	}
+}
+
 // context-control tests.
 type searchContextStore struct {
 	*fakeStore

@@ -33,6 +33,47 @@ func NewEngine(s Store, e Embedder) *Engine {
 	return &Engine{store: s, embedder: e}
 }
 
+// Store exposes the persistence backend for optional capability checks by
+// adapters such as exact history import. Callers should prefer Engine
+// methods; this exists for narrow optional interfaces.
+func (e *Engine) Store() Store { return e.store }
+
+// Reindex rebuilds one note's derived vector without appending a content
+// revision. It is used by exact history imports after the live row has been
+// restored. Embedding failure is non-fatal and leaves the note searchable by
+// keyword with a missing vector, matching normal degraded writes.
+func (e *Engine) Reindex(ctx context.Context, id string) error {
+	if err := validateID(id); err != nil {
+		return err
+	}
+	n, err := e.store.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if n == nil {
+		return nil
+	}
+	model, gen, err := e.embeddingState(ctx)
+	if err != nil {
+		return fmt.Errorf("resolve embedding state: %w", err)
+	}
+	v, err := e.embedder.Embed(ctx, embedText(n.Title, n.Body))
+	if err != nil {
+		log.Printf("core: reindex %q: %v; leaving without vector", id, err)
+		n.Vector = nil
+		n.EmbeddingModel = ""
+		n.EmbeddingGeneration = 0
+	} else {
+		n.Vector = v
+		n.EmbeddingModel = model
+		n.EmbeddingGeneration = gen
+	}
+	n.Links = parseLinks(n.Body, n.Project)
+	n.ContentHash = hashBody(n.Body)
+	n.SkipRevision = true
+	return e.store.Upsert(ctx, *n)
+}
+
 // WithSummarizer attaches an optional Summarizer (a completion client) to
 // the engine, enabling Summarize. It returns the same *Engine for chaining
 // at construction time, e.g. core.NewEngine(st, emb).WithSummarizer(comp).
@@ -55,6 +96,13 @@ type WriteInput struct {
 	Body        string         // markdown
 	Frontmatter map[string]any // optional
 	Tags        []string       // optional
+	// RevisionOp overrides the default create/update revision label. It is
+	// used by Patch and Restore so history shows the operation that occurred.
+	RevisionOp string
+	// Created and Updated preserve source timestamps during portability
+	// imports. Ordinary writes leave them zero and use server time.
+	Created time.Time
+	Updated time.Time
 }
 
 // Write creates or updates a note: parses wikilinks, hashes the body, embeds
@@ -125,14 +173,29 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		EmbeddingModel:      vectorModel,
 		EmbeddingGeneration: vectorGen,
 	}
+	switch {
+	case in.RevisionOp != "":
+		n.RevisionOp = in.RevisionOp
+	case existing == nil:
+		n.RevisionOp = RevisionCreate
+	default:
+		n.RevisionOp = RevisionUpdate
+	}
 	if existing != nil {
 		n.Created = existing.Created
 	} else {
 		n.Created = time.Now().UTC()
 	}
 	// Updated is the list ordering and keyset-pagination key. It must be
-	// refreshed on every write, including metadata-only edits.
+	// refreshed on every write, including metadata-only edits. Imports may
+	// preserve source timestamps explicitly.
 	n.Updated = time.Now().UTC()
+	if !in.Created.IsZero() {
+		n.Created = in.Created.UTC()
+	}
+	if !in.Updated.IsZero() {
+		n.Updated = in.Updated.UTC()
+	}
 	if err := e.store.Upsert(ctx, n); err != nil {
 		return nil, err
 	}
@@ -198,7 +261,7 @@ func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, e
 	}
 	return e.Write(ctx, WriteInput{
 		ID: n.ID, Project: n.Project, Title: n.Title, Body: newBody,
-		Frontmatter: frontmatter, Tags: tags,
+		Frontmatter: frontmatter, Tags: tags, RevisionOp: RevisionPatch,
 	})
 }
 
@@ -214,6 +277,180 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	return e.store.Delete(ctx, id)
+}
+
+// History returns content revisions for id, newest first. limit is bounded
+// by the store; an invalid ID is rejected before reaching storage.
+func (e *Engine) History(ctx context.Context, id string, limit int) ([]Revision, error) {
+	if err := validateID(id); err != nil {
+		return nil, err
+	}
+	store, ok := e.store.(RevisionStore)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > MaxListLimit {
+		limit = MaxListLimit
+	}
+	return store.ListRevisions(ctx, id, limit)
+}
+
+// HistoryPage returns one page of history newest first. before is an
+// exclusive revision upper bound; zero starts at the latest revision.
+func (e *Engine) HistoryPage(ctx context.Context, id string, before int64, limit int) ([]Revision, error) {
+	if err := validateID(id); err != nil {
+		return nil, err
+	}
+	if before < 0 {
+		return nil, invalidf("before revision must not be negative")
+	}
+	store, ok := e.store.(RevisionPager)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > MaxListLimit {
+		limit = MaxListLimit
+	}
+	return store.ListRevisionsBefore(ctx, id, before, limit)
+}
+
+// ExportRevisions returns revisions in ascending order. afterRevision is
+// exclusive; zero starts at the first revision.
+func (e *Engine) ExportRevisions(ctx context.Context, noteID string, afterRevision int64, limit int) ([]Revision, error) {
+	if err := validateID(noteID); err != nil {
+		return nil, err
+	}
+	if afterRevision < 0 {
+		return nil, invalidf("after revision must not be negative")
+	}
+	store, ok := e.store.(RevisionPager)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	if limit <= 0 {
+		limit = MaxListLimit
+	}
+	if limit > MaxListLimit {
+		limit = MaxListLimit
+	}
+	revs, err := store.ListRevisionsAfter(ctx, noteID, afterRevision, limit)
+	if err != nil {
+		return nil, err
+	}
+	return revs, nil
+}
+
+// ExportTombstones returns tombstones in stable note-id order for portable
+// exports.
+func (e *Engine) ExportTombstones(ctx context.Context, after string, limit int) ([]Tombstone, error) {
+	store, ok := e.store.(TombstonePager)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	if limit <= 0 {
+		limit = MaxListLimit
+	}
+	if limit > MaxListLimit {
+		limit = MaxListLimit
+	}
+	return store.ListTombstonesAfter(ctx, after, limit)
+}
+
+// ExportTombstone returns the current tombstone for one note, if any.
+func (e *Engine) ExportTombstone(ctx context.Context, noteID string) (*Tombstone, error) {
+	if err := validateID(noteID); err != nil {
+		return nil, err
+	}
+	store, ok := e.store.(TombstonePager)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	return store.GetTombstone(ctx, noteID)
+}
+
+// Revision returns one content snapshot. revision <= 0 selects the latest
+// snapshot, which also works for a deleted note.
+func (e *Engine) Revision(ctx context.Context, id string, revision int64) (*Revision, error) {
+	if err := validateID(id); err != nil {
+		return nil, err
+	}
+	store, ok := e.store.(RevisionStore)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	return store.GetRevision(ctx, id, revision)
+}
+
+// Tombstones lists deleted notes, most recently deleted first.
+func (e *Engine) Tombstones(ctx context.Context, limit int) ([]Tombstone, error) {
+	store, ok := e.store.(RevisionStore)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > MaxListLimit {
+		limit = MaxListLimit
+	}
+	return store.ListTombstones(ctx, limit)
+}
+
+// Restore recreates a note from a revision (latest when revision <= 0) as a
+// new revision. The original history is never rewritten. The restored note
+// is re-embedded from the revision content; if that fails the note remains
+// keyword-searchable with a missing vector.
+func (e *Engine) Restore(ctx context.Context, id string, revision int64) (*Note, error) {
+	if err := validateID(id); err != nil {
+		return nil, err
+	}
+	if revision < 0 {
+		return nil, invalidf("revision must not be negative")
+	}
+	store, ok := e.store.(RevisionStore)
+	if !ok {
+		return nil, ErrNotConfigured
+	}
+	rev, err := store.GetRevision(ctx, id, revision)
+	if err != nil {
+		return nil, err
+	}
+	if rev == nil {
+		return nil, notFoundf("no revision of note %q found", id)
+	}
+	n, err := e.Write(ctx, WriteInput{
+		ID:          rev.NoteID,
+		Project:     rev.Project,
+		Title:       rev.Title,
+		Body:        rev.Body,
+		Frontmatter: rev.Frontmatter,
+		Tags:        rev.Tags,
+		RevisionOp:  RevisionRestore,
+		Created:     rev.Created,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// PurgeHistory removes revisions recorded before the cutoff while retaining
+// the latest revision of each note and tombstone-referenced revisions.
+func (e *Engine) PurgeHistory(ctx context.Context, before time.Time) (int, error) {
+	if before.IsZero() {
+		return 0, invalidf("purge cutoff is required")
+	}
+	store, ok := e.store.(RevisionStore)
+	if !ok {
+		return 0, ErrNotConfigured
+	}
+	return store.PurgeRevisions(ctx, before)
 }
 
 func (e *Engine) List(ctx context.Context, project string, limit, offset int) ([]Note, error) {
@@ -727,6 +964,9 @@ func (e *Engine) reembedOneTx(ctx context.Context, tx Tx, note Note) error {
 	note.EmbeddingGeneration = e.embedGen
 	note.Links = parseLinks(note.Body, note.Project)
 	note.ContentHash = hashBody(note.Body)
+	// Re-embedding changes only derived index state; it must not append a
+	// content revision.
+	note.SkipRevision = true
 	if tx != nil {
 		return e.store.UpsertTx(ctx, tx, note)
 	}

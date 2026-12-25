@@ -80,9 +80,10 @@ const (
 // ("project/slug"). It rejects path-traversal segments and empty segments.
 var idRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 
-// validateID checks a caller-supplied ID (path segment, wikilink target, or
-// explicit WriteInput.ID). Empty is rejected; callers that treat an ID as
-// optional must check for emptiness first.
+// ValidateID exposes the shared ID validation for packages that must reject
+// malformed identifiers before they reach storage (for example, portable
+// import records). It is the same rule used by every write path.
+func ValidateID(id string) error { return validateID(id) }
 func validateID(id string) error {
 	if strings.TrimSpace(id) == "" {
 		return invalidf("id is required")

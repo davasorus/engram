@@ -60,6 +60,34 @@ func applySchema(t *testing.T, ctx context.Context, dsn string, dims int) {
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding_generation ON notes(embedding_generation)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body))`,
+		// Revision history and tombstones (db/changelog 005). Revisions have
+		// no FK to notes so history outlives deletes. Vectors are excluded
+		// because they are a derived index and are regenerated on restore.
+		`CREATE TABLE IF NOT EXISTS note_revisions (
+  id BIGSERIAL PRIMARY KEY,
+  note_id TEXT NOT NULL,
+  revision BIGINT NOT NULL,
+  op TEXT NOT NULL,
+  project TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  frontmatter JSONB NOT NULL DEFAULT '{}',
+  tags JSONB NOT NULL DEFAULT '[]',
+  links JSONB NOT NULL DEFAULT '[]',
+  content_hash TEXT NOT NULL DEFAULT '',
+  created TIMESTAMPTZ NOT NULL,
+  updated TIMESTAMPTZ NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT uq_note_revisions_note_revision UNIQUE (note_id, revision))`,
+		`CREATE TABLE IF NOT EXISTS note_tombstones (
+  note_id TEXT PRIMARY KEY,
+  project TEXT,
+  title TEXT NOT NULL,
+  revision BIGINT NOT NULL,
+  deleted_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+		`CREATE INDEX IF NOT EXISTS idx_note_revisions_note_revision ON note_revisions(note_id, revision DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_note_revisions_recorded_at ON note_revisions(recorded_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_note_tombstones_deleted_at ON note_tombstones(deleted_at)`,
 	}
 	for _, s := range stmts {
 		if _, err := conn.Exec(ctx, s); err != nil {

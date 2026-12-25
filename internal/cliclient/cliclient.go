@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/portability"
 )
 
 // Client talks to one engram server's REST API.
@@ -298,6 +299,215 @@ func (c *Client) Patch(ctx context.Context, id, oldStr, newStr string) (*core.No
 // Delete calls DELETE /api/notes/{id}.
 func (c *Client) Delete(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/api/notes/"+url.PathEscape(id), nil, nil)
+}
+
+// History calls GET /api/notes/{id}/history.
+func (c *Client) History(ctx context.Context, id string, limit int) ([]core.Revision, error) {
+	path := "/api/notes/" + url.PathEscape(id) + "/history"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []core.Revision
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// Revision calls GET /api/notes/{id}/history/{revision}.
+func (c *Client) Revision(ctx context.Context, id string, revision int64) (*core.Revision, error) {
+	var out core.Revision
+	path := "/api/notes/" + url.PathEscape(id) + "/history/" + strconv.FormatInt(revision, 10)
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Restore calls POST /api/notes/{id}/restore. revision < 0 is rejected;
+// revision == 0 restores the latest revision.
+func (c *Client) Restore(ctx context.Context, id string, revision int64) (*core.Note, error) {
+	if revision < 0 {
+		return nil, fmt.Errorf("revision must not be negative")
+	}
+	payload, err := json.Marshal(map[string]int64{"revision": revision})
+	if err != nil {
+		return nil, err
+	}
+	var out core.Note
+	if err := c.do(ctx, http.MethodPost, "/api/notes/"+url.PathEscape(id)+"/restore", bytes.NewReader(payload), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Tombstones calls GET /api/tombstones.
+func (c *Client) Tombstones(ctx context.Context, limit int) ([]core.Tombstone, error) {
+	path := "/api/tombstones"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []core.Tombstone
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// ExportOptions selects export content. Empty ID exports all matching notes;
+// a non-empty ID exports one note or, when Revision > 0, one historical
+// revision. Project/Tags/Limit apply only to full exports.
+type ExportOptions struct {
+	Format   string
+	ID       string
+	Revision int64
+	Project  string
+	Tags     string
+	Limit    int
+	// IncludeHistory exports revision streams and tombstones in addition
+	// to live notes. Empty means the server default ("notes").
+	IncludeHistory bool
+}
+
+// Export calls GET /api/export and streams JSONL or a markdown bundle to w.
+func (c *Client) Export(ctx context.Context, opts ExportOptions, w io.Writer) error {
+	q := url.Values{}
+	if opts.Format != "" {
+		q.Set("format", opts.Format)
+	}
+	if opts.ID != "" {
+		q.Set("id", opts.ID)
+	}
+	if opts.Revision > 0 {
+		q.Set("revision", strconv.FormatInt(opts.Revision, 10))
+	}
+	if opts.Project != "" {
+		q.Set("project", opts.Project)
+	}
+	if opts.Tags != "" {
+		q.Set("tags", opts.Tags)
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.IncludeHistory {
+		q.Set("include", "history")
+	}
+	path := "/api/export"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("request to %s: %w", c.BaseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes+1))
+		var ae apiError
+		if json.Unmarshal(raw, &ae) == nil && ae.Error != "" {
+			return fmt.Errorf("%s: %s", resp.Status, truncate(ae.Error, maxErrorBytes))
+		}
+		return fmt.Errorf("%s: %s", resp.Status, truncate(strings.TrimSpace(string(raw)), maxErrorBytes))
+	}
+	lw := &limitedWriter{w: w, remaining: maxExportBytes}
+	if _, err := io.Copy(lw, resp.Body); err != nil {
+		return err
+	}
+	return nil
+}
+
+// limitedWriter accepts at most remaining bytes and then returns an error.
+// Export is streamed, so the bound has to be enforced while copying rather
+// than after a potentially oversized file has already been written.
+// maxExportBytes is a variable so tests can exercise the bound with a small
+// payload; production uses portability.MaxExportBytes.
+var maxExportBytes = portability.MaxExportBytes
+
+type limitedWriter struct {
+	w         io.Writer
+	remaining int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		if w.remaining > 0 {
+			n, err := w.w.Write(p[:w.remaining])
+			w.remaining -= n
+			if err != nil {
+				return n, err
+			}
+		}
+		return 0, fmt.Errorf("export exceeds %d bytes", maxExportBytes)
+	}
+	n, err := w.w.Write(p)
+	w.remaining -= n
+	return n, err
+}
+
+// Import sends a JSONL export (or a markdown bundle when format is
+// "markdown") to POST /api/import.
+func (c *Client) Import(ctx context.Context, format, policy string, dryRun bool, body io.Reader) (json.RawMessage, error) {
+	q := url.Values{}
+	if format != "" {
+		q.Set("format", format)
+	}
+	if policy != "" {
+		q.Set("policy", policy)
+	}
+	if dryRun {
+		q.Set("dry_run", "1")
+	}
+	path := "/api/import"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if format == "markdown" {
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req.Header.Set("Content-Type", "application/x-ndjson")
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request to %s: %w", c.BaseURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", maxResponseBytes)
+	}
+	if resp.StatusCode >= 300 {
+		// Import failures (notably policy=fail) return a structured result;
+		// preserve that body for the CLI while still surfacing an error.
+		var ae apiError
+		if json.Unmarshal(raw, &ae) == nil && ae.Error != "" {
+			return raw, fmt.Errorf("%s: %s", resp.Status, truncate(ae.Error, maxErrorBytes))
+		}
+		return raw, fmt.Errorf("%s: %s", resp.Status, truncate(strings.TrimSpace(string(raw)), maxErrorBytes))
+	}
+	return json.RawMessage(raw), nil
+}
+
+// PurgeHistory calls POST /api/revisions/purge.
+func (c *Client) PurgeHistory(ctx context.Context, before time.Time) (int, error) {
+	payload, err := json.Marshal(map[string]string{"before": before.UTC().Format(time.RFC3339)})
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Purged int `json:"purged"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/revisions/purge", bytes.NewReader(payload), &out); err != nil {
+		return 0, err
+	}
+	return out.Purged, nil
 }
 
 // Links calls GET /api/notes/{id}/links (backlinks).
