@@ -71,6 +71,10 @@ func (e *Engine) Reindex(ctx context.Context, id string) error {
 	n.Links = parseLinks(n.Body, n.Project)
 	n.ContentHash = hashBody(n.Body)
 	n.SkipRevision = true
+	if vu, ok := e.store.(VectorUpdater); ok {
+		_, err := vu.UpdateVector(ctx, *n)
+		return err
+	}
 	return e.store.Upsert(ctx, *n)
 }
 
@@ -103,6 +107,10 @@ type WriteInput struct {
 	// imports. Ordinary writes leave them zero and use server time.
 	Created time.Time
 	Updated time.Time
+
+	// expect makes the write conditional on the note being unchanged since
+	// it was read. Only read-modify-write engine operations set it.
+	expect *NoteVersion
 }
 
 // Write creates or updates a note: parses wikilinks, hashes the body, embeds
@@ -172,6 +180,7 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		Vector:              vector,
 		EmbeddingModel:      vectorModel,
 		EmbeddingGeneration: vectorGen,
+		Expect:              in.expect,
 	}
 	switch {
 	case in.RevisionOp != "":
@@ -212,8 +221,22 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 // Patch replaces the first exact occurrence of oldStr with newStr in a note's
 // body, then re-derives links/hash/vector. Errors if oldStr is absent or
 // ambiguous (appears more than once) — mirroring the agent's file-edit
-// semantics so behavior is predictable.
+// semantics so behavior is predictable. If another writer changes the note
+// between the read and the write, the patch is re-applied to the new content,
+// so concurrent patches to different parts of a note all survive.
 func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, error) {
+	for attempt := 1; ; attempt++ {
+		n, err := e.patchOnce(ctx, id, oldStr, newStr)
+		if !IsConflict(err) || attempt >= maxPatchAttempts {
+			return n, err
+		}
+	}
+}
+
+// maxPatchAttempts bounds retries when a note is under heavy contention.
+const maxPatchAttempts = 10
+
+func (e *Engine) patchOnce(ctx context.Context, id, oldStr, newStr string) (*Note, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
@@ -262,6 +285,7 @@ func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, e
 	return e.Write(ctx, WriteInput{
 		ID: n.ID, Project: n.Project, Title: n.Title, Body: newBody,
 		Frontmatter: frontmatter, Tags: tags, RevisionOp: RevisionPatch,
+		expect: &NoteVersion{Updated: n.Updated, ContentHash: n.ContentHash},
 	})
 }
 
@@ -841,6 +865,10 @@ func (e *Engine) reembedAll(ctx context.Context) (int, error) {
 	var n int
 	var afterID string
 
+	if vu, ok := e.store.(VectorUpdater); ok {
+		return e.reembedAllVectors(ctx, vu)
+	}
+
 	// Use an outer transaction so all upserts share a single DB commit,
 	// avoiding per-note transaction overhead. Stores that don't support
 	// transactions (e.g. the in-memory test store) return nil, in which
@@ -882,6 +910,50 @@ func (e *Engine) reembedAll(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// reembedAllVectors commits each vector on its own. Progress therefore
+// survives a timeout or provider failure, and no transaction stays open while
+// the embedding provider is working.
+func (e *Engine) reembedAllVectors(ctx context.Context, vu VectorUpdater) (int, error) {
+	var n int
+	var afterID string
+	for {
+		batch, err := e.store.ListAfter(ctx, afterID, 100)
+		if err != nil {
+			return n, err
+		}
+		if len(batch) == 0 {
+			return n, nil
+		}
+		for _, note := range batch {
+			if err := ctx.Err(); err != nil {
+				return n, err
+			}
+			ok, err := e.reembedVector(ctx, vu, note)
+			if err != nil {
+				return n, err
+			}
+			if ok {
+				n++
+			}
+		}
+		afterID = batch[len(batch)-1].ID
+	}
+}
+
+// reembedVector rebuilds one vector. It reports false when the note was
+// edited or deleted while the provider was working; an edit embeds itself.
+func (e *Engine) reembedVector(ctx context.Context, vu VectorUpdater, note Note) (bool, error) {
+	v, err := e.embedder.Embed(ctx, embedText(note.Title, note.Body))
+	if err != nil {
+		return false, fmt.Errorf("reembed %q: %w", note.ID, err)
+	}
+	note.Vector = v
+	note.EmbeddingModel = e.embedModel
+	note.EmbeddingGeneration = e.embedGen
+	note.Links = parseLinks(note.Body, note.Project)
+	return vu.UpdateVector(ctx, note)
 }
 
 func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
@@ -927,7 +999,14 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 				mu.Unlock()
 				return
 			}
-			if err := e.reembedOne(ctx, note); err != nil {
+			updated := true
+			var err error
+			if vu, ok := e.store.(VectorUpdater); ok {
+				updated, err = e.reembedVector(ctx, vu, note)
+			} else {
+				err = e.reembedOne(ctx, note)
+			}
+			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -935,9 +1014,11 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 				mu.Unlock()
 				return
 			}
-			mu.Lock()
-			n++
-			mu.Unlock()
+			if updated {
+				mu.Lock()
+				n++
+				mu.Unlock()
+			}
 		}(*note)
 	}
 	wg.Wait()

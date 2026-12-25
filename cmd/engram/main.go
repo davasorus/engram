@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -211,6 +212,9 @@ func newEngine(st core.Store, cfg *config.Config) *core.Engine {
 	return eng
 }
 
+// bulkRequestTimeout bounds whole-vault operations: re-embed, import, export.
+const bulkRequestTimeout = 30 * time.Minute
+
 // buildHandler mounts MCP, REST and the web UI on one mux.
 func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, error) {
 	webUI, err := web.New(eng)
@@ -230,7 +234,13 @@ func buildHandler(eng *core.Engine, mcpAdapter *emcp.Adapter) (http.Handler, err
 	root.Handle("/mcp/", mcpAdapter.HTTPHandler())
 	// Bound request handling/writes on ordinary request/response routes.
 	// MCP is excluded because its SSE streams are intentionally long-lived.
-	root.Handle("/api/", http.TimeoutHandler(rest.New(eng).Routes(), 60*time.Second, `{"error":"request timeout"}`))
+	api := rest.New(eng).Routes()
+	root.Handle("/api/", http.TimeoutHandler(api, 60*time.Second, `{"error":"request timeout"}`))
+	// These operations scale with the size of the vault and call the
+	// embedding provider once per note, so 60 seconds cannot complete them.
+	for _, route := range []string{"/api/reembed", "/api/import", "/api/export"} {
+		root.Handle(route, http.TimeoutHandler(api, bulkRequestTimeout, `{"error":"request timeout"}`))
+	}
 	root.Handle("/", http.TimeoutHandler(webUI.Routes(), 60*time.Second, "request timeout"))
 	return securityHeaders(csrf.Handler(root)), nil
 }
@@ -331,12 +341,20 @@ func sanitizeLog(s string) string {
 	}, s)
 }
 
+// dsnPasswordRe matches password=... in keyword/value and query form,
+// including libpq single-quoted values with backslash escapes.
+var dsnPasswordRe = regexp.MustCompile(`(?i)(\b(?:ssl)?password\s*=\s*)(?:'(?:[^'\\]|\\.)*'|[^\s&]*)`)
+
 // redactDSN hides the password in a postgres URL for logging.
 // word REDACTED rather than a symbol like "****" — url.UserPassword followed
 // by .String() percent-encodes reserved userinfo characters (including '*'),
 // so a symbol placeholder came out as "%2A%2A%2A%2A" in the log instead of
 // "****". A plain word has no characters requiring escaping.
+//
+// pgx also accepts keyword/value strings ("host=db password=x") and a
+// password query parameter; both must be redacted too.
 func redactDSN(dsn string) string {
+	dsn = dsnPasswordRe.ReplaceAllString(dsn, "${1}REDACTED")
 	u, err := url.Parse(dsn)
 	if err != nil || u.User == nil {
 		return dsn
