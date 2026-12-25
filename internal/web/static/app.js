@@ -49,6 +49,39 @@ function deleteNote(id) {
   }).catch(function () { alert("delete failed"); });
 }
 
+// --- restore revision --------------------------------------------------------
+// Delegated so history rows can be rendered without inline script (CSP blocks
+// inline handlers). IDs are URI-encoded as a single path segment, matching
+// the REST /api/notes/{id}/restore contract for project-scoped IDs.
+document.addEventListener("click", function (e) {
+  var btn = e.target.closest ? e.target.closest(".restorebtn") : null;
+  if (!btn) return;
+  var id = btn.getAttribute("data-note-id");
+  var revision = Number(btn.getAttribute("data-revision"));
+  if (!id || !Number.isInteger(revision) || revision <= 0) return;
+  if (!confirm("Restore revision " + revision + "? This creates a new revision.")) return;
+  btn.disabled = true;
+  var oldText = btn.textContent;
+  btn.textContent = "restoring…";
+  fetch("/api/notes/" + encodeURIComponent(id) + "/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ revision: revision })
+  }).then(function (r) {
+    if (!r.ok) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        throw new Error(body.error || ("restore failed (" + r.status + ")"));
+      });
+    }
+    return r.json();
+  }).then(function (n) {
+    location.href = "/note/" + encodeURIComponent(n.id || id);
+  }).catch(function (err) {
+    alert(err.message || "restore failed");
+    btn.disabled = false;
+    btn.textContent = oldText;
+  });
+});
 // --- Alpine component: wikilink autocomplete --------------------------------
 // Registered via the alpine:init event so the component is guaranteed to be
 // defined before Alpine scans the DOM for x-data — otherwise a load-order race

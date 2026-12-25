@@ -22,7 +22,7 @@ a:hover { text-decoration: underline; }
   flex: 1; background: var(--bg); border: 1px solid var(--line); color: var(--ink);
   padding: 6px 10px; border-radius: 6px;
 }
-.searchform select, .searchform button, .newbtn, .editbtn, .ed-actions button {
+.searchform select, .searchform button, .newbtn, .editbtn, .historybtn, .restorebtn, .ed-actions button {
   background: var(--bg); border: 1px solid var(--line); color: var(--ink);
   padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 13px;
 }
@@ -213,3 +213,17 @@ h1 { font-size: 24px; margin: 0 0 16px; }
 }
 .project-badge-sm { padding: 1px 6px; font-size: 10px; }
 .note-head-right { display: flex; align-items: center; gap: 10px; }
+.history-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.history-head h1 { margin: 0; }
+.revision-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.revision-table th, .revision-table td { border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: middle; }
+.revision-table th { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.revision-table tbody tr:hover { background: var(--panel); }
+.rev-num { font-family: var(--mono); color: var(--accent); }
+.rev-hash { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.rev-op { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.rev-op-create { color: var(--green); }
+.rev-op-delete { color: var(--red); }
+.rev-op-restore { color: var(--amber); }
+.restorebtn { color: var(--amber); border-color: var(--amber); padding: 3px 8px; font-size: 12px; }
+.restorebtn:disabled { opacity: .6; cursor: wait; }

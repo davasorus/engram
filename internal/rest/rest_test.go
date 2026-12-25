@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/portability"
 	"github.com/davasorus/engram/internal/rest"
 )
 
@@ -88,7 +89,7 @@ func (m *memStore) List(_ context.Context, project string, limit, offset int) ([
 	return out, nil
 }
 func (m *memStore) ListFiltered(_ context.Context, q core.ListQuery) ([]core.Note, error) {
-	if m.fail["List"] {
+	if m.fail["List"] || m.fail["ListFiltered"] {
 		return nil, fmt.Errorf("store error: List")
 	}
 	var out []core.Note
@@ -275,6 +276,138 @@ func (m *memStore) Backlinks(_ context.Context, idOrTitle string, _ string) ([]c
 	return out, nil
 }
 func (m *memStore) Close() error { return nil }
+
+// revisions implements the optional history capability so REST history and
+// restore behavior can be exercised without a database.
+type revisionStore struct {
+	*memStore
+	revisions []core.Revision
+	stones    []core.Tombstone
+	fail      map[string]bool
+}
+
+func newRevisionStore() *revisionStore { return &revisionStore{memStore: newMem()} }
+
+func (s *revisionStore) historyFail(op string) error {
+	if s.fail != nil && s.fail[op] {
+		return fmt.Errorf("store error: %s", op)
+	}
+	return nil
+}
+
+func (s *revisionStore) ListRevisions(_ context.Context, noteID string, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisions"); err != nil {
+		return nil, err
+	}
+	out := make([]core.Revision, 0, len(s.revisions))
+	for _, r := range s.revisions {
+		if r.NoteID == noteID {
+			out = append(out, r)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionStore) GetRevision(_ context.Context, noteID string, revision int64) (*core.Revision, error) {
+	if err := s.historyFail("GetRevision"); err != nil {
+		return nil, err
+	}
+	for i := range s.revisions {
+		if s.revisions[i].NoteID == noteID && (revision <= 0 || s.revisions[i].Revision == revision) {
+			r := s.revisions[i]
+			return &r, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *revisionStore) ListTombstones(_ context.Context, limit int) ([]core.Tombstone, error) {
+	if err := s.historyFail("ListTombstones"); err != nil {
+		return nil, err
+	}
+	out := s.stones
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionStore) ListRevisionsBefore(_ context.Context, noteID string, before int64, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisionsBefore"); err != nil {
+		return nil, err
+	}
+	out := make([]core.Revision, 0, len(s.revisions))
+	for _, r := range s.revisions {
+		if r.NoteID == noteID && (before <= 0 || r.Revision < before) {
+			out = append(out, r)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionStore) ListRevisionsAfter(_ context.Context, noteID string, after int64, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisionsAfter"); err != nil {
+		return nil, err
+	}
+	out := make([]core.Revision, 0, len(s.revisions))
+	for i := len(s.revisions) - 1; i >= 0; i-- {
+		r := s.revisions[i]
+		if r.NoteID == noteID && r.Revision > after {
+			out = append(out, r)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionStore) ListTombstonesAfter(_ context.Context, after string, limit int) ([]core.Tombstone, error) {
+	if err := s.historyFail("ListTombstonesAfter"); err != nil {
+		return nil, err
+	}
+	out := make([]core.Tombstone, 0, len(s.stones))
+	for _, stone := range s.stones {
+		if stone.NoteID > after {
+			out = append(out, stone)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NoteID < out[j].NoteID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *revisionStore) GetTombstone(_ context.Context, noteID string) (*core.Tombstone, error) {
+	if err := s.historyFail("GetTombstone"); err != nil {
+		return nil, err
+	}
+	for _, stone := range s.stones {
+		if stone.NoteID == noteID {
+			cp := stone
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *revisionStore) PurgeRevisions(context.Context, time.Time) (int, error) {
+	if err := s.historyFail("PurgeRevisions"); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func newAPIWithStore(st core.Store) http.Handler {
+	return rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
+}
 
 type fakeEmbedder struct{}
 
@@ -1748,5 +1881,331 @@ func TestSearchForwardsStructuredFilters(t *testing.T) {
 	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/search?q=alpha&created_after=yesterday", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid filter status = %d, want 400", rec.Code)
+	}
+}
+
+// --- revision history and portability endpoints ----------------------------
+
+func TestHistoryRevisionAndTombstones(t *testing.T) {
+	st := newRevisionStore()
+	st.revisions = []core.Revision{
+		{NoteID: "n1", Revision: 2, Op: core.RevisionUpdate, Title: "v2", Body: "two"},
+		{NoteID: "n1", Revision: 1, Op: core.RevisionCreate, Title: "v1", Body: "one"},
+	}
+	st.stones = []core.Tombstone{{NoteID: "gone", Title: "Gone", Revision: 3, DeletedAt: time.Unix(1, 0).UTC()}}
+	api := newAPIWithStore(st)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/n1/history?limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var revs []core.Revision
+	if err := json.Unmarshal(rec.Body.Bytes(), &revs); err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 1 || revs[0].Revision != 2 {
+		t.Fatalf("history = %+v", revs)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/n1/history/1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revision status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var rev core.Revision
+	if err := json.Unmarshal(rec.Body.Bytes(), &rev); err != nil {
+		t.Fatal(err)
+	}
+	if rev.Revision != 1 || rev.Body != "one" {
+		t.Fatalf("revision = %+v", rev)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/n1/history/nope", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad revision status = %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/tombstones", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tombstones status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var stones []core.Tombstone
+	if err := json.Unmarshal(rec.Body.Bytes(), &stones); err != nil {
+		t.Fatal(err)
+	}
+	if len(stones) != 1 || stones[0].NoteID != "gone" {
+		t.Fatalf("tombstones = %+v", stones)
+	}
+}
+
+func TestRestore(t *testing.T) {
+	st := newRevisionStore()
+	created := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	st.revisions = []core.Revision{{
+		NoteID: "n1", Revision: 1, Op: core.RevisionDelete,
+		Project: "p", Title: "Recovered", Body: "body",
+		Frontmatter: map[string]any{"type": "decision"}, Tags: []string{"t"},
+		Created: created, Updated: created,
+	}}
+	api := newAPIWithStore(st)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/notes/n1/restore", strings.NewReader(`{"revision":1}`))
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var n core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &n); err != nil {
+		t.Fatal(err)
+	}
+	if n.ID != "n1" || n.Title != "Recovered" || n.Body != "body" || n.Project != "p" {
+		t.Fatalf("restored = %+v", n)
+	}
+	if !n.Created.Equal(created) {
+		t.Fatalf("created = %s, want %s", n.Created, created)
+	}
+
+	// Empty body restores the latest revision.
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("POST", "/api/notes/n1/restore", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty restore status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	for _, body := range []string{`{`, `{"unknown":1}`, `{"revision":1} {"revision":2}`} {
+		rec = httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("POST", "/api/notes/n1/restore", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("restore body %q status = %d, want 400: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A store without the optional history capability returns 501.
+	rec = httptest.NewRecorder()
+	newAPI().ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/n1/history", nil))
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("unconfigured history status = %d", rec.Code)
+	}
+}
+
+func TestExportWalksAllPages(t *testing.T) {
+	st := newMem()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 501; i++ {
+		id := fmt.Sprintf("note-%03d", i)
+		st.notes[id] = core.Note{
+			ID: id, Title: id, Body: "body",
+			Created: base, Updated: base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	api := newAPIWithStore(st)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/export", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export status = %d: %s", rec.Code, rec.Body.String())
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	if len(lines) != 501 {
+		t.Fatalf("exported %d records, want 501", len(lines))
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/export?limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("limited export status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n"); len(lines) != 2 {
+		t.Fatalf("limited export returned %d records, want 2", len(lines))
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/export?format=markdown", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("markdown export status = %d", rec.Code)
+	}
+	var bundle struct {
+		Manifest []map[string]any  `json:"manifest"`
+		Files    map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
+		t.Fatalf("markdown export JSON: %v", err)
+	}
+	if len(bundle.Manifest) != 501 || len(bundle.Files) != 501 {
+		t.Fatalf("markdown manifest=%d files=%d, want 501 each", len(bundle.Manifest), len(bundle.Files))
+	}
+}
+
+func TestExportIncludeHistory(t *testing.T) {
+	st := newRevisionStore()
+	base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	st.notes["p/live"] = core.Note{
+		ID: "p/live", Project: "p", Title: "Live", Body: "latest",
+		Created: base, Updated: base.Add(time.Hour),
+	}
+	st.revisions = []core.Revision{
+		{
+			NoteID: "p/live", Revision: 2, Op: core.RevisionUpdate, Project: "p",
+			Title: "Live", Body: "latest", Created: base, Updated: base.Add(time.Hour),
+			RecordedAt: base.Add(time.Hour),
+		},
+		{
+			NoteID: "p/live", Revision: 1, Op: core.RevisionCreate, Project: "p",
+			Title: "Live", Body: "first", Created: base, Updated: base,
+			RecordedAt: base,
+		},
+		{
+			NoteID: "gone", Revision: 2, Op: core.RevisionDelete, Project: "p",
+			Title: "Gone", Body: "recover me", Created: base, Updated: base.Add(2 * time.Hour),
+			RecordedAt: base.Add(2 * time.Hour),
+		},
+		{
+			NoteID: "gone", Revision: 1, Op: core.RevisionCreate, Project: "p",
+			Title: "Gone", Body: "recover me", Created: base, Updated: base,
+			RecordedAt: base,
+		},
+	}
+	st.stones = []core.Tombstone{{
+		NoteID: "gone", Project: "p", Title: "Gone", Revision: 2,
+		DeletedAt: base.Add(2 * time.Hour),
+	}}
+	api := newAPIWithStore(st)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/export?include=history", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export status = %d: %s", rec.Code, rec.Body.String())
+	}
+	records, err := portability.ReadJSONL(strings.NewReader(rec.Body.String()))
+	if err != nil {
+		t.Fatalf("read export: %v\n%s", err, rec.Body.String())
+	}
+	var live, gone, stones int
+	var goneRevisions []int64
+	for _, r := range records {
+		switch r.ID {
+		case "p/live":
+			live++
+			if r.Kind != portability.KindRevision || r.Revision == 0 {
+				t.Errorf("live record = %+v, want revisions only", r)
+			}
+		case "gone":
+			if r.Kind == portability.KindTombstone {
+				stones++
+				if r.DeletedAt == nil || !r.DeletedAt.Equal(base.Add(2*time.Hour)) {
+					t.Errorf("tombstone = %+v", r)
+				}
+			} else {
+				gone++
+				goneRevisions = append(goneRevisions, r.Revision)
+			}
+		}
+	}
+	if live != 2 || gone != 2 || stones != 1 {
+		t.Fatalf("live=%d gone=%d tombstones=%d records=%+v", live, gone, stones, records)
+	}
+	// Tombstones must be accompanied by their complete recoverable history,
+	// not just the delete revision.
+	if len(goneRevisions) != 2 || goneRevisions[0] != 1 || goneRevisions[1] != 2 {
+		t.Fatalf("deleted revisions = %v, want [1 2]", goneRevisions)
+	}
+
+	// include=history is meaningful for a deleted note addressed by id too.
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/export?id=gone&include=history", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("single deleted history status = %d: %s", rec.Code, rec.Body.String())
+	}
+	one, err := portability.ReadJSONL(strings.NewReader(rec.Body.String()))
+	if err != nil {
+		t.Fatalf("read single history: %v", err)
+	}
+	if len(one) != 3 || one[2].Kind != portability.KindTombstone {
+		t.Fatalf("single deleted history = %+v", one)
+	}
+
+	for _, path := range []string{
+		"/api/export?include=bogus",
+		"/api/export?revision=abc",
+		"/api/export?revision=1",
+		"/api/export?id=p%2Flive&revision=-1",
+		"/api/export?id=p%2Flive&project=p",
+	} {
+		rec = httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestHistoryPaginationAndValidation(t *testing.T) {
+	st := newRevisionStore()
+	st.revisions = []core.Revision{
+		{NoteID: "n1", Revision: 3, Op: core.RevisionPatch, Title: "v3", Body: "three"},
+		{NoteID: "n1", Revision: 2, Op: core.RevisionUpdate, Title: "v2", Body: "two"},
+		{NoteID: "n1", Revision: 1, Op: core.RevisionCreate, Title: "v1", Body: "one"},
+	}
+	api := newAPIWithStore(st)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/n1/history?before=3&limit=2", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history page status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var revs []core.Revision
+	if err := json.Unmarshal(rec.Body.Bytes(), &revs); err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 2 || revs[0].Revision != 2 || revs[1].Revision != 1 {
+		t.Fatalf("history page = %+v", revs)
+	}
+
+	for _, path := range []string{
+		"/api/notes/n1/history?limit=-1",
+		"/api/notes/n1/history?limit=nope",
+		"/api/notes/n1/history?before=-1",
+		"/api/notes/n1/history?before=nope",
+	} {
+		rec = httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestImportJSONL(t *testing.T) {
+	api := newAPI()
+	body := `{"version":1,"id":"alpha","title":"Alpha","body":"hello","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}` + "\n"
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("POST", "/api/import", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var result map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["imported"] != float64(1) {
+		t.Fatalf("import result = %v", result)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/alpha", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("imported note status = %d", rec.Code)
+	}
+
+	for _, path := range []string{"/api/import?format=xml", "/api/import?policy=bogus"} {
+		rec = httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s status = %d, want 400", path, rec.Code)
+		}
 	}
 }

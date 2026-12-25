@@ -19,21 +19,27 @@ import (
 // startup, so "engram search foo" and "engram -addr :9000" both work: a
 // bare flag never collides with a subcommand name.
 var cliCommands = map[string]func(ctx context.Context, out io.Writer, args []string) int{
-	"health":  cliHealth,
-	"search":  cliSearch,
-	"list":    cliList,
-	"get":     cliGet,
-	"write":   cliWrite,
-	"patch":   cliPatch,
-	"delete":  cliDelete,
-	"links":   cliLinks,
-	"suggest": cliSuggest,
-	"summary": cliSummary,
-	"reembed": cliReembed,
-	"stats":   cliStats,
-	"help":    cliHelp,
-	"--help":  cliHelp,
-	"-h":      cliHelp,
+	"health":        cliHealth,
+	"search":        cliSearch,
+	"list":          cliList,
+	"get":           cliGet,
+	"write":         cliWrite,
+	"patch":         cliPatch,
+	"delete":        cliDelete,
+	"history":       cliHistory,
+	"restore":       cliRestore,
+	"links":         cliLinks,
+	"suggest":       cliSuggest,
+	"summary":       cliSummary,
+	"reembed":       cliReembed,
+	"export":        cliExport,
+	"import":        cliImport,
+	"tombstones":    cliTombstones,
+	"purge-history": cliPurgeHistory,
+	"stats":         cliStats,
+	"help":          cliHelp,
+	"--help":        cliHelp,
+	"-h":            cliHelp,
 }
 
 // isCLICommand reports whether name is one of the recognized subcommands.
@@ -371,6 +377,189 @@ func cliDelete(ctx context.Context, out io.Writer, args []string) int {
 	return 0
 }
 
+func cliHistory(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	limit := fs.Int("limit", 50, "max revisions to return")
+	revision := fs.Int64("revision", 0, "show one revision instead of the history list")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		_, _ = fmt.Fprintln(out, "usage: engram history [-limit N] [-revision N] <id>")
+		return 2
+	}
+	if *revision < 0 {
+		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+	}
+	c := cliclient.New(server())
+	if *revision > 0 {
+		rev, err := c.Revision(ctx, fs.Arg(0), *revision)
+		if err != nil {
+			return cliFail(out, err)
+		}
+		return cliPrintJSON(out, rev)
+	}
+	revs, err := c.History(ctx, fs.Arg(0), *limit)
+	if err != nil {
+		return cliFail(out, err)
+	}
+	return cliPrintJSON(out, revs)
+}
+
+func cliRestore(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	revision := fs.Int64("revision", 0, "revision to restore (0 = latest)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		_, _ = fmt.Fprintln(out, "usage: engram restore [-revision N] <id>")
+		return 2
+	}
+	if *revision < 0 {
+		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+	}
+	n, err := cliclient.New(server()).Restore(ctx, fs.Arg(0), *revision)
+	if err != nil {
+		return cliFail(out, err)
+	}
+	return cliPrintJSON(out, n)
+}
+
+func cliExport(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	format := fs.String("format", "jsonl", "export format: jsonl | markdown")
+	id := fs.String("id", "", "export one note id (default: all matching notes)")
+	revision := fs.Int64("revision", 0, "with -id, export this historical revision")
+	project := fs.String("project", "", "restrict full export to this project")
+	tags := fs.String("tags", "", "restrict full export to these comma-separated tags")
+	limit := fs.Int("limit", 0, "maximum notes for a full export (0 = all)")
+	includeHistory := fs.Bool("include-history", false, "include all revision history and tombstones")
+	output := fs.String("output", "", "write to this file instead of stdout")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *format != "jsonl" && *format != "markdown" {
+		return cliFail(out, fmt.Errorf("-format must be jsonl or markdown"))
+	}
+	if *revision < 0 {
+		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+	}
+	if *limit < 0 {
+		return cliFail(out, fmt.Errorf("-limit must not be negative"))
+	}
+	w := out
+	var f *os.File
+	if *output != "" {
+		var err error
+		f, err = os.Create(*output)
+		if err != nil {
+			return cliFail(out, err)
+		}
+		defer func() { _ = f.Close() }()
+		w = f
+	}
+	c := cliclient.New(server())
+	if *id != "" {
+		if *project != "" || *tags != "" || *limit != 0 {
+			return cliFail(out, fmt.Errorf("-project, -tags, and -limit cannot be combined with -id"))
+		}
+		if *revision < 0 {
+			return cliFail(out, fmt.Errorf("-revision must not be negative"))
+		}
+		if err := c.Export(ctx, cliclient.ExportOptions{
+			Format: *format, ID: *id, Revision: *revision,
+			IncludeHistory: *includeHistory,
+		}, w); err != nil {
+			return cliFail(out, err)
+		}
+		return 0
+	}
+	if *revision != 0 {
+		return cliFail(out, fmt.Errorf("-revision requires -id"))
+	}
+	if err := c.Export(ctx, cliclient.ExportOptions{
+		Format: *format, Project: *project, Tags: *tags, Limit: *limit,
+		IncludeHistory: *includeHistory,
+	}, w); err != nil {
+		return cliFail(out, err)
+	}
+	return 0
+}
+
+func cliImport(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	format := fs.String("format", "jsonl", "import format: jsonl | markdown")
+	policy := fs.String("policy", "skip", "on existing ids: skip | overwrite | fail")
+	dryRun := fs.Bool("dry-run", false, "validate and report without writing")
+	file := fs.String("file", "", "read export from this file (- for stdin)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *format != "jsonl" && *format != "markdown" {
+		return cliFail(out, fmt.Errorf("-format must be jsonl or markdown"))
+	}
+	var r io.Reader
+	switch *file {
+	case "":
+		_, _ = fmt.Fprintln(out, "usage: engram import -file F|- [-format jsonl|markdown] [-policy skip|overwrite|fail] [-dry-run]")
+		return 2
+	case "-":
+		r = os.Stdin
+	default:
+		f, err := os.Open(*file)
+		if err != nil {
+			return cliFail(out, err)
+		}
+		defer func() { _ = f.Close() }()
+		r = f
+	}
+	raw, err := cliclient.New(server()).Import(ctx, *format, *policy, *dryRun, r)
+	if err != nil {
+		return cliFail(out, err)
+	}
+	return cliPrintJSON(out, raw)
+}
+
+func cliTombstones(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("tombstones", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	limit := fs.Int("limit", 100, "max tombstones to return")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *limit < 0 {
+		return cliFail(out, fmt.Errorf("-limit must not be negative"))
+	}
+	stones, err := cliclient.New(server()).Tombstones(ctx, *limit)
+	if err != nil {
+		return cliFail(out, err)
+	}
+	return cliPrintJSON(out, stones)
+}
+
+func cliPurgeHistory(ctx context.Context, out io.Writer, args []string) int {
+	fs := flag.NewFlagSet("purge-history", flag.ContinueOnError)
+	server := cliServerFlag(fs)
+	beforeRaw := fs.String("before", "", "delete eligible revisions created before this RFC3339 timestamp (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	before, err := time.Parse(time.RFC3339, strings.TrimSpace(*beforeRaw))
+	if err != nil {
+		return cliFail(out, fmt.Errorf("-before must be an RFC3339 timestamp"))
+	}
+	n, err := cliclient.New(server()).PurgeHistory(ctx, before)
+	if err != nil {
+		return cliFail(out, err)
+	}
+	return cliPrintJSON(out, map[string]int{"purged": n})
+}
+
 func cliLinks(ctx context.Context, out io.Writer, args []string) int {
 	fs := flag.NewFlagSet("links", flag.ContinueOnError)
 	server := cliServerFlag(fs)
@@ -472,6 +661,16 @@ ENGRAM_CLI_SERVER):
   write -title T [opts]           create or update a note
   patch -old T [-new T] <id>      replace one exact string in a note's body
   delete <id>                     delete a note
+  history [-revision N] <id>      list revisions, or show one revision
+  restore [-revision N] <id>      restore a note from history
+  tombstones [-limit N]           list deleted-note tombstones
+  export [-format jsonl|markdown] [-id ID] [-revision N]
+         [-project P] [-tags a,b] [-limit N] [-include-history] [-output F]
+                                  export notes, or exact revision history + tombstones
+  import -file F|- [-format jsonl|markdown]
+         [-policy skip|overwrite|fail] [-dry-run]
+                                  import notes or restore portable history
+  purge-history -before T         delete eligible revisions before RFC3339 T
   links <id>                      list backlinks to a note
   suggest [-limit N] <id>         suggest related notes to cross-link
   summary <id>                    summarize a note (needs ENGRAM_COMPLETE_URL)

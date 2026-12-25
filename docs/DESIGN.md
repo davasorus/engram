@@ -86,6 +86,32 @@ A note record:
 Links are first-class. The write path parses links and stores them as
 edges. The store computes backlinks by reverse lookup.
 
+### Revision history and tombstones
+
+Every content mutation also appends an immutable row to `note_revisions`.
+A revision stores a snapshot of the note's searchable/structured state,
+its `operation` (`create`, `update`, `patch`, `delete`, or `restore`), a
+per-note sequence number, timestamps, and a content hash. Reads, searches,
+and re-embedding do not append revisions. `note_revisions` has no foreign
+key to `notes`, so history outlives the live row.
+
+Delete writes a final `delete` revision and a row in `note_tombstones`.
+The note disappears from live queries but remains recoverable. Restore
+appends a new revision rather than rewriting history. A restore of a
+deleted note reads the tombstone revision; a normal restore reads a live
+revision. The same revision-number sequence is shared by the live row and
+its tombstone.
+
+Vectors are derived data and are not stored in revisions. Restore and
+portability import rebuild vectors through the configured embedder. Both
+operations may run without an embedder; the restored note then enters the
+normal missing-vector backfill path.
+
+Retention is explicit. `PurgeRevisions` deletes revisions recorded before
+a cutoff, but always preserves each note's newest revision and the revision
+referenced by its tombstone. Purging is irreversible and does not change
+live note content.
+
 ### Frontmatter precedence
 
 The markdown body remains authoritative. A leading YAML block is parsed into
@@ -162,12 +188,16 @@ resurrect it on the next patch.
 
 - **MCP** (stdio and streamable HTTP): tools `mem_search`, `mem_read`,
   `mem_write`, `mem_patch`, `mem_links`, `mem_list`, `mem_delete`,
-  `mem_suggest_links`, `mem_summarize`, `mem_stats`.
+  `mem_suggest_links`, `mem_summarize`, `mem_stats`, `mem_history`,
+  `mem_restore`, `mem_tombstones`.
 - **REST**: `GET/POST/PATCH/DELETE /api/notes`, `GET /api/search`,
   `GET /api/notes/{id}/links`, `GET /api/notes/{id}/suggestions`,
-  `GET /api/notes/{id}/summary`, `POST /api/reembed`, `GET /api/stats`,
-  `GET /api/health`. Health reports `missing_vectors`; `?probe=1` adds
-  `embedder: "ok"` or `"down"`.
+  `GET /api/notes/{id}/summary`, `GET /api/notes/{id}/history`,
+  `GET /api/notes/{id}/history/{revision}`, `POST /api/notes/{id}/restore`,
+  `GET /api/tombstones`, `POST /api/revisions/purge`,
+  `GET /api/export`, `POST /api/import`, `POST /api/reembed`,
+  `GET /api/stats`, `GET /api/health`. Health reports `missing_vectors`;
+  `?probe=1` adds `embedder: "ok"` or `"down"`.
   `POST /api/notes` accepts `body`, first-class `tags`, and an optional
   `frontmatter` JSON object; responses include merged `frontmatter`,
   `tags`, and any response-only `warnings`.
@@ -186,7 +216,9 @@ resurrect it on the next patch.
   client renders mermaid diagrams and math (KaTeX). The UI favors
   reading, browsing, and search, with a live-preview editor and wikilink
   autocomplete for occasional hand edits. It is a window into the agent's
-  brain, not a full PKM suite.
+  brain, not a full PKM suite. Live notes have a history page that can
+  restore prior revisions. Deleted notes do not yet have a web history
+  page; use REST, MCP, or the CLI with the tombstone's ID.
 
 ## Command-line client
 
@@ -200,7 +232,8 @@ human a terminal-based way to manage, inspect, or debug notes, without
 the web UI or hand-written `curl` calls.
 
 Subcommands: `health`, `search`, `list`, `get`, `write`, `patch`,
-`delete`, `links`, `suggest`, `summary`, `reembed`. Each accepts a
+`delete`, `links`, `suggest`, `summary`, `reembed`, `history`, `restore`,
+`tombstones`, `export`, `import`, `purge-history`. Each accepts a
 `-server` flag (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
 Run `engram help` for the full list with per-command options.
 
@@ -211,6 +244,31 @@ Run `engram help` for the full list with per-command options.
 `-offset` for legacy paging, plus `-cursor` and `-paginate` for keyset
 paging. `-paginate` returns a `{notes,next_cursor}` envelope; `-cursor`
 continues from a prior `next_cursor`.
+
+## Portability
+
+The export format is versioned and line-delimited. The default JSONL
+stream contains one record per live note. Add `include=history` (REST) or
+`engram export -include-history` to include each matching note's revision
+stream, plus tombstones and their recoverable history. A note can be
+exported alone with `id`; `revision` selects one historical snapshot and
+is mutually exclusive with full-export filters.
+
+Import accepts note, revision, and tombstone records. A plain note export
+replays as normal writes and creates a new revision in the destination.
+A history export restores the recorded revision numbers, operations,
+timestamps, and deletion state exactly, one note transaction at a time.
+The importer rejects malformed sequences, duplicate revisions, unknown
+record kinds, and records that mix live-note and history semantics for
+the same note. Existing notes are skipped by default; `overwrite` replaces
+the destination history explicitly.
+
+JSONL excludes vectors. After import the engine embeds the current live
+state without appending a revision. Markdown export is a JSON bundle of a
+manifest and individual `.md` files. Its manifest preserves IDs,
+timestamps, revision metadata, and tombstone metadata. A body that already
+starts with YAML frontmatter is emitted verbatim rather than wrapped
+again. Neither format is encrypted; treat exports as backups.
 
 ## Packaging
 

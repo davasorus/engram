@@ -293,7 +293,7 @@ func TestCLI_HelpAndNoArgs(t *testing.T) {
 }
 
 func TestIsCLICommand(t *testing.T) {
-	for _, name := range []string{"health", "search", "list", "get", "write", "patch", "delete", "links", "suggest", "summary", "reembed", "help"} {
+	for _, name := range []string{"health", "search", "list", "get", "write", "patch", "delete", "links", "suggest", "summary", "reembed", "help", "history", "restore", "tombstones", "export", "import", "purge-history"} {
 		if !isCLICommand(name) {
 			t.Fatalf("expected %q to be recognized as a CLI command", name)
 		}
@@ -302,6 +302,94 @@ func TestIsCLICommand(t *testing.T) {
 		if isCLICommand(name) {
 			t.Fatalf("did not expect %q to be recognized as a CLI command", name)
 		}
+	}
+}
+
+func TestCLI_ExportImportRoundTrip(t *testing.T) {
+	_, sa := newTestServer(t)
+	for _, n := range []struct {
+		id, title, body, tags string
+	}{
+		{"alpha", "Alpha", "first [[beta]]", "x"},
+		{"beta", "Beta", "second", ""},
+	} {
+		bodyPath := filepath.Join(t.TempDir(), n.id+".md")
+		if err := os.WriteFile(bodyPath, []byte(n.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"write", "-id", n.id, "-title", n.title, "-body-file", bodyPath}
+		if n.tags != "" {
+			args = append(args, "-tags", n.tags)
+		}
+		args = append(args, sa...)
+		out, code := runCLIForTest(t, args)
+		if code != 0 {
+			t.Fatalf("write %s: code=%d out=%s", n.id, code, out)
+		}
+	}
+
+	exportPath := filepath.Join(t.TempDir(), "export.jsonl")
+	out, code := runCLIForTest(t, append([]string{"export", "-output", exportPath}, sa...))
+	if code != 0 {
+		t.Fatalf("export: code=%d out=%s", code, out)
+	}
+	raw, err := os.ReadFile(exportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"id":"alpha"`) || !strings.Contains(string(raw), `"id":"beta"`) {
+		t.Fatalf("export missing notes: %s", raw)
+	}
+
+	// Re-importing the same vault with the default skip policy reports both
+	// existing records and leaves them intact.
+	out, code = runCLIForTest(t, append([]string{"import", "-file", exportPath}, sa...))
+	if code != 0 {
+		t.Fatalf("import: code=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, `"skipped": 2`) {
+		t.Fatalf("import output = %s, want two skipped notes", out)
+	}
+
+	out, code = runCLIForTest(t, append([]string{"import", "-file", exportPath, "-dry-run"}, sa...))
+	if code != 0 || !strings.Contains(out, `"dry_run": true`) {
+		t.Fatalf("dry-run import: code=%d out=%s", code, out)
+	}
+}
+
+func TestCLI_HistoryRestoreTombstonesAndPurge(t *testing.T) {
+	_, sa := newTestServer(t)
+	for _, args := range [][]string{
+		{"history", "-revision", "-1", "n1"},
+		{"restore", "-revision", "-1", "n1"},
+		{"tombstones", "-limit", "-1"},
+		{"export", "-revision", "-1"},
+		{"export", "-limit", "-1"},
+	} {
+		out, code := runCLIForTest(t, append(args, sa...))
+		if code == 0 {
+			t.Errorf("%v should fail, got code=0 out=%s", args, out)
+		}
+	}
+
+	// The CLI test server deliberately has no history capability. These
+	// calls must surface the server's 501 as a clean CLI error.
+	out, code := runCLIForTest(t, append([]string{"history"}, append(sa, "n1")...))
+	if code == 0 || !strings.Contains(out, "not configured") {
+		t.Fatalf("history without capability: code=%d out=%s", code, out)
+	}
+	out, code = runCLIForTest(t, append([]string{"tombstones"}, sa...))
+	if code == 0 || !strings.Contains(out, "not configured") {
+		t.Fatalf("tombstones without capability: code=%d out=%s", code, out)
+	}
+	out, code = runCLIForTest(t, append([]string{"purge-history", "-before", "2026-01-01T00:00:00Z"}, sa...))
+	if code == 0 || !strings.Contains(out, "not configured") {
+		t.Fatalf("purge without capability: code=%d out=%s", code, out)
+	}
+
+	out, code = runCLIForTest(t, []string{"purge-history", "-before", "not-a-time"})
+	if code == 0 || !strings.Contains(out, "RFC3339") {
+		t.Fatalf("bad purge timestamp: code=%d out=%s", code, out)
 	}
 }
 

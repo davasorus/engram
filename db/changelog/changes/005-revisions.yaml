@@ -1,0 +1,189 @@
+# Revision history and tombstones.
+#
+# Every content mutation is captured as an immutable revision in the same
+# transaction as the note write. Re-embedding only changes vector columns and
+# does not create a revision. A delete keeps a final revision plus a tombstone
+# row so the note remains recoverable and can be listed after deletion.
+#
+# Revisions intentionally have no foreign key to notes: history must outlive
+# the note. Embedding vectors are excluded from revisions because they are a
+# derived index and are regenerated on restore/import.
+databaseChangeLog:
+  - changeSet:
+      id: 024-note-revisions
+      author: engram
+      comment: immutable per-note content snapshots
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - tableExists:
+                tableName: note_revisions
+      changes:
+        - createTable:
+            tableName: note_revisions
+            columns:
+              - column:
+                  name: id
+                  type: BIGSERIAL
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: note_id
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: revision
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: op
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: project
+                  type: TEXT
+              - column:
+                  name: title
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: body
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: frontmatter
+                  type: JSONB
+                  defaultValueComputed: "'{}'"
+                  constraints:
+                    nullable: false
+              - column:
+                  name: tags
+                  type: JSONB
+                  defaultValueComputed: "'[]'"
+                  constraints:
+                    nullable: false
+              - column:
+                  name: links
+                  type: JSONB
+                  defaultValueComputed: "'[]'"
+                  constraints:
+                    nullable: false
+              - column:
+                  name: content_hash
+                  type: TEXT
+                  defaultValue: ""
+                  constraints:
+                    nullable: false
+              - column:
+                  name: created
+                  type: TIMESTAMPTZ
+                  constraints:
+                    nullable: false
+              - column:
+                  name: updated
+                  type: TIMESTAMPTZ
+                  constraints:
+                    nullable: false
+              - column:
+                  name: recorded_at
+                  type: TIMESTAMPTZ
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+        - addUniqueConstraint:
+            tableName: note_revisions
+            columnNames: note_id, revision
+            constraintName: uq_note_revisions_note_revision
+      rollback:
+        - dropTable:
+            tableName: note_revisions
+
+  - changeSet:
+      id: 025-note-tombstones
+      author: engram
+      comment: current deleted-note markers with the final revision number
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - tableExists:
+                tableName: note_tombstones
+      changes:
+        - createTable:
+            tableName: note_tombstones
+            columns:
+              - column:
+                  name: note_id
+                  type: TEXT
+                  constraints:
+                    primaryKey: true
+                    nullable: false
+              - column:
+                  name: project
+                  type: TEXT
+              - column:
+                  name: title
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: revision
+                  type: BIGINT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: deleted_at
+                  type: TIMESTAMPTZ
+                  defaultValueComputed: now()
+                  constraints:
+                    nullable: false
+      rollback:
+        - dropTable:
+            tableName: note_tombstones
+
+  - changeSet:
+      id: 026-revision-indexes
+      author: engram
+      comment: bounded history reads and retention purges
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - indexExists:
+                indexName: idx_note_revisions_note_revision
+      changes:
+        - createIndex:
+            tableName: note_revisions
+            indexName: idx_note_revisions_note_revision
+            columns:
+              - column:
+                  name: note_id
+              - column:
+                  name: revision
+                  descending: true
+        - createIndex:
+            tableName: note_revisions
+            indexName: idx_note_revisions_recorded_at
+            columns:
+              - column:
+                  name: recorded_at
+        - createIndex:
+            tableName: note_tombstones
+            indexName: idx_note_tombstones_deleted_at
+            columns:
+              - column:
+                  name: deleted_at
+      rollback:
+        - dropIndex:
+            tableName: note_revisions
+            indexName: idx_note_revisions_note_revision
+        - dropIndex:
+            tableName: note_revisions
+            indexName: idx_note_revisions_recorded_at
+        - dropIndex:
+            tableName: note_tombstones
+            indexName: idx_note_tombstones_deleted_at

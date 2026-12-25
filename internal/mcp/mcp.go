@@ -157,6 +157,19 @@ type deleteIn struct {
 	ID string `json:"id" jsonschema:"note id to delete"`
 }
 
+type historyIn struct {
+	ID       string `json:"id" jsonschema:"note id whose revision history to list"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"max revisions (default 50)"`
+	Revision int64  `json:"revision,omitempty" jsonschema:"when set, return only this revision's full content"`
+}
+type restoreIn struct {
+	ID       string `json:"id" jsonschema:"note id to restore"`
+	Revision int64  `json:"revision,omitempty" jsonschema:"revision to restore; 0 restores the latest"`
+}
+type tombstonesIn struct {
+	Limit int `json:"limit,omitempty" jsonschema:"max tombstones (default 50)"`
+}
+
 type statsIn struct{}
 
 // searchResult mirrors core.SearchHit's JSON shape while allowing mem_search's
@@ -407,6 +420,55 @@ func (a *Adapter) registerTools() {
 				return errResult(err), nil, nil
 			}
 			return jsonResult(st), nil, nil
+		})
+	}
+
+	if a.enabled("mem_history") {
+		mcp.AddTool(a.server, &mcp.Tool{
+			Name:        "mem_history",
+			Description: "List a note's immutable content revisions, newest first. Set revision to retrieve one full historical snapshot. Deleted notes retain their history.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, any, error) {
+			if in.Revision > 0 {
+				rev, err := a.eng.Revision(ctx, in.ID, in.Revision)
+				if err != nil {
+					return errResult(err), nil, nil
+				}
+				if rev == nil {
+					return errResult(fmt.Errorf("%w: revision %d", core.ErrNotFound, in.Revision)), nil, nil
+				}
+				return jsonResult(rev), nil, nil
+			}
+			revs, err := a.eng.History(ctx, in.ID, in.Limit)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			return jsonResult(revs), nil, nil
+		})
+	}
+
+	if a.enabled("mem_restore") {
+		mcp.AddTool(a.server, &mcp.Tool{
+			Name:        "mem_restore",
+			Description: "Restore a note's content from a prior revision (or its latest revision when revision is omitted). Restoration creates a new revision and re-embeds the note.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in restoreIn) (*mcp.CallToolResult, any, error) {
+			n, err := a.eng.Restore(ctx, in.ID, in.Revision)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			return jsonResult(n), nil, nil
+		})
+	}
+
+	if a.enabled("mem_tombstones") {
+		mcp.AddTool(a.server, &mcp.Tool{
+			Name:        "mem_tombstones",
+			Description: "List deleted notes and the final revision that holds their recoverable content, most recently deleted first.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in tombstonesIn) (*mcp.CallToolResult, any, error) {
+			stones, err := a.eng.Tombstones(ctx, in.Limit)
+			if err != nil {
+				return errResult(err), nil, nil
+			}
+			return jsonResult(stones), nil, nil
 		})
 	}
 }

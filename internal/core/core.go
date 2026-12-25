@@ -34,6 +34,50 @@ type Note struct {
 	// content, so they are omitted from normal JSON responses.
 	EmbeddingModel      string `json:"-"`
 	EmbeddingGeneration int64  `json:"-"`
+	// RevisionOp and SkipRevision are internal write-path controls used by
+	// the engine and store. They never appear in API responses.
+	RevisionOp   string `json:"-"`
+	SkipRevision bool   `json:"-"`
+}
+
+// RevisionDelete and RevisionRestore are special operations in a portable
+// history stream. Imports preserve them rather than relabeling them.
+const (
+	RevisionCreate  = "create"
+	RevisionUpdate  = "update"
+	RevisionPatch   = "patch"
+	RevisionDelete  = "delete"
+	RevisionRestore = "restore"
+)
+
+// Revision is one immutable content snapshot of a note. Revisions outlive
+// the note itself so deletes are recoverable. Embeddings are deliberately
+// excluded; restoring or importing regenerates them.
+type Revision struct {
+	ID          int64          `json:"-"`
+	NoteID      string         `json:"note_id"`
+	Revision    int64          `json:"revision"`
+	Op          string         `json:"op"`
+	Project     string         `json:"project,omitempty"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	Links       []string       `json:"links,omitempty"`
+	ContentHash string         `json:"content_hash,omitempty"`
+	Created     time.Time      `json:"created"`
+	Updated     time.Time      `json:"updated"`
+	RecordedAt  time.Time      `json:"recorded_at"`
+}
+
+// Tombstone records the current deleted state of a note. The final content
+// remains in note_revisions and is addressed by Revision.
+type Tombstone struct {
+	NoteID    string    `json:"note_id"`
+	Project   string    `json:"project,omitempty"`
+	Title     string    `json:"title"`
+	Revision  int64     `json:"revision"`
+	DeletedAt time.Time `json:"deleted_at"`
 }
 
 // NoteFilter is the shared structured-filter contract for list, semantic,
@@ -204,6 +248,54 @@ type Store interface {
 
 	// Close releases resources.
 	Close() error
+}
+
+// RevisionStore is the optional history/tombstone capability. Stores that do
+// not retain revision history (for example, small test doubles) omit it; the
+// engine reports history as unavailable rather than failing ordinary writes.
+type RevisionStore interface {
+	// ListRevisions returns a note's content history, newest revision first.
+	// limit is bounded by the implementation.
+	ListRevisions(ctx context.Context, noteID string, limit int) ([]Revision, error)
+
+	// GetRevision returns one revision. A revision number <= 0 selects the
+	// latest revision, including for a deleted note.
+	GetRevision(ctx context.Context, noteID string, revision int64) (*Revision, error)
+
+	// ListTombstones returns deleted notes ordered by most recent deletion.
+	ListTombstones(ctx context.Context, limit int) ([]Tombstone, error)
+
+	// PurgeRevisions deletes history older than before while preserving the
+	// latest revision of every note and revisions referenced by tombstones.
+	// It returns the number of revision rows removed.
+	PurgeRevisions(ctx context.Context, before time.Time) (int, error)
+}
+
+// RevisionPager is an optional extension for paging a long per-note history
+// backwards. It is separate from RevisionStore so existing stores remain
+// compatible.
+type RevisionPager interface {
+	ListRevisionsBefore(ctx context.Context, noteID string, before int64, limit int) ([]Revision, error)
+	// ListRevisionsAfter returns revisions in ascending order, strictly
+	// greater than afterRevision. afterRevision <= 0 starts at the first.
+	ListRevisionsAfter(ctx context.Context, noteID string, afterRevision int64, limit int) ([]Revision, error)
+}
+
+// TombstonePager is an optional extension for reading deleted-note state
+// beyond the bounded "most recent tombstones" list.
+type TombstonePager interface {
+	// ListTombstonesAfter returns tombstones ordered by note ID, strictly
+	// greater than afterNoteID.
+	ListTombstonesAfter(ctx context.Context, afterNoteID string, limit int) ([]Tombstone, error)
+	// GetTombstone returns the current tombstone for one note, if any.
+	GetTombstone(ctx context.Context, noteID string) (*Tombstone, error)
+}
+
+// HistoryImporter is an optional extension for exact portability imports.
+// Ordinary writes append history; this operation atomically replaces one
+// note's complete revision stream and tombstone state.
+type HistoryImporter interface {
+	ReplaceHistory(ctx context.Context, noteID string, revisions []Revision, tombstone *Tombstone) error
 }
 
 // Tx abstracts a database transaction so the store can be used with both

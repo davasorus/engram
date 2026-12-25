@@ -115,6 +115,21 @@ SELECT EXISTS (
 				"(see docs/MIGRATIONS.md) before starting engram", col)
 		}
 	}
+	for _, table := range []string{"note_revisions", "note_tombstones"} {
+		var exists bool
+		if err := p.pool.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM information_schema.tables
+  WHERE table_schema='public' AND table_name=$1
+)`, table).Scan(&exists); err != nil {
+			return fmt.Errorf("schema table check failed: %w", err)
+		}
+		if !exists {
+			return fmt.Errorf("schema out of date: %s is missing — "+
+				"database migrations have not fully applied; run Liquibase "+
+				"(see docs/MIGRATIONS.md) before starting engram", table)
+		}
+	}
 	return nil
 }
 
@@ -182,6 +197,12 @@ func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
 	if n.Updated.IsZero() {
 		n.Updated = now
 	}
+	// Lock the per-note revision stream before touching the notes row. Delete
+	// uses the same order, so a concurrent write and delete cannot deadlock by
+	// each holding one lock while waiting for the other.
+	if err := noteRevisionLock(ctx, tx, n.ID); err != nil {
+		return err
+	}
 	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
 	tags, _ := json.Marshal(orEmptySlice(n.Tags))
 
@@ -221,7 +242,411 @@ ON CONFLICT (id) DO UPDATE SET
 			return err
 		}
 	}
+	if !n.SkipRevision {
+		if err := recordRevision(ctx, tx, n); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM note_tombstones WHERE note_id=$1`, n.ID); err != nil {
+		return err
+	}
 	return nil
+}
+
+// noteRevisionLock serializes revisions for one note. The advisory lock is
+// transaction-scoped, so concurrent writers cannot assign the same revision
+// number or interleave snapshot ordering.
+func noteRevisionLock(ctx context.Context, tx pgx.Tx, noteID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, noteID)
+	return err
+}
+
+// nextRevision returns the next revision number for a note. Callers must hold
+// noteRevisionLock.
+func nextRevision(ctx context.Context, tx pgx.Tx, noteID string) (int64, error) {
+	var revision int64
+	err := tx.QueryRow(ctx, `
+SELECT COALESCE(MAX(revision), 0) + 1 FROM note_revisions WHERE note_id=$1`, noteID).Scan(&revision)
+	return revision, err
+}
+
+// recordRevision snapshots note content into note_revisions. The caller
+// holds noteRevisionLock and uses it to allocate a gapless per-note revision
+// sequence.
+func recordRevision(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	revision, err := nextRevision(ctx, tx, n.ID)
+	if err != nil {
+		return err
+	}
+	op := n.RevisionOp
+	if op == "" {
+		op = core.RevisionUpdate
+		if revision == 1 {
+			op = core.RevisionCreate
+		}
+	}
+	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
+	tags, _ := json.Marshal(orEmptySlice(n.Tags))
+	links, _ := json.Marshal(orEmptySlice(n.Links))
+	_, err = tx.Exec(ctx, `
+INSERT INTO note_revisions
+  (note_id, revision, op, project, title, body, frontmatter, tags, links, content_hash, created, updated)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		n.ID, revision, op, nullText(n.Project), n.Title, n.Body, string(fm), string(tags), string(links),
+		n.ContentHash, n.Created, n.Updated)
+	return err
+}
+
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func (p *Postgres) Delete(ctx context.Context, id string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := noteRevisionLock(ctx, tx, id); err != nil {
+		return err
+	}
+	n, err := scanOneTx(ctx, tx, `SELECT `+noteColumns+` FROM notes WHERE id=$1 FOR UPDATE`, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	n.Links, err = outgoingLinksTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	revision, err := nextRevision(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	n.RevisionOp = core.RevisionDelete
+	fm, _ := json.Marshal(orEmptyMap(n.Frontmatter))
+	tags, _ := json.Marshal(orEmptySlice(n.Tags))
+	links, _ := json.Marshal(orEmptySlice(n.Links))
+	if _, err := tx.Exec(ctx, `
+INSERT INTO note_revisions
+  (note_id, revision, op, project, title, body, frontmatter, tags, links, content_hash, created, updated)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		id, revision, core.RevisionDelete, nullText(n.Project), n.Title, n.Body, string(fm), string(tags), string(links),
+		n.ContentHash, n.Created, n.Updated); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+INSERT INTO note_tombstones (note_id, project, title, revision, deleted_at)
+VALUES ($1,$2,$3,$4,now())
+ON CONFLICT (note_id) DO UPDATE SET
+  project=EXCLUDED.project, title=EXCLUDED.title, revision=EXCLUDED.revision, deleted_at=now()`,
+		id, nullText(n.Project), n.Title, revision); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM notes WHERE id=$1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// revisionColumns is the decode order for revision scanners.
+const revisionColumns = "id,note_id,revision,op,COALESCE(project,''),title,body,frontmatter,tags,links,content_hash,created,updated,recorded_at"
+
+func (p *Postgres) ListRevisions(ctx context.Context, noteID string, limit int) ([]core.Revision, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+SELECT `+revisionColumns+`
+FROM note_revisions
+WHERE note_id=$1
+ORDER BY revision DESC
+LIMIT $2`, noteID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Revision
+	for rows.Next() {
+		rev, err := scanRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rev)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListRevisionsBefore(ctx context.Context, noteID string, before int64, limit int) ([]core.Revision, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if before <= 0 {
+		return p.ListRevisions(ctx, noteID, limit)
+	}
+	rows, err := p.pool.Query(ctx, `
+SELECT `+revisionColumns+`
+FROM note_revisions
+WHERE note_id=$1 AND revision < $2
+ORDER BY revision DESC
+LIMIT $3`, noteID, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Revision
+	for rows.Next() {
+		rev, err := scanRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rev)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListRevisionsAfter(ctx context.Context, noteID string, after int64, limit int) ([]core.Revision, error) {
+	if limit <= 0 {
+		limit = core.MaxListLimit
+	}
+	rows, err := p.pool.Query(ctx, `
+SELECT `+revisionColumns+`
+FROM note_revisions
+WHERE note_id=$1 AND revision > $2
+ORDER BY revision ASC
+LIMIT $3`, noteID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Revision
+	for rows.Next() {
+		rev, err := scanRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *rev)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetRevision(ctx context.Context, noteID string, revision int64) (*core.Revision, error) {
+	var (
+		rev *core.Revision
+		err error
+	)
+	if revision > 0 {
+		rev, err = scanRevision(p.pool.QueryRow(ctx, `
+SELECT `+revisionColumns+`
+FROM note_revisions WHERE note_id=$1 AND revision=$2`, noteID, revision))
+	} else {
+		rev, err = scanRevision(p.pool.QueryRow(ctx, `
+SELECT `+revisionColumns+`
+FROM note_revisions WHERE note_id=$1 ORDER BY revision DESC LIMIT 1`, noteID))
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rev, nil
+}
+
+func scanRevision(row rowScanner) (*core.Revision, error) {
+	var (
+		rev      core.Revision
+		fm, tags []byte
+		links    []byte
+	)
+	if err := row.Scan(&rev.ID, &rev.NoteID, &rev.Revision, &rev.Op, &rev.Project,
+		&rev.Title, &rev.Body, &fm, &tags, &links, &rev.ContentHash,
+		&rev.Created, &rev.Updated, &rev.RecordedAt); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(fm, &rev.Frontmatter); err != nil {
+		return nil, fmt.Errorf("unmarshal revision frontmatter: %w", err)
+	}
+	if err := json.Unmarshal(tags, &rev.Tags); err != nil {
+		return nil, fmt.Errorf("unmarshal revision tags: %w", err)
+	}
+	if err := json.Unmarshal(links, &rev.Links); err != nil {
+		return nil, fmt.Errorf("unmarshal revision links: %w", err)
+	}
+	return &rev, nil
+}
+
+func (p *Postgres) ListTombstones(ctx context.Context, limit int) ([]core.Tombstone, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+SELECT note_id,COALESCE(project,''),title,revision,deleted_at
+FROM note_tombstones
+ORDER BY deleted_at DESC, note_id DESC
+LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Tombstone
+	for rows.Next() {
+		var t core.Tombstone
+		if err := rows.Scan(&t.NoteID, &t.Project, &t.Title, &t.Revision, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListTombstonesAfter(ctx context.Context, afterNoteID string, limit int) ([]core.Tombstone, error) {
+	if limit <= 0 {
+		limit = core.MaxListLimit
+	}
+	rows, err := p.pool.Query(ctx, `
+SELECT note_id,COALESCE(project,''),title,revision,deleted_at
+FROM note_tombstones
+WHERE note_id > $1
+ORDER BY note_id ASC
+LIMIT $2`, afterNoteID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Tombstone
+	for rows.Next() {
+		var t core.Tombstone
+		if err := rows.Scan(&t.NoteID, &t.Project, &t.Title, &t.Revision, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceHistory atomically replaces one note's complete revision stream
+// and tombstone state. It is the exact-import counterpart to ordinary
+// append-only writes. The caller supplies revisions in any order; the store
+// validates identity/order and persists them without re-embedding.
+func (p *Postgres) ReplaceHistory(ctx context.Context, noteID string, revisions []core.Revision, tombstone *core.Tombstone) error {
+	if noteID == "" {
+		return fmt.Errorf("note id is required")
+	}
+	if len(revisions) == 0 {
+		return fmt.Errorf("history for %q has no revisions", noteID)
+	}
+	ordered, err := core.NormalizeRevisionHistory(noteID, revisions, tombstone)
+	if err != nil {
+		return err
+	}
+	last := ordered[len(ordered)-1]
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := noteRevisionLock(ctx, tx, noteID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM note_tombstones WHERE note_id=$1`, noteID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM links WHERE src=$1`, noteID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM notes WHERE id=$1`, noteID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM note_revisions WHERE note_id=$1`, noteID); err != nil {
+		return err
+	}
+	for _, rev := range ordered {
+		fm, _ := json.Marshal(orEmptyMap(rev.Frontmatter))
+		tags, _ := json.Marshal(orEmptySlice(rev.Tags))
+		links, _ := json.Marshal(orEmptySlice(rev.Links))
+		recordedAt := rev.RecordedAt
+		if recordedAt.IsZero() {
+			recordedAt = rev.Updated
+			if recordedAt.IsZero() {
+				recordedAt = time.Now().UTC()
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+INSERT INTO note_revisions
+  (note_id, revision, op, project, title, body, frontmatter, tags, links, content_hash, created, updated, recorded_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			noteID, rev.Revision, rev.Op, nullText(rev.Project), rev.Title, rev.Body,
+			string(fm), string(tags), string(links), rev.ContentHash, rev.Created, rev.Updated, recordedAt); err != nil {
+			return err
+		}
+	}
+	if tombstone != nil {
+		deletedAt := tombstone.DeletedAt
+		if deletedAt.IsZero() {
+			deletedAt = time.Now().UTC()
+		}
+		if _, err := tx.Exec(ctx, `
+INSERT INTO note_tombstones (note_id, project, title, revision, deleted_at)
+VALUES ($1,$2,$3,$4,$5)`, noteID, nullText(tombstone.Project), tombstone.Title, tombstone.Revision, deletedAt); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	// Recreate the live row from the newest revision with no vector. The
+	// engine re-indexes this row after the exact history is in place.
+	n := core.Note{
+		ID: noteID, Project: last.Project, Title: last.Title, Body: last.Body,
+		Frontmatter: last.Frontmatter, Tags: last.Tags, Links: last.Links,
+		ContentHash: last.ContentHash, Created: last.Created, Updated: last.Updated,
+		SkipRevision: true,
+	}
+	if err := p.upsert(ctx, tx, n); err != nil {
+		return err
+	}
+	// upsert also rebuilds the live row's outgoing links from the final
+	// snapshot. The engine re-indexes the vector after the exact history
+	// is in place.
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) GetTombstone(ctx context.Context, noteID string) (*core.Tombstone, error) {
+	var t core.Tombstone
+	err := p.pool.QueryRow(ctx, `
+SELECT note_id,COALESCE(project,''),title,revision,deleted_at
+FROM note_tombstones WHERE note_id=$1`, noteID).Scan(
+		&t.NoteID, &t.Project, &t.Title, &t.Revision, &t.DeletedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (p *Postgres) PurgeRevisions(ctx context.Context, before time.Time) (int, error) {
+	tag, err := p.pool.Exec(ctx, `
+DELETE FROM note_revisions r
+WHERE r.recorded_at < $1
+  AND r.revision < (
+    SELECT MAX(latest.revision) FROM note_revisions latest
+    WHERE latest.note_id = r.note_id
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM note_tombstones t
+    WHERE t.note_id = r.note_id AND t.revision = r.revision
+  )`, before)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
@@ -242,7 +667,18 @@ func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
 const noteColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding::text,''),COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0)"
 
 func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.Note, error) {
-	row := p.pool.QueryRow(ctx, q, args...)
+	return scanOneRow(p.pool.QueryRow(ctx, q, args...))
+}
+
+func scanOneTx(ctx context.Context, tx pgx.Tx, q string, args ...any) (*core.Note, error) {
+	return scanOneRow(tx.QueryRow(ctx, q, args...))
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanOneRow(row rowScanner) (*core.Note, error) {
 	var (
 		n        core.Note
 		fm, tags []byte
@@ -280,7 +716,19 @@ func decodeVector(raw string, n *core.Note) error {
 }
 
 func (p *Postgres) outgoingLinks(ctx context.Context, id string) ([]string, error) {
-	rows, err := p.pool.Query(ctx, `SELECT dst FROM links WHERE src=$1 ORDER BY dst`, id)
+	return outgoingLinksQuery(ctx, p.pool, id)
+}
+
+func outgoingLinksTx(ctx context.Context, tx pgx.Tx, id string) ([]string, error) {
+	return outgoingLinksQuery(ctx, tx, id)
+}
+
+type queryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func outgoingLinksQuery(ctx context.Context, q queryer, id string) ([]string, error) {
+	rows, err := q.Query(ctx, `SELECT dst FROM links WHERE src=$1 ORDER BY dst`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -294,11 +742,6 @@ func (p *Postgres) outgoingLinks(ctx context.Context, id string) ([]string, erro
 		out = append(out, d)
 	}
 	return out, rows.Err()
-}
-
-func (p *Postgres) Delete(ctx context.Context, id string) error {
-	_, err := p.pool.Exec(ctx, `DELETE FROM notes WHERE id=$1`, id)
-	return err
 }
 
 func (p *Postgres) List(ctx context.Context, project string, limit, offset int) ([]core.Note, error) {
