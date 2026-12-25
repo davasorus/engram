@@ -1,6 +1,6 @@
 # engram
 
-![coverage](https://coveralls.io/repos/github/davasorus/engram/badge.svg?branch=live)
+[![Coverage Status](https://coveralls.io/repos/github/davasorus/engram/badge.svg?branch=live)](https://coveralls.io/github/davasorus/engram?branch=live)
 ![ci](https://github.com/davasorus/engram/actions/workflows/ci.yml/badge.svg)
 
 engram is a containerized memory service for an AI agent. It is a brain, not
