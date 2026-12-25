@@ -15,3 +15,4 @@ node_modules/
 # release workflow scratch files; GoReleaser refuses a dirty tree
 /release-plan.json
 /release-notes.md
+/.release-assets/

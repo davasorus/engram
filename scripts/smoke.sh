@@ -39,13 +39,15 @@ w=$("${CURL[@]}" -X POST "$URL/api/notes" -H 'Content-Type: application/json' \
 	-d '{"title":"Smoke Test Note","body":"engram smoke test: pg_dump WAL archiving [[Smoke Link Target]]","tags":["smoke","source:agent"]}')
 check "write note" $?
 id=$(echo "$w" | json "['id']")
-[ "$id" = "smoke-test-note" ]; check "slug id ($id)" $?
+if [ "$id" = "smoke-test-note" ]; then rc=0; else rc=1; fi
+check "slug id ($id)" "$rc"
 
 # 3. Read back
 r=$("${CURL[@]}" "$URL/api/notes/$id")
 check "read note" $?
 title=$(echo "$r" | json "['title']")
-[ "$title" = "Smoke Test Note" ]; check "roundtrip title" $?
+if [ "$title" = "Smoke Test Note" ]; then rc=0; else rc=1; fi
+check "roundtrip title" "$rc"
 
 # 4. Semantic search (falls back to keyword if embedder is down)
 s=$("${CURL[@]}" "$URL/api/search?q=postgres+backup+archiving&limit=3")

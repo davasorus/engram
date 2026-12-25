@@ -18,11 +18,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/davasorus/engram/internal/core"
-	"github.com/davasorus/engram/internal/store"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/store"
 )
 
 // applySchema creates the schema the store expects. Production schema is owned
@@ -35,64 +36,19 @@ func applySchema(t *testing.T, ctx context.Context, dsn string, dims int) {
 	if err != nil {
 		t.Fatalf("schema connect: %v", err)
 	}
-	defer conn.Close(ctx)
-	stmts := []string{
-		`CREATE EXTENSION IF NOT EXISTS vector`,
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS notes (
-  id TEXT PRIMARY KEY, title TEXT NOT NULL,
-  body TEXT NOT NULL, frontmatter JSONB NOT NULL DEFAULT '{}', tags JSONB NOT NULL DEFAULT '[]',
-  content_hash TEXT NOT NULL DEFAULT '', embedding vector(%d),
-  embedding_model TEXT NOT NULL DEFAULT 'unknown',
-  embedding_generation BIGINT NOT NULL DEFAULT 0,
-  created TIMESTAMPTZ NOT NULL DEFAULT now(), updated TIMESTAMPTZ NOT NULL DEFAULT now())`, dims),
-		// project is an additive migration (db/changelog 002) — nullable column.
-		`ALTER TABLE notes ADD COLUMN IF NOT EXISTS project TEXT`,
-		`CREATE TABLE IF NOT EXISTS links (src TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, dst TEXT NOT NULL, PRIMARY KEY (src, dst))`,
-		`CREATE TABLE IF NOT EXISTS embedding_meta (
-  id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id = TRUE),
-  model TEXT NOT NULL DEFAULT '',
-  generation BIGINT NOT NULL DEFAULT 1,
-  updated TIMESTAMPTZ NOT NULL DEFAULT now())`,
-		`INSERT INTO embedding_meta (id, model, generation) VALUES (TRUE, '', 1) ON CONFLICT (id) DO NOTHING`,
-		`CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_embedding_generation ON notes(embedding_generation)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body))`,
-		// Revision history and tombstones (db/changelog 005). Revisions have
-		// no FK to notes so history outlives deletes. Vectors are excluded
-		// because they are a derived index and are regenerated on restore.
-		`CREATE TABLE IF NOT EXISTS note_revisions (
-  id BIGSERIAL PRIMARY KEY,
-  note_id TEXT NOT NULL,
-  revision BIGINT NOT NULL,
-  op TEXT NOT NULL,
-  project TEXT,
-  title TEXT NOT NULL,
-  body TEXT NOT NULL,
-  frontmatter JSONB NOT NULL DEFAULT '{}',
-  tags JSONB NOT NULL DEFAULT '[]',
-  links JSONB NOT NULL DEFAULT '[]',
-  content_hash TEXT NOT NULL DEFAULT '',
-  created TIMESTAMPTZ NOT NULL,
-  updated TIMESTAMPTZ NOT NULL,
-  recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT uq_note_revisions_note_revision UNIQUE (note_id, revision))`,
-		`CREATE TABLE IF NOT EXISTS note_tombstones (
-  note_id TEXT PRIMARY KEY,
-  project TEXT,
-  title TEXT NOT NULL,
-  revision BIGINT NOT NULL,
-  deleted_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
-		`CREATE INDEX IF NOT EXISTS idx_note_revisions_note_revision ON note_revisions(note_id, revision DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_note_revisions_recorded_at ON note_revisions(recorded_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_note_tombstones_deleted_at ON note_tombstones(deleted_at)`,
-	}
-	for _, s := range stmts {
+	defer func() { _ = conn.Close(ctx) }()
+	for _, s := range testSchemaStatements(dims) {
 		if _, err := conn.Exec(ctx, s); err != nil {
 			t.Fatalf("apply schema: %v", err)
 		}
+	}
+}
+
+// mustUpsert fails the test immediately when fixture setup cannot write.
+func mustUpsert(t *testing.T, ctx context.Context, st *store.Postgres, n core.Note) {
+	t.Helper()
+	if err := st.Upsert(ctx, n); err != nil {
+		t.Fatalf("upsert %s: %v", n.ID, err)
 	}
 }
 
@@ -126,7 +82,7 @@ func startPG(t *testing.T) (*store.Postgres, func()) {
 		// connection behind, closing the pool first can block forever waiting
 		// for that connection; terminating the server releases it.
 		_ = ctr.Terminate(ctx)
-		st.Close()
+		_ = st.Close()
 	}
 	return st, cleanup
 }
@@ -272,8 +228,8 @@ func TestPostgresKeywordAndBacklinks(t *testing.T) {
 	defer done()
 	ctx := context.Background()
 
-	st.Upsert(ctx, core.Note{ID: "target", Title: "Target Note", Body: "postgres tuning notes", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "source", Title: "Source", Body: "see [[Target Note]]", Links: []string{"target note"}, Vector: []float32{0, 1, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "target", Title: "Target Note", Body: "postgres tuning notes", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "source", Title: "Source", Body: "see [[Target Note]]", Links: []string{"target note"}, Vector: []float32{0, 1, 0, 0}})
 
 	// keyword FTS
 	kw, err := st.KeywordSearch(ctx, "", "postgres", 5)
@@ -349,7 +305,7 @@ func TestPostgresCountAndList(t *testing.T) {
 	defer done()
 	ctx := context.Background()
 	for _, id := range []string{"n1", "n2", "n3"} {
-		st.Upsert(ctx, core.Note{ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0}})
+		mustUpsert(t, ctx, st, core.Note{ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0}})
 	}
 	if c, _ := st.Count(ctx); c != 3 {
 		t.Fatalf("count: %d", c)
@@ -423,10 +379,10 @@ func TestPostgresStats(t *testing.T) {
 	}
 
 	// Add notes with vectors
-	st.Upsert(ctx, core.Note{ID: "s1", Title: "Stats One", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "s2", Title: "Stats Two", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "s3", Title: "Stats Three", Body: "stats test", Vector: nil}) // no vector
-	st.Upsert(ctx, core.Note{ID: "s4", Title: "Stats Four", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "s1", Title: "Stats One", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "s2", Title: "Stats Two", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "s3", Title: "Stats Three", Body: "stats test", Vector: nil}) // no vector
+	mustUpsert(t, ctx, st, core.Note{ID: "s4", Title: "Stats Four", Body: "stats test", Vector: []float32{1, 0, 0, 0}})
 
 	st2, err = st.Stats(ctx)
 	if err != nil {
@@ -458,10 +414,10 @@ func TestPostgresMissingVectorIDs(t *testing.T) {
 	}
 
 	// Add notes: some with vectors, some without
-	st.Upsert(ctx, core.Note{ID: "mv1", Title: "MV1", Body: "body", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "mv2", Title: "MV2", Body: "body", Vector: nil})
-	st.Upsert(ctx, core.Note{ID: "mv3", Title: "MV3", Body: "body", Vector: nil})
-	st.Upsert(ctx, core.Note{ID: "mv4", Title: "MV4", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "mv1", Title: "MV1", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "mv2", Title: "MV2", Body: "body", Vector: nil})
+	mustUpsert(t, ctx, st, core.Note{ID: "mv3", Title: "MV3", Body: "body", Vector: nil})
+	mustUpsert(t, ctx, st, core.Note{ID: "mv4", Title: "MV4", Body: "body", Vector: []float32{1, 0, 0, 0}})
 
 	ids, err = st.MissingVectorIDs(ctx)
 	if err != nil {
@@ -486,14 +442,14 @@ func TestPostgresCorruptFrontmatter(t *testing.T) {
 	ctx := context.Background()
 
 	// First verify normal insert works
-	st.Upsert(ctx, core.Note{ID: "good-fm", Title: "Good FM", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "good-fm", Title: "Good FM", Body: "body", Vector: []float32{1, 0, 0, 0}})
 	got, err := st.Get(ctx, "good-fm")
 	if err != nil || got == nil {
 		t.Fatalf("good fm: %v", err)
 	}
 
 	// Verify empty frontmatter round-trips correctly
-	st.Upsert(ctx, core.Note{ID: "empty-fm", Title: "Empty FM", Body: "body", Frontmatter: nil, Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "empty-fm", Title: "Empty FM", Body: "body", Frontmatter: nil, Vector: []float32{1, 0, 0, 0}})
 	got, err = st.Get(ctx, "empty-fm")
 	if err != nil || got == nil {
 		t.Fatalf("empty fm: %v", err)
@@ -509,7 +465,7 @@ func TestPostgresCorruptTags(t *testing.T) {
 	ctx := context.Background()
 
 	// Verify empty tags round-trips correctly
-	st.Upsert(ctx, core.Note{ID: "empty-tags", Title: "Empty Tags", Body: "body", Tags: nil, Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "empty-tags", Title: "Empty Tags", Body: "body", Tags: nil, Vector: []float32{1, 0, 0, 0}})
 	got, err := st.Get(ctx, "empty-tags")
 	if err != nil || got == nil {
 		t.Fatalf("empty tags: %v", err)
@@ -519,7 +475,7 @@ func TestPostgresCorruptTags(t *testing.T) {
 	}
 
 	// Verify Upsert preserves non-nil tags
-	st.Upsert(ctx, core.Note{ID: "has-tags", Title: "Has Tags", Body: "body", Tags: []string{"a", "b"}, Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "has-tags", Title: "Has Tags", Body: "body", Tags: []string{"a", "b"}, Vector: []float32{1, 0, 0, 0}})
 	got, err = st.Get(ctx, "has-tags")
 	if err != nil || got == nil {
 		t.Fatalf("has tags: %v", err)
@@ -537,7 +493,7 @@ func TestPostgresListPagination(t *testing.T) {
 	// Insert 5 notes
 	for i := 0; i < 5; i++ {
 		id := fmt.Sprintf("pag-%d", i)
-		st.Upsert(ctx, core.Note{ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0}})
+		mustUpsert(t, ctx, st, core.Note{ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0}})
 	}
 
 	// First page: 2 items
@@ -600,8 +556,8 @@ func TestPostgresReembedAllEdgeCases(t *testing.T) {
 	ctx := context.Background()
 
 	// Verify MissingVectorIDs returns empty when all have vectors
-	st.Upsert(ctx, core.Note{ID: "ra1", Title: "RA1", Body: "body", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "ra2", Title: "RA2", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "ra1", Title: "RA1", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "ra2", Title: "RA2", Body: "body", Vector: []float32{1, 0, 0, 0}})
 
 	ids, err := st.MissingVectorIDs(ctx)
 	if err != nil {
@@ -626,8 +582,8 @@ func TestPostgresKeywordSearchProjectScoping(t *testing.T) {
 	defer done()
 	ctx := context.Background()
 
-	st.Upsert(ctx, core.Note{ID: "kw-eng", Project: "engram", Title: "Keyword Test", Body: "engram keyword search test", Vector: []float32{1, 0, 0, 0}})
-	st.Upsert(ctx, core.Note{ID: "kw-other", Project: "other", Title: "Keyword Test", Body: "other keyword search test", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "kw-eng", Project: "engram", Title: "Keyword Test", Body: "engram keyword search test", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "kw-other", Project: "other", Title: "Keyword Test", Body: "other keyword search test", Vector: []float32{1, 0, 0, 0}})
 
 	// Scoped keyword search
 	kw, err := st.KeywordSearch(ctx, "engram", "keyword", 10)
@@ -698,7 +654,7 @@ func TestPostgresListAfterPagination(t *testing.T) {
 	// Insert notes with predictable IDs (lexicographic order matters).
 	ids := []string{"la-a", "la-b", "la-c", "la-d", "la-e"}
 	for _, id := range ids {
-		st.Upsert(ctx, core.Note{
+		mustUpsert(t, ctx, st, core.Note{
 			ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0},
 		})
 	}
@@ -837,34 +793,34 @@ func TestPostgresStatsCoveredPaths(t *testing.T) {
 	sevenDaysAgo := now.Add(-8 * 24 * time.Hour)
 	recent := now.Add(-2 * 24 * time.Hour)
 
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-old-1", Title: "Old One", Body: "old note",
 		Project: "engram", Vector: []float32{1, 0, 0, 0},
 		Created: sevenDaysAgo, Updated: sevenDaysAgo,
 	})
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-old-2", Title: "Old Two", Body: "also old",
 		Project: "engram", Vector: []float32{1, 0, 0, 0},
 		Created: sevenDaysAgo, Updated: sevenDaysAgo,
 	})
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-recent", Title: "Recent", Body: "recent note",
 		Project: "engram", Vector: []float32{1, 0, 0, 0},
 		Created: recent, Updated: recent,
 	})
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-other", Title: "Other Project", Body: "other",
 		Project: "other", Vector: []float32{1, 0, 0, 0},
 		Created: sevenDaysAgo, Updated: sevenDaysAgo,
 	})
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-no-vec", Title: "No Vector", Body: "no embedding",
 		Project: "", Vector: nil,
 		Created: sevenDaysAgo, Updated: sevenDaysAgo,
 	})
 
 	// Add some links.
-	st.Upsert(ctx, core.Note{
+	mustUpsert(t, ctx, st, core.Note{
 		ID: "stat-link-src", Title: "Link Source", Body: "see [[stat-recent]]",
 		Project: "engram", Links: []string{"stat-recent", "stat-other"},
 		Vector: []float32{1, 0, 0, 0},

@@ -10,11 +10,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/davasorus/engram/internal/core"
-	"github.com/davasorus/engram/internal/store"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/store"
 )
 
 func startRawPG(t *testing.T) (string, func()) {
@@ -55,7 +56,7 @@ func TestPostgresOpenWithPoolAndInvalidDSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWithPool: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	if _, err := store.Open(ctx, "not a valid dsn", 4); err == nil {
 		t.Fatal("expected malformed DSN to be rejected")
@@ -77,7 +78,7 @@ func TestPostgresSchemaValidationFailures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	if _, err := conn.Exec(ctx, `CREATE TABLE notes (id TEXT PRIMARY KEY)`); err != nil {
 		t.Fatalf("create partial notes table: %v", err)
 	}
@@ -97,7 +98,7 @@ func TestPostgresErrorPaths(t *testing.T) {
 	}
 
 	// Closed-pool calls exercise query/exec/begin error returns.
-	st.Close()
+	_ = st.Close()
 	note := core.Note{ID: "x", Title: "X", Body: "body", Vector: []float32{1, 0, 0, 0}}
 	if err := st.Upsert(ctx, note); err == nil {
 		t.Fatal("expected Upsert error on closed pool")
@@ -146,7 +147,7 @@ func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	if err := st.UpsertTx(ctx, nil, core.Note{ID: "nil-tx"}); err == nil {
 		t.Fatal("expected nil transaction to be rejected")
@@ -161,7 +162,7 @@ func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	if _, err := conn.Exec(ctx, `INSERT INTO notes (id,title,body,frontmatter,tags,content_hash,embedding,created,updated)
 		VALUES ('bad-fm','Bad','body','[]','[]','','[1,0,0,0]',now(),now())`); err != nil {
 		t.Fatalf("insert bad frontmatter: %v", err)
@@ -193,7 +194,7 @@ func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err := tx.Exec(ctx, "this is not valid sql"); err == nil {
 		t.Fatal("expected invalid SQL to return an error")
 	}
