@@ -3,11 +3,13 @@ package cliclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1086,5 +1088,483 @@ func TestImportHTTPErrorPreservesStructuredResult(t *testing.T) {
 	}
 	if string(raw) != `{"failed":1,"errors":[{"id":"a","error":"note already exists"}]}` {
 		t.Fatalf("raw = %s", raw)
+	}
+}
+
+// --- new revision/history portability coverage -----------------------------
+
+// roundTripFunc adapts a function to http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// errorReadCloser returns err from every Read, exercising response-body read
+// failure paths without a real network connection.
+type errorReadCloser struct {
+	data []byte
+	err  error
+}
+
+func (r *errorReadCloser) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errorReadCloser) Close() error { return nil }
+
+func testResponse(status string, code int, body io.ReadCloser) *http.Response {
+	return &http.Response{
+		Status:     status,
+		StatusCode: code,
+		Header:     make(http.Header),
+		Body:       body,
+	}
+}
+
+func transportClient(baseURL string, rt http.RoundTripper) *Client {
+	return &Client{BaseURL: baseURL, HTTP: &http.Client{Transport: rt}}
+}
+
+func TestRevision_RequestAndDecode(t *testing.T) {
+	var gotMethod, gotURI string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotURI = r.RequestURI
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(core.Revision{
+			NoteID: "proj/note", Revision: 3, Op: core.RevisionUpdate, Title: "v3",
+		})
+	}))
+	c := newTestClient(t, ts)
+
+	rev, err := c.Revision(context.Background(), "proj/note", 3)
+	if err != nil {
+		t.Fatalf("Revision: %v", err)
+	}
+	if rev == nil || rev.Revision != 3 || rev.Title != "v3" || rev.NoteID != "proj/note" {
+		t.Fatalf("Revision = %+v", rev)
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("method = %s, want GET", gotMethod)
+	}
+	if want := "/api/notes/" + url.PathEscape("proj/note") + "/history/3"; gotURI != want {
+		t.Errorf("RequestURI = %q, want %q", gotURI, want)
+	}
+}
+
+func TestRevision_ServerError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"revision failed"}`))
+	}))
+	c := newTestClient(t, ts)
+
+	rev, err := c.Revision(context.Background(), "n1", 1)
+	if err == nil || !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "revision failed") {
+		t.Fatalf("err = %v, want HTTP 500 with server message", err)
+	}
+	if rev != nil {
+		t.Errorf("Revision = %+v, want nil on error", rev)
+	}
+}
+
+func TestRevision_MalformedSuccessJSON(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"revision":`))
+	}))
+	c := newTestClient(t, ts)
+
+	rev, err := c.Revision(context.Background(), "n1", 1)
+	if err == nil || !strings.Contains(err.Error(), "decode response") {
+		t.Fatalf("err = %v, want decode response error", err)
+	}
+	if rev != nil {
+		t.Errorf("Revision = %+v, want nil on decode error", rev)
+	}
+}
+
+func TestRestore_RejectsNegativeWithoutRequest(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.Restore(context.Background(), "n1", -1)
+	if err == nil || !strings.Contains(err.Error(), "revision must not be negative") {
+		t.Fatalf("err = %v, want negative revision error", err)
+	}
+	if n != nil {
+		t.Errorf("Restore = %+v, want nil", n)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("server received %d requests, want 0", got)
+	}
+}
+
+func TestRestore_RequestAndDecode(t *testing.T) {
+	var gotMethod, gotPath, gotContentType string
+	var payload map[string]int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode restore payload: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(core.Note{ID: "n1", Title: "restored"})
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.Restore(context.Background(), "n1", 0)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if n == nil || n.Title != "restored" {
+		t.Fatalf("Restore = %+v", n)
+	}
+	if gotMethod != http.MethodPost {
+		t.Errorf("method = %s, want POST", gotMethod)
+	}
+	if gotPath != "/api/notes/n1/restore" {
+		t.Errorf("path = %q, want /api/notes/n1/restore", gotPath)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", gotContentType)
+	}
+	if payload["revision"] != 0 {
+		t.Errorf("payload = %v, want revision 0", payload)
+	}
+}
+
+func TestRestore_ServerError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"restore failed"}`))
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.Restore(context.Background(), "n1", 2)
+	if err == nil || !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "restore failed") {
+		t.Fatalf("err = %v, want HTTP 400 with server message", err)
+	}
+	if n != nil {
+		t.Errorf("Restore = %+v, want nil on error", n)
+	}
+}
+
+func TestRestore_MalformedSuccessJSON(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`not json`))
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.Restore(context.Background(), "n1", 2)
+	if err == nil || !strings.Contains(err.Error(), "decode response") {
+		t.Fatalf("err = %v, want decode response error", err)
+	}
+	if n != nil {
+		t.Errorf("Restore = %+v, want nil on decode error", n)
+	}
+}
+
+func TestPurgeHistory_RequestError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"purge failed"}`))
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.PurgeHistory(context.Background(), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err == nil || !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "purge failed") {
+		t.Fatalf("err = %v, want HTTP 500 with server message", err)
+	}
+	if n != 0 {
+		t.Errorf("purged = %d, want 0 on error", n)
+	}
+}
+
+func TestPurgeHistory_MalformedSuccessJSON(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"purged":`))
+	}))
+	c := newTestClient(t, ts)
+
+	n, err := c.PurgeHistory(context.Background(), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err == nil || !strings.Contains(err.Error(), "decode response") {
+		t.Fatalf("err = %v, want decode response error", err)
+	}
+	if n != 0 {
+		t.Errorf("purged = %d, want 0 on decode error", n)
+	}
+}
+
+func TestExport_IncludeHistoryAndMethod(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
+		_, _ = w.Write([]byte("history\n"))
+	}))
+	c := newTestClient(t, ts)
+
+	var buf strings.Builder
+	if err := c.Export(context.Background(), ExportOptions{IncludeHistory: true}, &buf); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if buf.String() != "history\n" {
+		t.Errorf("body = %q", buf.String())
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("method = %s, want GET", gotMethod)
+	}
+	if gotPath != "/api/export" {
+		t.Errorf("path = %q, want /api/export", gotPath)
+	}
+	if gotQuery.Get("include") != "history" {
+		t.Errorf("include = %q, want history", gotQuery.Get("include"))
+	}
+}
+
+func TestExport_ServerErrors(t *testing.T) {
+	t.Run("json error message", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"export failed"}`))
+		}))
+		c := newTestClient(t, ts)
+
+		err := c.Export(context.Background(), ExportOptions{}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "export failed") {
+			t.Fatalf("err = %v, want HTTP 500 with server message", err)
+		}
+	})
+
+	t.Run("plain text body", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+		}))
+		c := newTestClient(t, ts)
+
+		err := c.Export(context.Background(), ExportOptions{}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "bad gateway") {
+			t.Fatalf("err = %v, want HTTP 502 with body text", err)
+		}
+	})
+}
+
+func TestExport_TransportError(t *testing.T) {
+	c := transportClient("http://example.com", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial boom")
+	}))
+
+	err := c.Export(context.Background(), ExportOptions{}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "request to") || !strings.Contains(err.Error(), "dial boom") {
+		t.Fatalf("err = %v, want wrapped transport error", err)
+	}
+}
+
+func TestExport_WriterErrors(t *testing.T) {
+	writerErr := errors.New("writer boom")
+
+	t.Run("underlying writer failure", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("payload"))
+		}))
+		c := newTestClient(t, ts)
+
+		err := c.Export(context.Background(), ExportOptions{}, errorWriter{err: writerErr})
+		if err == nil || !errors.Is(err, writerErr) {
+			t.Fatalf("err = %v, want writer error", err)
+		}
+	})
+
+	t.Run("writer failure while enforcing export bound", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(strings.Repeat("x", 100)))
+		}))
+		c := newTestClient(t, ts)
+
+		old := maxExportBytes
+		maxExportBytes = 4
+		t.Cleanup(func() { maxExportBytes = old })
+
+		err := c.Export(context.Background(), ExportOptions{}, errorWriter{err: writerErr})
+		if err == nil || !errors.Is(err, writerErr) {
+			t.Fatalf("err = %v, want writer error", err)
+		}
+	})
+}
+
+type errorWriter struct {
+	err error
+}
+
+func (w errorWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestExport_ResponseReadError(t *testing.T) {
+	readErr := errors.New("body read boom")
+	c := transportClient("http://example.com", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return testResponse("200 OK", http.StatusOK, &errorReadCloser{
+			data: []byte("partial"), err: readErr,
+		}), nil
+	}))
+
+	var buf strings.Builder
+	err := c.Export(context.Background(), ExportOptions{}, &buf)
+	if err == nil || !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want response read error", err)
+	}
+	if buf.String() != "partial" {
+		t.Errorf("body = %q, want partial data before failure", buf.String())
+	}
+}
+
+func TestImport_MarkdownContentType(t *testing.T) {
+	var gotMethod, gotPath, gotContentType string
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		gotQuery = r.URL.Query()
+		_, _ = w.Write([]byte(`{"imported":2}`))
+	}))
+	c := newTestClient(t, ts)
+
+	raw, err := c.Import(context.Background(), "markdown", "", false, strings.NewReader("# note\n"))
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	if string(raw) != `{"imported":2}` {
+		t.Errorf("raw = %s", raw)
+	}
+	if gotMethod != http.MethodPost {
+		t.Errorf("method = %s, want POST", gotMethod)
+	}
+	if gotPath != "/api/import" {
+		t.Errorf("path = %q, want /api/import", gotPath)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", gotContentType)
+	}
+	if gotQuery.Get("format") != "markdown" {
+		t.Errorf("format = %q, want markdown", gotQuery.Get("format"))
+	}
+	if _, ok := gotQuery["policy"]; ok {
+		t.Errorf("policy unexpectedly set: %v", gotQuery)
+	}
+	if _, ok := gotQuery["dry_run"]; ok {
+		t.Errorf("dry_run unexpectedly set: %v", gotQuery)
+	}
+}
+
+func TestImport_StructuredErrorWithPreservedMessage(t *testing.T) {
+	const body = `{"error":"import conflict","failed":1}`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(body))
+	}))
+	c := newTestClient(t, ts)
+
+	raw, err := c.Import(context.Background(), "jsonl", "fail", false, strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "409") || !strings.Contains(err.Error(), "import conflict") {
+		t.Fatalf("err = %v, want HTTP 409 with server message", err)
+	}
+	if string(raw) != body {
+		t.Fatalf("raw = %s, want preserved structured body %s", raw, body)
+	}
+}
+
+func TestImport_TransportError(t *testing.T) {
+	c := transportClient("http://example.com", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial boom")
+	}))
+
+	raw, err := c.Import(context.Background(), "jsonl", "", false, strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "request to") || !strings.Contains(err.Error(), "dial boom") {
+		t.Fatalf("err = %v, want wrapped transport error", err)
+	}
+	if raw != nil {
+		t.Errorf("raw = %s, want nil", raw)
+	}
+}
+
+func TestImport_ResponseReadError(t *testing.T) {
+	readErr := errors.New("body read boom")
+	c := transportClient("http://example.com", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return testResponse("200 OK", http.StatusOK, &errorReadCloser{err: readErr}), nil
+	}))
+
+	raw, err := c.Import(context.Background(), "jsonl", "", false, strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "read response") || !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want response read error", err)
+	}
+	if raw != nil {
+		t.Errorf("raw = %s, want nil", raw)
+	}
+}
+
+func TestImport_ResponseTooLarge(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write(make([]byte, maxResponseBytes))
+	}))
+	c := newTestClient(t, ts)
+
+	raw, err := c.Import(context.Background(), "jsonl", "", false, strings.NewReader(""))
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err = %v, want oversized-response error", err)
+	}
+	if raw != nil {
+		t.Errorf("raw = %s, want nil", raw)
+	}
+}
+
+func TestDo_ResponseReadError(t *testing.T) {
+	readErr := errors.New("body read boom")
+	c := transportClient("http://example.com", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return testResponse("200 OK", http.StatusOK, &errorReadCloser{err: readErr}), nil
+	}))
+
+	_, err := c.Health(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "read response") || !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want response read error", err)
+	}
+}
+
+func TestPortabilityMethods_RequestConstructionErrors(t *testing.T) {
+	// A control character in BaseURL makes http.NewRequestWithContext fail
+	// before any transport is used.
+	c := New("http://example.com/\n")
+	ctx := context.Background()
+
+	if _, err := c.Revision(ctx, "n1", 1); err == nil {
+		t.Error("Revision: expected request construction error")
+	}
+	if _, err := c.Restore(ctx, "n1", 1); err == nil {
+		t.Error("Restore: expected request construction error")
+	}
+	if err := c.Export(ctx, ExportOptions{}, io.Discard); err == nil {
+		t.Error("Export: expected request construction error")
+	}
+	if _, err := c.Import(ctx, "jsonl", "", false, strings.NewReader("")); err == nil {
+		t.Error("Import: expected request construction error")
+	}
+	if _, err := c.PurgeHistory(ctx, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
+		t.Error("PurgeHistory: expected request construction error")
 	}
 }

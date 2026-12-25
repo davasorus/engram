@@ -89,7 +89,7 @@ func (m *memStore) List(_ context.Context, project string, limit, offset int) ([
 	return out, nil
 }
 func (m *memStore) ListFiltered(_ context.Context, q core.ListQuery) ([]core.Note, error) {
-	if m.fail["List"] {
+	if m.fail["List"] || m.fail["ListFiltered"] {
 		return nil, fmt.Errorf("store error: List")
 	}
 	var out []core.Note
@@ -283,11 +283,22 @@ type revisionStore struct {
 	*memStore
 	revisions []core.Revision
 	stones    []core.Tombstone
+	fail      map[string]bool
 }
 
 func newRevisionStore() *revisionStore { return &revisionStore{memStore: newMem()} }
 
+func (s *revisionStore) historyFail(op string) error {
+	if s.fail != nil && s.fail[op] {
+		return fmt.Errorf("store error: %s", op)
+	}
+	return nil
+}
+
 func (s *revisionStore) ListRevisions(_ context.Context, noteID string, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisions"); err != nil {
+		return nil, err
+	}
 	out := make([]core.Revision, 0, len(s.revisions))
 	for _, r := range s.revisions {
 		if r.NoteID == noteID {
@@ -301,6 +312,9 @@ func (s *revisionStore) ListRevisions(_ context.Context, noteID string, limit in
 }
 
 func (s *revisionStore) GetRevision(_ context.Context, noteID string, revision int64) (*core.Revision, error) {
+	if err := s.historyFail("GetRevision"); err != nil {
+		return nil, err
+	}
 	for i := range s.revisions {
 		if s.revisions[i].NoteID == noteID && (revision <= 0 || s.revisions[i].Revision == revision) {
 			r := s.revisions[i]
@@ -311,6 +325,9 @@ func (s *revisionStore) GetRevision(_ context.Context, noteID string, revision i
 }
 
 func (s *revisionStore) ListTombstones(_ context.Context, limit int) ([]core.Tombstone, error) {
+	if err := s.historyFail("ListTombstones"); err != nil {
+		return nil, err
+	}
 	out := s.stones
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
@@ -319,6 +336,9 @@ func (s *revisionStore) ListTombstones(_ context.Context, limit int) ([]core.Tom
 }
 
 func (s *revisionStore) ListRevisionsBefore(_ context.Context, noteID string, before int64, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisionsBefore"); err != nil {
+		return nil, err
+	}
 	out := make([]core.Revision, 0, len(s.revisions))
 	for _, r := range s.revisions {
 		if r.NoteID == noteID && (before <= 0 || r.Revision < before) {
@@ -332,6 +352,9 @@ func (s *revisionStore) ListRevisionsBefore(_ context.Context, noteID string, be
 }
 
 func (s *revisionStore) ListRevisionsAfter(_ context.Context, noteID string, after int64, limit int) ([]core.Revision, error) {
+	if err := s.historyFail("ListRevisionsAfter"); err != nil {
+		return nil, err
+	}
 	out := make([]core.Revision, 0, len(s.revisions))
 	for i := len(s.revisions) - 1; i >= 0; i-- {
 		r := s.revisions[i]
@@ -346,6 +369,9 @@ func (s *revisionStore) ListRevisionsAfter(_ context.Context, noteID string, aft
 }
 
 func (s *revisionStore) ListTombstonesAfter(_ context.Context, after string, limit int) ([]core.Tombstone, error) {
+	if err := s.historyFail("ListTombstonesAfter"); err != nil {
+		return nil, err
+	}
 	out := make([]core.Tombstone, 0, len(s.stones))
 	for _, stone := range s.stones {
 		if stone.NoteID > after {
@@ -360,6 +386,9 @@ func (s *revisionStore) ListTombstonesAfter(_ context.Context, after string, lim
 }
 
 func (s *revisionStore) GetTombstone(_ context.Context, noteID string) (*core.Tombstone, error) {
+	if err := s.historyFail("GetTombstone"); err != nil {
+		return nil, err
+	}
 	for _, stone := range s.stones {
 		if stone.NoteID == noteID {
 			cp := stone
@@ -369,7 +398,12 @@ func (s *revisionStore) GetTombstone(_ context.Context, noteID string) (*core.To
 	return nil, nil
 }
 
-func (s *revisionStore) PurgeRevisions(context.Context, time.Time) (int, error) { return 0, nil }
+func (s *revisionStore) PurgeRevisions(context.Context, time.Time) (int, error) {
+	if err := s.historyFail("PurgeRevisions"); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
 
 func newAPIWithStore(st core.Store) http.Handler {
 	return rest.New(core.NewEngine(st, fakeEmbedder{})).Routes()
