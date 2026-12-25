@@ -63,6 +63,10 @@ jobs:
         run: go tool -modfile=tools/go.mod kubeconform -strict kube/
 
       - name: validate compose manifest
+        # Throwaway values: compose.yml requires these and CI has no .env.
+        env:
+          POSTGRES_PASSWORD: ci-validate-only
+          ENGRAM_VERSION: ci-validate-only
         run: docker compose -f compose/compose.yml config --quiet
 
   tests:
