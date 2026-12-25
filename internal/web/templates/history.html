@@ -1,0 +1,32 @@
+{{define "title"}}History: {{.Note.Title}} — engram{{end}}
+{{define "content"}}
+<div class="history-head">
+  <h1>History <span class="dim">{{.Note.Title}}</span>{{if .Note.Project}} <span class="project-badge" title="project scope">{{.Note.Project}}</span>{{end}}</h1>
+  <a href="/note/{{.Note.ID}}">← back to note</a>
+</div>
+
+{{if .Unavailable}}
+<p class="empty-state dim">Revision history is not available on this server.</p>
+{{else if .Revisions}}
+<table class="revision-table">
+  <thead>
+    <tr><th>Revision</th><th>Op</th><th>Title</th><th>Content hash</th><th>Created</th><th></th></tr>
+  </thead>
+  <tbody>
+  {{range .Revisions}}
+    <tr>
+      <td class="rev-num">{{.Revision}}</td>
+      <td><span class="rev-op rev-op-{{.Op}}">{{.Op}}</span></td>
+      <td>{{.Title}}</td>
+      <td><code class="rev-hash">{{.ContentHash}}</code></td>
+      <td><time datetime="{{.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{.Created.Format "2006-01-02 15:04:05"}}</time></td>
+      <td><button type="button" class="restorebtn" data-note-id="{{.NoteID}}" data-revision="{{.Revision}}">restore</button></td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p class="empty-state dim">No revisions recorded for this note.</p>
+{{end}}
+{{end}}
+{{template "base" .}}

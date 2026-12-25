@@ -20,7 +20,10 @@ import (
 	"github.com/davasorus/engram/internal/core"
 )
 
-const webListLimit = 100
+const (
+	webListLimit    = 100
+	webHistoryLimit = 100
+)
 
 //go:embed templates/*.html static/*
 var assets embed.FS
@@ -57,7 +60,7 @@ func New(eng *core.Engine) (*Server, error) {
 	// base.html + shared partials + that ONE page. This isolates the content
 	// block so every page renders its own.
 	shared := []string{"templates/base.html", "templates/search_results.html", "templates/search_dropdown.html"}
-	pageFiles := []string{"list.html", "view.html", "search.html", "edit.html", "stats.html"}
+	pageFiles := []string{"list.html", "view.html", "history.html", "search.html", "edit.html", "stats.html"}
 
 	pages := map[string]*template.Template{}
 	for _, p := range pageFiles {
@@ -84,6 +87,7 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /note/{id...}", s.view)
+	mux.HandleFunc("GET /history/{id...}", s.history)
 	mux.HandleFunc("GET /search", s.search)
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /frag/search", s.searchFragment)
@@ -206,6 +210,50 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		log.Printf("web: view backlinks: %v", err)
 	}
 	s.render(w, "view.html", map[string]any{"Note": n, "Backlinks": bl, "Project": n.Project, "Kind": ""})
+}
+
+type historyPageData struct {
+	Note        *core.Note
+	Revisions   []core.Revision
+	Unavailable bool
+	Project     string
+	Query       string
+	Kind        string
+}
+
+// history renders a note's immutable revision snapshots. Restore is performed
+// client-side against POST /api/notes/{id}/restore so the web UI does not
+// duplicate the engine's restore path.
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	n, err := s.eng.Read(r.Context(), id)
+	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.Printf("web: history: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if n == nil {
+		http.NotFound(w, r)
+		return
+	}
+	revs, err := s.eng.History(r.Context(), id, webHistoryLimit)
+	data := historyPageData{Note: n, Project: n.Project}
+	if err != nil {
+		if core.IsNotConfigured(err) {
+			data.Unavailable = true
+			s.render(w, "history.html", data)
+			return
+		}
+		log.Printf("web: history: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	data.Revisions = revs
+	s.render(w, "history.html", data)
 }
 
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {

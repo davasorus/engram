@@ -5,6 +5,7 @@
     <h1>{{.Note.Title}}</h1>
     <div class="note-head-right">
       {{if .Note.Project}}<span class="project-badge" title="project scope">{{.Note.Project}}</span>{{end}}
+      <a class="historybtn" href="/history/{{.Note.ID}}">history</a>
       <a class="editbtn" href="/edit/{{.Note.ID}}">edit</a>
       <button class="delbtn" onclick="if(confirm('Delete {{.Note.Title}}?')) deleteNote('{{.Note.ID}}')">delete</button>
     </div>
