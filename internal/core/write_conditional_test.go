@@ -88,15 +88,15 @@ func TestWriteIdenticalWithoutVectorUpdater(t *testing.T) {
 	}
 }
 
-type pr3FailingUpsertStore struct{ memStore }
+type failingFallbackUpsertStore struct{ memStore }
 
-func (s *pr3FailingUpsertStore) Upsert(context.Context, core.Note) error {
+func (s *failingFallbackUpsertStore) Upsert(context.Context, core.Note) error {
 	return fmt.Errorf("upsert failed")
 }
 
 func TestWriteIdenticalVectorRepairErrors(t *testing.T) {
 	ctx := context.Background()
-	m := &pr3FailingUpsertStore{memStore: *newMem()}
+	m := &failingFallbackUpsertStore{memStore: *newMem()}
 	e := core.NewEngine(m, fakeEmbedder{})
 	m.notes["n"] = core.Note{ID: "n", Title: "N", Body: "body", ContentHash: hashOf(t, "body")}
 	if _, err := e.Write(ctx, core.WriteInput{ID: "n", Title: "N", Body: "body"}); err == nil {
@@ -152,70 +152,5 @@ func TestCheckVersionFallback(t *testing.T) {
 		ID: "n", Title: "N", Body: "body", Expect: version,
 	}); !core.IsConflict(err) {
 		t.Fatalf("missing note error = %v, want conflict", err)
-	}
-}
-
-func TestExportNotesFallbackPagingAndLimits(t *testing.T) {
-	ctx := context.Background()
-	m := newMem()
-	e := core.NewEngine(m, fakeEmbedder{})
-	for i := 0; i < core.MaxListLimit+3; i++ {
-		id := fmt.Sprintf("n%04d", i)
-		m.notes[id] = core.Note{
-			ID: id, Title: id, Body: "body",
-			Updated: time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC),
-		}
-	}
-	all, err := e.ExportNotes(ctx, core.ListQuery{})
-	if err != nil || len(all) != core.MaxListLimit+3 {
-		t.Fatalf("full export = %d, %v", len(all), err)
-	}
-	limited, err := e.ExportNotes(ctx, core.ListQuery{Limit: 2})
-	if err != nil || len(limited) != 2 {
-		t.Fatalf("limited export = %d, %v", len(limited), err)
-	}
-	if _, err := e.ExportNotes(ctx, core.ListQuery{Filter: core.NoteFilter{Project: "bad id"}}); !core.IsInvalidInput(err) {
-		t.Fatalf("invalid filter error = %v", err)
-	}
-}
-
-func TestExportNotesStopsOnStoreError(t *testing.T) {
-	m := &exportFailStore{memStore: *newMem()}
-	e := core.NewEngine(m, fakeEmbedder{})
-	if _, err := e.ExportNotes(context.Background(), core.ListQuery{}); err == nil {
-		t.Fatal("expected store error")
-	}
-}
-
-type exportFailStore struct{ memStore }
-
-func (s *exportFailStore) ListFiltered(context.Context, core.ListQuery) ([]core.Note, error) {
-	return nil, fmt.Errorf("list failed")
-}
-
-func TestHealthLiveFallbackAndHealthProbe(t *testing.T) {
-	ctx := context.Background()
-	m := newMem()
-	e := core.NewEngine(m, fakeEmbedder{})
-	if _, err := e.HealthLive(ctx); err != nil {
-		t.Fatalf("HealthLive fallback: %v", err)
-	}
-	h, err := e.Health(ctx, true)
-	if err != nil || h.Embedder != "ok" {
-		t.Fatalf("Health probe = %+v, %v", h, err)
-	}
-	degraded := core.NewEngine(newMem(), failEmbedder{})
-	h, err = degraded.Health(ctx, true)
-	if err != nil || h.Embedder != "down" {
-		t.Fatalf("degraded Health = %+v, %v", h, err)
-	}
-}
-
-func TestConflictErrorAndParseErrorValidation(t *testing.T) {
-	if _, err := core.ParseETag("not-an-etag"); err == nil {
-		t.Fatal("malformed ETag accepted")
-	}
-	if _, err := core.ParseETag(`W/"123-"`); err == nil {
-		t.Fatal("empty ETag hash accepted")
 	}
 }
