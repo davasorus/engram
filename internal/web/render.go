@@ -10,31 +10,20 @@ import (
 	"sync/atomic"
 
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/util"
 
 	"github.com/davasorus/engram/internal/core"
-)
-
-// md is a goldmark instance with GFM (tables, strikethrough, task lists,
-// autolinks) enabled. Raw HTML is deliberately NOT rendered: note bodies can
-// contain text ingested from untrusted sources (web pages, tool output), so
-// goldmark's safe default (raw HTML omitted, dangerous URL schemes blanked) is
-// the security boundary. The constructs we intentionally emit (callouts,
-// mermaid, math, wikilinks) are extracted into placeholders and substituted
-// after rendering, so they never depend on unsafe HTML.
-var md = goldmark.New(
-	goldmark.WithExtensions(extension.GFM),
+	"github.com/davasorus/engram/internal/markdown"
 )
 
 var (
-	wikilinkRe = regexp.MustCompile(`\[\[([^\]|]+)(?:\|([^\]]+))?\]\]`)
 	// Obsidian-style callouts: a blockquote whose first line is > [!TYPE] Title.
 	// The title part is optional — > [!NOTE] alone is valid. We match the
 	// marker line plus the contiguous blockquote lines that form its body.
 	calloutBlockRe = regexp.MustCompile(`(?m)^> ?\[!(\w+)\][^\S\n]*(.*)\n?((?:>.*(?:\n|$))*)`)
-	mathBlock      = regexp.MustCompile(`(?s)\$\$(.+?)\$\$`)
-	mathInline     = regexp.MustCompile(`\$([^$\n]+?)\$`)
-	fenceRe        = regexp.MustCompile("(?s)```mermaid\\s*\\n(.+?)```")
 )
 
 // Placeholders are alphanumeric tokens that markdown treats as plain text.
@@ -120,14 +109,10 @@ func (c *renderCtx) substitute(s string) string {
 	return strings.NewReplacer(pairs...).Replace(s)
 }
 
-// RenderMarkdown converts a note body to HTML. It preprocesses:
-//   - mermaid fenced blocks -> <div class="mermaid"> (rendered client-side)
-//   - $$...$$ / $...$ math   -> spans KaTeX renders client-side
-//   - [[wikilinks]]          -> internal <a> links to /note/<slug>
-//   - > [!NOTE] callouts     -> styled callout blocks
-//
-// then runs the result through goldmark with raw HTML disabled. Every emitted
-// HTML fragment is fully escaped and placeholder-substituted afterward.
+// RenderMarkdown converts a note body to HTML. It extracts mermaid fenced
+// blocks and callouts into placeholders, then renders CommonMark/GFM with
+// engram's wikilink and math inline parsers. Every emitted HTML fragment is
+// fully escaped and placeholder-substituted afterward.
 func RenderMarkdown(body string) string {
 	return RenderMarkdownForProject(body, "")
 }
@@ -163,48 +148,134 @@ func renderMarkdown(body string, depth int, project string) string {
 		})
 	}
 
-	// 2. Extract mermaid fences BEFORE markdown sees them (so it does not
-	//    treat them as code).
-	body = fenceRe.ReplaceAllStringFunc(body, func(m string) string {
-		sub := fenceRe.FindStringSubmatch(m)
-		code := ""
-		if len(sub) > 1 {
-			code = sub[1]
-		}
-		return "\n\n" + ctx.blockPlaceholder(
-			`<div class="mermaid">`+html.EscapeString(strings.TrimSpace(code))+`</div>`,
-		) + "\n\n"
-	})
+	// 2. Extract fenced mermaid blocks. This scanner understands fences, so it
+	//    cannot rewrite text inside another code block.
+	body = extractMermaid(body, ctx)
 
-	// 3. Wikilinks -> internal anchors. The label is substituted as escaped
-	//    HTML afterward, so it cannot inject markup or attributes.
-	body = wikilinkRe.ReplaceAllStringFunc(body, func(m string) string {
-		sub := wikilinkRe.FindStringSubmatch(m)
-		target := strings.TrimSpace(sub[1])
-		label := target
-		if len(sub) > 2 && sub[2] != "" {
-			label = sub[2]
-		}
-		return "[" + ctx.placeholder(html.EscapeString(label)) + "](/note/" + linkURLPath(target, project) + ")"
-	})
-
-	// 4. Math -> placeholders KaTeX picks up. The inner TeX is escaped.
-	body = mathBlock.ReplaceAllStringFunc(body, func(m string) string {
-		inner := mathBlock.FindStringSubmatch(m)[1]
-		return "\n\n" + ctx.blockPlaceholder(
-			`<div class="math-block">`+html.EscapeString(strings.TrimSpace(inner))+`</div>`,
-		) + "\n\n"
-	})
-	body = mathInline.ReplaceAllStringFunc(body, func(m string) string {
-		inner := mathInline.FindStringSubmatch(m)[1]
-		return ctx.placeholder(`<span class="math-inline">` + html.EscapeString(inner) + `</span>`)
-	})
-
+	// 3. Parse CommonMark/GFM with engram's shared inline parsers. Goldmark
+	//    does not invoke inline parsers inside code spans or code blocks, so
+	//    links, math, and shell syntax are rendered literally there.
+	engine := goldmark.New(
+		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithParserOptions(markdown.ParserOptions(project)...),
+	)
+	engine.Renderer().AddOptions(renderer.WithNodeRenderers(
+		util.Prioritized(&placeholderRenderer{ctx: ctx, project: project}, 100),
+	))
 	var buf bytes.Buffer
-	if err := md.Convert([]byte(body), &buf); err != nil {
+	if err := engine.Convert([]byte(body), &buf); err != nil {
 		return "<pre>" + html.EscapeString(body) + "</pre>"
 	}
 	return ctx.substitute(buf.String())
+}
+
+// extractMermaid replaces ```mermaid fenced blocks with a block placeholder.
+// It recognizes both backtick and tilde fences and ignores text inside other
+// fenced code blocks.
+func extractMermaid(body string, ctx *renderCtx) string {
+	lines := strings.SplitAfter(body, "\n")
+	var out strings.Builder
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		trimmed := strings.TrimLeft(line, " \t")
+		if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+			out.WriteString(line)
+			continue
+		}
+		marker := trimmed[0]
+		n := 0
+		for n < len(trimmed) && trimmed[n] == marker {
+			n++
+		}
+		if n < 3 {
+			out.WriteString(line)
+			continue
+		}
+		info := strings.TrimSpace(strings.TrimSuffix(trimmed[n:], "\n"))
+		if !strings.EqualFold(info, "mermaid") {
+			// Copy the whole non-mermaid fence verbatim so its contents are
+			// never considered by this scanner.
+			out.WriteString(line)
+			for i++; i < len(lines); i++ {
+				out.WriteString(lines[i])
+				if isClosingFence(lines[i], marker, n) {
+					break
+				}
+			}
+			continue
+		}
+		var code strings.Builder
+		for i++; i < len(lines); i++ {
+			if isClosingFence(lines[i], marker, n) {
+				break
+			}
+			code.WriteString(lines[i])
+		}
+		out.WriteString("\n\n")
+		out.WriteString(ctx.blockPlaceholder(`<div class="mermaid">` + html.EscapeString(strings.TrimSpace(code.String())) + `</div>`))
+		out.WriteString("\n\n")
+	}
+	return out.String()
+}
+
+func isClosingFence(line string, marker byte, min int) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	n := 0
+	for n < len(trimmed) && trimmed[n] == marker {
+		n++
+	}
+	if n < min {
+		return false
+	}
+	return strings.TrimSpace(trimmed[n:]) == ""
+}
+
+// placeholderRenderer implements renderer.NodeRenderer for engram's inline
+// nodes. It lives for one RenderMarkdown call so placeholder tokens never leak
+// between requests.
+type placeholderRenderer struct {
+	ctx     *renderCtx
+	project string
+}
+
+func (r *placeholderRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(markdown.KindWikilink, func(w util.BufWriter, source []byte, n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		link := n.(*markdown.Wikilink)
+		label := link.Label
+		if label == "" {
+			label = link.Target
+		}
+		anchor := `<a href="/note/` + linkURLPath(link.Target, r.project) + `">` + html.EscapeString(label) + `</a>`
+		token := r.ctx.placeholder(anchor)
+		_, _ = w.WriteString(token)
+		return ast.WalkSkipChildren, nil
+	})
+	reg.Register(markdown.KindMath, func(w util.BufWriter, source []byte, n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		math := n.(*markdown.Math)
+		var token string
+		if math.Display {
+			token = r.ctx.blockPlaceholder(`<div class="math-block">` + html.EscapeString(strings.TrimSpace(math.Expr)) + `</div>`)
+		} else {
+			token = r.ctx.placeholder(`<span class="math-inline">` + html.EscapeString(math.Expr) + `</span>`)
+		}
+		_, _ = w.WriteString(token)
+		return ast.WalkSkipChildren, nil
+	})
+	reg.Register(markdown.KindMathBlock, func(w util.BufWriter, source []byte, n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		math := n.(*markdown.MathBlock)
+		token := r.ctx.blockPlaceholder(`<div class="math-block">` + html.EscapeString(strings.TrimSpace(math.Expr)) + `</div>`)
+		_, _ = w.WriteString(token)
+		return ast.WalkSkipChildren, nil
+	})
 }
 
 // stripBlockquote removes the leading "> " marker from each line of a

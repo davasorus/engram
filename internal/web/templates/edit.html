@@ -1,20 +1,24 @@
 {{define "title"}}edit — engram{{end}}
 {{define "content"}}
-<div class="editor" data-id="{{.Note.ID}}" data-etag="{{.ETag}}" x-data="wikilinks">
-  <input id="ed-title" class="ed-title" name="title" placeholder="Title" value="{{.Note.Title}}">
+<div class="editor" data-id="{{.Note.ID}}" data-etag="{{.ETag}}" data-initial="{{.InitialJSON}}" x-data="wikilinks">
+  <input id="ed-title" class="ed-title" name="title" placeholder="Title" value="{{.Note.Title}}" aria-label="Note title">
   <input id="ed-project" class="ed-project" name="project" placeholder="project (optional)" value="{{.Project}}"
+         aria-label="Project"
          hx-post="/preview" hx-trigger="keyup changed delay:300ms"
          hx-include="#ed-body"
          hx-target="#ed-preview" hx-swap="innerHTML"
          hx-vals='js:{project: document.getElementById("ed-project").value}'>
   <input id="ed-tags" class="ed-tags" name="tags" placeholder="tags, comma, separated"
+         aria-label="Tags, comma separated"
          value="{{range $i,$t := .Note.Tags}}{{if $i}}, {{end}}{{$t}}{{end}}">
   <textarea id="ed-frontmatter" class="ed-frontmatter" name="frontmatter"
+            aria-label="Metadata JSON"
             placeholder='optional metadata JSON, e.g. {"type":"decision"}'>{{.FrontmatterJSON}}</textarea>
 
   <div class="ed-cols">
     <div class="ed-body-wrap" style="position:relative">
       <textarea id="ed-body" class="ed-body" name="body"
+                aria-label="Note body"
                 placeholder='Write markdown… [[wikilinks]], $math$, ```mermaid```'
                 hx-post="/preview" hx-trigger="keyup changed delay:300ms, preview"
                 hx-target="#ed-preview" hx-swap="innerHTML"
@@ -24,9 +28,11 @@
 
       <!-- Alpine-driven wikilink autocomplete dropdown -->
       <div class="wl-menu" x-show="open" x-cloak
+           role="listbox" aria-label="Wikilink suggestions"
            :style="`left:${x}px; top:${y}px`">
         <template x-for="(item, i) in items" :key="item.id">
-          <div :class="{active: i === active}" @click="choose(item)"
+          <div :id="'wl-item-' + i" role="option" :aria-selected="i === active"
+               :class="{active: i === active}" @click="choose(item)"
                @mouseenter="active = i" x-text="item.title"></div>
         </template>
       </div>
@@ -38,7 +44,7 @@
   <div class="ed-actions">
     <button @click="save()">save</button>
     <a href="{{if .Note.ID}}/note/{{.Note.ID}}{{else}}/{{end}}">cancel</a>
-    <span class="dim" x-text="status"></span>
+    <span class="dim" role="status" aria-live="polite" x-text="status"></span>
   </div>
 </div>
 {{end}}

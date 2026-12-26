@@ -144,7 +144,93 @@ function fullsearch() {
 
 function wikilinks() {
   return {
-    open: false, items: [], active: 0, x: 0, y: 0, triggerPos: -1, status: "",
+    open: false,
+    items: [],
+    active: 0,
+    x: 20,
+    y: 30,
+    triggerPos: -1,
+    status: "",
+    request: null,
+    timer: null,
+    dirty: false,
+    saving: false,
+
+    init() {
+      this._initial = this.elementInitial();
+      this.restoreDraft();
+      var self = this;
+      ["ed-title", "ed-project", "ed-tags", "ed-body", "ed-frontmatter"].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener("input", function () { self.onInput(); });
+      });
+      window.addEventListener("beforeunload", function (e) {
+        if (!self.dirty || self.saving) return;
+        e.preventDefault();
+        e.returnValue = "";
+      });
+    },
+    elementInitial() {
+      try {
+        var raw = this.$root.getAttribute("data-initial") || "{}";
+        var parsed = JSON.parse(raw);
+        return JSON.stringify({
+          title: parsed.title || "",
+          project: parsed.project || "",
+          tags: parsed.tags || "",
+          frontmatter: parsed.frontmatter || "",
+          body: parsed.body || "",
+        });
+      } catch (e) {
+        return this.snapshot();
+      }
+    },
+    draftKey() {
+      var editor = document.querySelector(".editor");
+      return "engram-draft:" + (editor.getAttribute("data-id") || "new");
+    },
+    snapshot() {
+      return JSON.stringify({
+        title: document.getElementById("ed-title").value,
+        project: document.getElementById("ed-project").value,
+        tags: document.getElementById("ed-tags").value,
+        frontmatter: document.getElementById("ed-frontmatter").value,
+        body: document.getElementById("ed-body").value,
+      });
+    },
+    onInput() {
+      this.refreshDirty();
+      try {
+        if (this.dirty) localStorage.setItem(this.draftKey(), this.snapshot());
+        else localStorage.removeItem(this.draftKey());
+      } catch (e) {}
+    },
+    refreshDirty() {
+      this.dirty = this.snapshot() !== (this._initial || this.snapshot());
+    },
+    restoreDraft() {
+      var raw = null;
+      try { raw = localStorage.getItem(this.draftKey()); } catch (e) {}
+      if (!raw) return;
+      var draft;
+      try { draft = JSON.parse(raw); } catch (e) { return; }
+      ["title", "project", "tags", "frontmatter", "body"].forEach(function (name) {
+        var el = document.getElementById("ed-" + name);
+        if (el && typeof draft[name] === "string") el.value = draft[name];
+      });
+      this.dirty = true;
+      this.status = "restored local draft";
+      this.$nextTick(function () {
+        var ta = document.getElementById("ed-body");
+        if (ta) htmx.trigger(ta, "preview");
+      });
+    },
+    clearDraft() {
+      try { localStorage.removeItem(this.draftKey()); } catch (e) {}
+      this._initial = this.snapshot();
+      this.dirty = false;
+    },
     save() {
       var editor = document.querySelector(".editor");
       var id = editor.getAttribute("data-id") || "";
@@ -173,49 +259,107 @@ function wikilinks() {
         return r.json().then(function (body) { return { status: r.status, body: body }; });
       }).then(function (res) {
         if (res.status === 409) {
-          self.status = "conflict: this note changed on the server; reload and merge your edits";
+          self.showConflict(res.body);
           return;
         }
         if (res.body.error) { self.status = "error: " + res.body.error; return; }
+        self.saving = true;
+        self.clearDraft();
         location.href = "/note/" + encodeURIComponent(res.body.id);
       }).catch(function () { self.status = "save failed"; });
     },
+    showConflict(body) {
+      this.status = "conflict: this note changed on the server; your draft is preserved";
+      if (!body || !body.note) {
+        if (body && body.error) this.status = "conflict: " + body.error;
+        return;
+      }
+      var server = body.note;
+      var local = document.getElementById("ed-body").value;
+      try { localStorage.setItem(this.draftKey() + ":local", local); } catch (e) {}
+      if (window.confirm("The server has a newer version (" + (server.title || server.id) + ").\n\nOK = load the server version into the editor (your local text stays in local storage).\nCancel = keep editing your version.")) {
+        document.getElementById("ed-title").value = server.title || "";
+        document.getElementById("ed-project").value = server.project || "";
+        document.getElementById("ed-body").value = server.body || "";
+        document.getElementById("ed-tags").value = (server.tags || []).join(", ");
+        document.getElementById("ed-frontmatter").value = JSON.stringify(server.frontmatter || {});
+        var editor = document.querySelector(".editor");
+        editor.setAttribute("data-etag", server.etag || "");
+        this._initial = this.snapshot();
+        this.dirty = true;
+        this.status = "server version loaded; your local version is saved in local storage";
+      }
+    },
     onKeyup(e) {
+      if (["ArrowDown", "ArrowUp", "Enter", "Escape", "Tab", "Shift", "Control", "Alt", "Meta"].indexOf(e.key) !== -1) {
+        return;
+      }
       var ta = this.$refs.ta;
       var pos = ta.selectionStart;
       var m = ta.value.slice(0, pos).match(/\[\[([^\]\n]*)$/);
-      if (!m) { this.open = false; return; }
-      var frag = m[1].toLowerCase();
-      this.triggerPos = pos - m[1].length;
+      if (!m) {
+        this.open = false;
+        if (this.request) { this.request.abort(); this.request = null; }
+        clearTimeout(this.timer);
+        return;
+      }
+      var frag = m[1];
+      this.triggerPos = pos - frag.length;
       var self = this;
-      fetch("/api/notes?limit=200").then(function (r) { return r.json(); }).then(function (notes) {
-        self.items = (notes || []).filter(function (n) {
-          return n.title.toLowerCase().indexOf(frag) !== -1;
-        }).slice(0, 8);
-        if (!self.items.length) { self.open = false; return; }
-        self.active = 0;
-        var r = ta.getBoundingClientRect();
-        self.x = 20; self.y = 30;   // simple offset within the wrap
-        self.open = true;
-      });
+      clearTimeout(this.timer);
+      this.timer = setTimeout(function () { self.fetchTitles(frag); }, 150);
+    },
+    fetchTitles(prefix) {
+      if (this.request) this.request.abort();
+      var controller = new AbortController();
+      this.request = controller;
+      var project = document.getElementById("ed-project").value.trim();
+      var params = new URLSearchParams({ prefix: prefix, limit: "8" });
+      if (project) params.set("project", project);
+      var self = this;
+      fetch("/api/titles?" + params.toString(), { signal: controller.signal })
+        .then(function (r) {
+          if (!r.ok) throw new Error("titles request failed");
+          return r.json();
+        }).then(function (items) {
+          if (self.request !== controller) return;
+          self.items = items || [];
+          self.active = 0;
+          self.open = self.items.length > 0;
+          self.x = 20;
+          self.y = 30;
+        }).catch(function (err) {
+          if (err && err.name === "AbortError") return;
+          self.items = [];
+          self.open = false;
+        });
     },
     onKeydown(e) {
       if (!this.open) return;
       if (e.key === "ArrowDown") { this.active = (this.active + 1) % this.items.length; e.preventDefault(); }
       else if (e.key === "ArrowUp") { this.active = (this.active - 1 + this.items.length) % this.items.length; e.preventDefault(); }
-      else if (e.key === "Enter") { this.choose(this.items[this.active]); e.preventDefault(); }
-      else if (e.key === "Escape") { this.open = false; }
+      else if (e.key === "Enter" || e.key === "Tab") { this.choose(this.items[this.active]); e.preventDefault(); }
+      else if (e.key === "Escape") { this.open = false; e.preventDefault(); }
     },
     choose(item) {
+      if (!item) return;
       var ta = this.$refs.ta;
       var pos = ta.selectionStart;
       var before = ta.value.slice(0, this.triggerPos);
       var after = ta.value.slice(pos);
-      ta.value = before + item.title + "]]" + after;
-      var np = (before + item.title + "]]").length;
+      var currentProject = document.getElementById("ed-project").value.trim();
+      var id = item.id || "";
+      var title = item.title || id;
+      var insertion = title;
+      if (id.indexOf("/") !== -1 && item.project && item.project !== currentProject) {
+        insertion = id + "|" + title;
+      }
+      ta.value = before + insertion + "]]" + after;
+      var np = (before + insertion + "]]").length;
       ta.setSelectionRange(np, np);
       this.open = false;
-      ta.dispatchEvent(new Event("keyup"));   // refresh preview via htmx trigger
-    }
+      this.onInput();
+      ta.dispatchEvent(new Event("preview"));
+    },
   };
 }
