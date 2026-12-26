@@ -124,10 +124,23 @@ jobs:
       contents: read
       actions: read
     steps:
+      # Check out the protected branch, never a ref supplied by a prior job.
+      # The next step proves this checkout is exactly the proposed commit.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.propose.outputs.sha }}
+          ref: live
           persist-credentials: false
+
+      - name: confirm the proposed commit is the reviewed head
+        env:
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
+        run: |
+          set -euo pipefail
+          checkout_sha="$(git rev-parse HEAD)"
+          if [[ "$checkout_sha" != "$PROPOSED_SHA" ]]; then
+            echo "live moved during release verification: proposed $PROPOSED_SHA, found $checkout_sha" >&2
+            exit 1
+          fi
 
       - name: require successful CI for the proposed commit
         env:
