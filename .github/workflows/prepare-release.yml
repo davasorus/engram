@@ -172,23 +172,25 @@ jobs:
     permissions:
       contents: read
     steps:
-      # Check out the commit the human approved, not whatever `live` happens
-      # to point at now. The next step aborts if the branch moved.
+      # Check out the protected branch, never a ref supplied by a prior job.
+      # The next step proves this checkout is exactly the approved commit and
+      # that live did not move while approval was pending.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.propose.outputs.sha }}
+          ref: live
           fetch-depth: 0
           token: ${{ secrets.RELEASE_PAT }}
 
-      - name: refuse to tag if live moved during approval
+      - name: refuse to tag unless live is the approved commit
         env:
           PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
         run: |
           set -euo pipefail
           git fetch origin +refs/heads/live:refs/remotes/origin/live
+          checkout_sha="$(git rev-parse HEAD)"
           live_sha="$(git rev-parse refs/remotes/origin/live)"
-          if [[ "$live_sha" != "$PROPOSED_SHA" ]]; then
-            echo "live moved during release approval: approved $PROPOSED_SHA, found $live_sha" >&2
+          if [[ "$checkout_sha" != "$PROPOSED_SHA" || "$live_sha" != "$PROPOSED_SHA" ]]; then
+            echo "live moved during release approval: approved $PROPOSED_SHA, checked out $checkout_sha, found $live_sha" >&2
             echo "Re-run prepare-release so the new head is reviewed and tested." >&2
             exit 1
           fi
