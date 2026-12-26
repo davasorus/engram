@@ -87,6 +87,48 @@ func startPG(t *testing.T) (*store.Postgres, func()) {
 	return st, cleanup
 }
 
+func TestPostgresSearchTitles(t *testing.T) {
+	st, done := startPG(t)
+	defer done()
+	ctx := context.Background()
+
+	mustUpsert(t, ctx, st, core.Note{ID: "engram/deploy-notes", Project: "engram", Title: "Deploy Notes", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "engram/deployment-guide", Project: "engram", Title: "Deployment Guide", Body: "body", Vector: []float32{1, 0, 0, 0}})
+	mustUpsert(t, ctx, st, core.Note{ID: "other/deploy-notes", Project: "other", Title: "Deploy Notes", Body: "body", Vector: []float32{1, 0, 0, 0}})
+
+	entries, err := st.SearchTitles(ctx, "deploy", "engram", 10)
+	if err != nil {
+		t.Fatalf("SearchTitles: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %#v, want two engram matches", entries)
+	}
+	if entries[0].ID != "engram/deployment-guide" {
+		t.Fatalf("first entry = %#v", entries[0])
+	}
+	if entries[1].ID != "engram/deploy-notes" || entries[1].Title != "Deploy Notes" || entries[1].Project != "engram" {
+		t.Fatalf("second entry = %#v", entries[1])
+	}
+
+	// Empty prefix returns titles; limit and project scoping still apply.
+	entries, err = st.SearchTitles(ctx, "", "engram", 1)
+	if err != nil {
+		t.Fatalf("SearchTitles empty prefix: %v", err)
+	}
+	if len(entries) != 1 || entries[0].ID != "engram/deployment-guide" {
+		t.Fatalf("limited entries = %#v", entries)
+	}
+
+	// No project returns matches from every project.
+	entries, err = st.SearchTitles(ctx, "deploy", "", 10)
+	if err != nil {
+		t.Fatalf("SearchTitles all projects: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("all-project entries = %#v", entries)
+	}
+}
+
 func TestPostgresUpsertGetDelete(t *testing.T) {
 	st, done := startPG(t)
 	defer done()

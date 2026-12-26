@@ -961,6 +961,49 @@ func (p *Postgres) List(ctx context.Context, project string, limit, offset int) 
 	})
 }
 
+// SearchTitles returns title-prefix matches without selecting note bodies or
+// vectors. It is used by the web editor's [[wikilink]] autocomplete.
+func (p *Postgres) SearchTitles(ctx context.Context, prefix, project string, limit int) ([]core.TitleEntry, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	args := make([]any, 0, 3)
+	where := ""
+	next := 1
+	if project != "" {
+		where = fmt.Sprintf(" WHERE project = $%d", next)
+		args = append(args, project)
+		next++
+	}
+	if prefix != "" {
+		cond := "left(lower(title), char_length(" + fmt.Sprintf("$%d", next) + ")) = lower(" + fmt.Sprintf("$%d", next) + ")"
+		args = append(args, prefix)
+		next++
+		if where == "" {
+			where = " WHERE " + cond
+		} else {
+			where += " AND " + cond
+		}
+	}
+	args = append(args, limit)
+	q := `SELECT id,COALESCE(project,''),title FROM notes` + where +
+		` ORDER BY title, id LIMIT $` + fmt.Sprint(next)
+	rows, err := p.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]core.TitleEntry, 0, limit)
+	for rows.Next() {
+		var entry core.TitleEntry
+		if err := rows.Scan(&entry.ID, &entry.Project, &entry.Title); err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	return out, rows.Err()
+}
+
 // filterSQL builds the shared WHERE clause for list, semantic, and keyword
 // queries. The placeholder numbering starts at startAt and returns the next
 // free position, so callers can splice in ranking parameters.

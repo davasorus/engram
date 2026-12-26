@@ -197,6 +197,10 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	n, err := s.eng.Read(r.Context(), id)
 	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		log.Printf("web: view: %v", err)
 		http.Error(w, "internal server error", 500)
 		return
@@ -362,15 +366,34 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 type noteEditData struct {
 	Note            *core.Note
 	FrontmatterJSON string
+	InitialJSON     string
 	Query           string
 	Kind            string
 	Project         string
 	ETag            string
 }
 
+func editorInitialJSON(title, project, tags, frontmatter, body string) string {
+	raw, err := json.Marshal(struct {
+		Title       string `json:"title"`
+		Project     string `json:"project"`
+		Tags        string `json:"tags"`
+		Frontmatter string `json:"frontmatter"`
+		Body        string `json:"body"`
+	}{title, project, tags, frontmatter, body})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
 func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 	n, err := s.eng.Read(r.Context(), r.PathValue("id"))
 	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		// A backend failure is not a missing note. Log it server-side and
 		// return a generic 500 rather than misreporting it as a 404.
 		log.Printf("web: edit: %v", err)
@@ -381,16 +404,20 @@ func (s *Server) edit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	fm := frontmatterJSON(n.Frontmatter)
 	s.render(w, "edit.html", noteEditData{
-		Note: n, FrontmatterJSON: frontmatterJSON(n.Frontmatter), Project: n.Project,
-		ETag: n.ETagValue(),
+		Note: n, FrontmatterJSON: fm, Project: n.Project,
+		ETag:        n.ETagValue(),
+		InitialJSON: editorInitialJSON(n.Title, n.Project, strings.Join(n.Tags, ", "), fm, n.Body),
 	})
 }
 
 func (s *Server) newNote(w http.ResponseWriter, r *http.Request) {
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	s.render(w, "edit.html", noteEditData{
 		Note: &core.Note{}, FrontmatterJSON: "{}",
-		Project: strings.TrimSpace(r.URL.Query().Get("project")),
+		Project:     project,
+		InitialJSON: editorInitialJSON("", project, "", "{}", ""),
 	})
 }
 
