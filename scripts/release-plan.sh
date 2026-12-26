@@ -236,7 +236,7 @@ analyze() {
     if gh api "repos/${repo}/pulls/${number}" >"$file" 2>"$err"; then
       return 0
     fi
-    if grep -q 'HTTP 404' "$err"; then
+    if grep -Fq -- 'HTTP 404' "$err"; then
       return 1
     fi
     if [[ "$require_api" == true ]]; then
@@ -387,8 +387,11 @@ analyze() {
       if ((${#range_norms[@]} == 0)); then
         all_subjects_present=false
       else
+        # A here-string avoids piping into grep -q under pipefail: grep can
+        # exit on the first match and SIGPIPE the writer.
+        printf -v range_norms_text '%s\n' "${range_norms[@]}"
         for norm in "${original_norms[@]}"; do
-          if ! printf '%s\n' "${range_norms[@]}" | grep -Fxq -- "$norm"; then
+          if ! grep -Fxq -- "$norm" <<<"$range_norms_text"; then
             all_subjects_present=false
             break
           fi
@@ -552,8 +555,7 @@ notes() {
       (.subject | test("^wip"; "i")) or
       (.subject | test("^Merge branch")) or
       (.subject | test("^Merge pull request")) or
-      (.subject | test("^chore[(]release[)]")) or
-      (.subject | test("typo"));
+      (.subject | test("^chore[(]release[)]"));
     def titles: [
       "Breaking changes", "Features", "Bug fixes", "Schema / migrations",
       "Performance", "Refactors", "Documentation", "Tests",

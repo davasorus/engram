@@ -117,7 +117,7 @@ func TestPostgresClosedStoreHistoryAndAggregateErrors(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
 	ctx := context.Background()
-	st.Close()
+	_ = st.Close()
 
 	if _, err := st.ListRevisions(ctx, "n", 0); err == nil {
 		t.Fatal("ListRevisions on closed store succeeded")

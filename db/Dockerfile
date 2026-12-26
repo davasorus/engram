@@ -10,7 +10,7 @@
 #             --url=jdbc:postgresql://localhost:5432/engram \
 #             --username=engram --password=... \
 #             update -Ddims=768
-FROM docker.io/liquibase/liquibase:4.29
+FROM docker.io/liquibase/liquibase:4.29@sha256:b940077d0581d7d425e1eb27a5a0c8b1e92398bc592868539db1c8e30ce9c75b
 
 # The changelog lives at the Liquibase default search path (/liquibase/changelog).
 # Callers pass --changelog-file=changelog/changelog-master.yaml along with the

@@ -10,11 +10,15 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Let every commit on live finish CI. Release verification keys on the
+  # tested SHA, so cancelling an earlier live run would make that commit
+  # unreleasable even though its code is valid.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -34,14 +38,42 @@ jobs:
       # not from `with: version:` action inputs. Dependabot's gomod ecosystem
       # bumps those directives; the app's own go.mod/go.sum are untouched.
       # `go tool -modfile` resolves each tool's version from tools/go.mod.
-      - name: golangci-lint
+      - name: golangci-lint (unit)
         run: go tool -modfile=tools/go.mod golangci-lint run ./...
+
+      - name: golangci-lint (integration test files)
+        run: go tool -modfile=tools/go.mod golangci-lint run --build-tags integration ./...
+
+      - name: actionlint
+        # actionlint runs shellcheck on inline scripts. Keep that pass from
+        # analyzing trap bodies in isolation: it cannot see the indirect trap
+        # call. Standalone shellcheck still checks scripts/*.sh.
+        run: go tool -modfile=tools/go.mod actionlint -shellcheck=
+
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+      - name: govulncheck
+        run: go tool -modfile=tools/go.mod govulncheck ./...
 
       - name: vendored asset drift check
         run: sh scripts/check-asset-drift.sh
 
       - name: release script fixture tests
         run: bash scripts/test-release-plan.sh
+
+      - name: release asset rendering
+        run: |
+          bash scripts/render-release-assets.sh 9.8.7 /tmp/engram-release-assets
+          grep -Fq 'ghcr.io/davasorus/engram:9.8.7' /tmp/engram-release-assets/engram-kube.yaml
+          grep -Fq 'ghcr.io/davasorus/engram-migrate:9.8.7' /tmp/engram-release-assets/engram-kube.yaml
+
+      - name: wait-for-ci usage validation
+        run: |
+          if bash scripts/wait-for-ci.sh not-a-sha >/dev/null 2>&1; then
+            echo "wait-for-ci accepted an invalid SHA" >&2
+            exit 1
+          fi
 
       - name: coverage report fixture tests
         run: |
@@ -70,6 +102,14 @@ jobs:
           POSTGRES_PASSWORD: ci-validate-only
           ENGRAM_VERSION: ci-validate-only
         run: docker compose -f compose/compose.yml config --quiet
+
+      - name: compose and kube use the same pgvector digest
+        run: |
+          compose_digest=$(sed -n 's#.*pgvector/pgvector:pg16@\(sha256:[0-9a-f]*\).*#\1#p' compose/compose.yml)
+          kube_digest=$(sed -n 's#.*pgvector/pgvector:pg16@\(sha256:[0-9a-f]*\).*#\1#p' kube/engram.yaml)
+          test -n "$compose_digest"
+          test "$compose_digest" = "$kube_digest"
+          echo "pgvector digest matches: $compose_digest"
 
   tests:
     runs-on: ubuntu-latest
@@ -123,11 +163,10 @@ jobs:
           TOTAL=$((PASSED + FAILED + SKIPPED))
 
           # Line coverage (same unit and same number as Coveralls), from the Go profile.
-          COV=0; COV_LINES=""; STMT=0
+          COV=0; STMT=0
           if [ -s cover.out ]; then
             awk -f scripts/linecov.awk cover.out | sort > linecov.tsv
             COV=$(awk -F'\t' '$1=="TOTAL" {print $4}' linecov.tsv)
-            COV_LINES=$(awk -F'\t' '$1=="TOTAL" {printf "%d / %d", $2, $3}' linecov.tsv)
             STMT=$(go tool cover -func=cover.out | awk '/^total:/ {gsub("%","",$3); print $3}')
           fi
           COV=${COV:-0}
@@ -255,6 +294,7 @@ jobs:
 
   docker-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -271,13 +311,149 @@ jobs:
           load: true
           tags: engram-ci-test:latest
 
+      - name: build migration image
+        run: docker build -f db/Dockerfile -t engram-migrate:ci .
+
+      - name: test freshly built image
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f ci-engram ci-embed ci-db >/dev/null 2>&1 || true
+            docker network rm engram-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create engram-ci
+          docker run -d --name ci-db --network engram-ci \
+            -e POSTGRES_USER=engram \
+            -e POSTGRES_PASSWORD=engram \
+            -e POSTGRES_DB=engram \
+            docker.io/pgvector/pgvector:pg16@sha256:0dd3149a06e4579a0d70d8fef9945636cd514005e7237deb27f9b67886f8dc4f
+          for _ in $(seq 60); do
+            if docker exec ci-db pg_isready -U engram -d engram >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec ci-db pg_isready -U engram -d engram
+          docker run --rm --network engram-ci \
+            -e LIQUIBASE_COMMAND_URL=jdbc:postgresql://ci-db:5432/engram \
+            -e LIQUIBASE_COMMAND_USERNAME=engram \
+            -e LIQUIBASE_COMMAND_PASSWORD=engram \
+            engram-migrate:ci \
+            --changelog-file=changelog/changelog-master.yaml \
+            update -Ddims=768
+          # Exercise the real semantic and reembed paths without depending on
+          # a hosted embedding provider. The stub returns a deterministic
+          # 768-dimensional vector, matching ENGRAM_DIMS.
+          docker run -d --name ci-embed --network engram-ci \
+            -p 127.0.0.1:12345:12345 \
+            -e FAKE_EMBED_PORT=12345 \
+            -e FAKE_EMBED_HOST=0.0.0.0 \
+            -v "$PWD/scripts/fake-embedder.py:/fake-embedder.py:ro" \
+            docker.io/library/python:3.13-alpine \
+            python3 /fake-embedder.py
+          for _ in $(seq 30); do
+            if curl -sf -X POST http://127.0.0.1:12345/v1/embeddings \
+              -H 'Content-Type: application/json' \
+              -d '{"input":"ready"}' >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          docker run -d --name ci-engram --network engram-ci \
+            -p 127.0.0.1:18088:8088 \
+            -e ENGRAM_ADDR=0.0.0.0:8088 \
+            -e ENGRAM_ALLOW_UNAUTHENTICATED=1 \
+            -e ENGRAM_DB_HOST=ci-db \
+            -e ENGRAM_DB_PASSWORD=engram \
+            -e ENGRAM_DB_NAME=engram \
+            -e ENGRAM_DB_USER=engram \
+            -e ENGRAM_EMBED_URL=http://ci-embed:12345 \
+            -e ENGRAM_DIMS=768 \
+            -e ENGRAM_EMBED_DIMENSIONS= \
+            engram-ci-test:latest
+          for _ in $(seq 30); do
+            if ENGRAM_URL=http://127.0.0.1:18088 bash scripts/smoke.sh; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-engram
+          exit 1
+
       - name: verify HEALTHCHECK
         run: |
           docker inspect --format='{{json .Config.Healthcheck}}' engram-ci-test:latest | python3 -m json.tool
 
+  migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      db:
+        image: pgvector/pgvector:pg16@sha256:0dd3149a06e4579a0d70d8fef9945636cd514005e7237deb27f9b67886f8dc4f
+        env:
+          POSTGRES_USER: engram
+          POSTGRES_PASSWORD: engram
+          POSTGRES_DB: engram
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U engram -d engram"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: build migration image
+        run: docker build -f db/Dockerfile -t engram-migrate:ci .
+
+      - name: fresh install, idempotent rerun, width change and back
+        env:
+          PGPASSWORD: engram
+          LIQUIBASE_COMMAND_URL: jdbc:postgresql://127.0.0.1:5432/engram
+          LIQUIBASE_COMMAND_USERNAME: engram
+          LIQUIBASE_COMMAND_PASSWORD: engram
+          DB_CONTAINER: ${{ job.services.db.id }}
+        run: |
+          set -euo pipefail
+          dsn=postgresql://engram:engram@127.0.0.1:5432/engram
+          migrate() {
+            dims=$1
+            confirm=${2:-}
+            docker run --rm --network host \
+              -e LIQUIBASE_COMMAND_URL \
+              -e LIQUIBASE_COMMAND_USERNAME \
+              -e LIQUIBASE_COMMAND_PASSWORD \
+              engram-migrate:ci \
+              --changelog-file=changelog/changelog-master.yaml \
+              update -Ddims="$dims" -DconfirmDimsChange="$confirm"
+          }
+          sql() { docker exec "$DB_CONTAINER" psql -U engram -d engram -Atc "$1"; }
+          migrate 768
+          migrate 768
+          ENGRAM_TEST_MIGRATED=1 ENGRAM_TEST_DSN="$dsn?sslmode=disable" \
+            go test -tags=integration -run '^TestLiquibaseSchemaMatchesTestContract$' ./internal/store/
+          sql "INSERT INTO notes (id, title, body, embedding) VALUES ('schema-contract-vector', 'vector', 'vector', ('[' || repeat('0,', 767) || '0]')::vector)"
+          if migrate 1024; then
+            echo "unconfirmed dimension change unexpectedly succeeded" >&2
+            exit 1
+          fi
+          test "$(sql "SELECT atttypmod FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'embedding'")" = 768
+          migrate 1024 1
+          ENGRAM_TEST_MIGRATED=1 ENGRAM_TEST_DIMS=1024 ENGRAM_TEST_DSN="$dsn?sslmode=disable" \
+            go test -tags=integration -run '^TestLiquibaseSchemaMatchesTestContract$' ./internal/store/
+          migrate 768 1
+          ENGRAM_TEST_MIGRATED=1 ENGRAM_TEST_DSN="$dsn?sslmode=disable" \
+            go test -tags=integration -run '^TestLiquibaseSchemaMatchesTestContract$' ./internal/store/
+
   ci-summary:
     runs-on: ubuntu-latest
-    needs: [checks, tests, docker-build]
+    needs: [checks, tests, docker-build, migrations]
     if: always()
     steps:
       - name: Check CI status
@@ -295,7 +471,8 @@ jobs:
           echo >> "$GITHUB_STEP_SUMMARY"
           check_job "Checks (lint, manifests)" "${{ needs.checks.result }}"
           check_job "Tests + coverage" "${{ needs.tests.result }}"
-          check_job "Docker build" "${{ needs.docker-build.result }}"
+          check_job "Docker build + smoke" "${{ needs.docker-build.result }}"
+          check_job "Liquibase migrations" "${{ needs.migrations.result }}"
           echo >> "$GITHUB_STEP_SUMMARY"
           if [ "$failed" -gt 0 ]; then
             echo "### ❌ CI Failed: $failed job(s) failed" >> "$GITHUB_STEP_SUMMARY"
