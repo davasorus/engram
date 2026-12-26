@@ -22,7 +22,7 @@ func TestPostgresExportSnapshotOffsetAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	for _, id := range []string{"a", "b", "c"} {
 		if err := st.Upsert(ctx, core.Note{ID: id, Title: id, Body: id, Vector: []float32{1, 0, 0, 0}}); err != nil {
 			t.Fatal(err)
@@ -61,7 +61,7 @@ func TestPostgresExportSnapshotOrderAndLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	for _, n := range []core.Note{
 		{ID: "p/b", Project: "p", Title: "B", Body: "see [[A]]", Links: []string{"p/a"}, Vector: []float32{0, 1, 0, 0}},
 		{ID: "p/a", Project: "p", Title: "A", Body: "a", Vector: []float32{1, 0, 0, 0}},

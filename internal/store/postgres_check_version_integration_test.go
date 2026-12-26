@@ -19,7 +19,7 @@ func TestPostgresCheckVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	eng := core.NewEngine(st, roundTripEmbedder{})
 	created, err := eng.Write(ctx, core.WriteInput{Title: "Version", Body: "one"})
 	if err != nil {
