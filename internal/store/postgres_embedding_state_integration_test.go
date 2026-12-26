@@ -21,7 +21,7 @@ func TestResolveEmbeddingStateHandlesMissingAndEmptyRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +52,7 @@ func TestResolveEmbeddingStateAdvancesGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	state, err := st.ResolveEmbeddingState(ctx, "model-a")
 	if err != nil || state.Model != "model-a" || state.Generation != 1 {
 		t.Fatalf("first state = %+v, %v", state, err)

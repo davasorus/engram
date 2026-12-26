@@ -21,7 +21,7 @@ func TestPostgresCheckEmbeddingModelMissingAndEmptyMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestPostgresRejectsDifferentEmbeddingModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	if err := st.SetEmbeddingState(ctx, "model-a", 1); err != nil {
 		t.Fatal(err)
 	}
