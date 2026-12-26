@@ -349,6 +349,55 @@ func TestMemWrite_RoundTrip(t *testing.T) {
 	}
 }
 
+// TestMemWrite_IfHashConflict verifies that an agent can make a whole-note
+// write conditional on the content hash it read. A stale hash must return a
+// conflict result instead of overwriting a newer edit.
+func TestMemWrite_IfHashConflict(t *testing.T) {
+	eng := core.NewEngine(newFakeStore(), fakeEmbedder{})
+	a := emcp.New(eng, nil)
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := a.Server().Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = clientSession.Close() }()
+
+	write := func(body, ifHash string) *mcp.CallToolResult {
+		t.Helper()
+		args := map[string]any{"id": "conditional", "title": "Conditional", "body": body}
+		if ifHash != "" {
+			args["if_hash"] = ifHash
+		}
+		res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: "mem_write", Arguments: args})
+		if err != nil {
+			t.Fatalf("call mem_write: %v", err)
+		}
+		return res
+	}
+	created := write("one", "")
+	if created.IsError {
+		t.Fatalf("create failed: %+v", created.Content)
+	}
+	var n core.Note
+	if err := json.Unmarshal([]byte(created.Content[0].(*mcp.TextContent).Text), &n); err != nil {
+		t.Fatal(err)
+	}
+	if updated := write("two", n.ContentHash); updated.IsError {
+		t.Fatalf("current hash failed: %+v", updated.Content)
+	}
+	if stale := write("three", n.ContentHash); !stale.IsError ||
+		!strings.Contains(stale.Content[0].(*mcp.TextContent).Text, "conflict") {
+		t.Fatalf("stale hash result = %+v, want conflict", stale.Content)
+	}
+}
+
 // --- Phase 5: HTTPHandler (5.8) ---
 
 // TestHTTPHandler_ReturnsHandler confirms HTTPHandler returns a non-nil

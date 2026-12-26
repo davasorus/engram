@@ -20,6 +20,7 @@ func TestValidate(t *testing.T) {
 			c.CompleteURLs = []string{"http://127.0.0.1:1234"}
 		}, "ENGRAM_COMPLETE_MODEL"},
 		{"dims zero", func(c *Config) { c.Dims = 0 }, "must be positive"},
+		{"dims too large", func(c *Config) { c.Dims = 2001 }, "at most 2000"},
 		{"embed dimensions negative", func(c *Config) { c.EmbedDimensions = -1 }, "must not be negative"},
 		{"embed dimensions mismatch", func(c *Config) { c.EmbedDimensions = 1024 }, "must equal ENGRAM_DIMS"},
 		{"embed url bad scheme", func(c *Config) { c.EmbedURLs = []string{"file:///etc/passwd"} }, "scheme must be http or https"},

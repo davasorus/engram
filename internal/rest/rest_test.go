@@ -1,6 +1,7 @@
 package rest_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -591,6 +592,151 @@ func TestWriteFrontmatterRoundTrip(t *testing.T) {
 	}
 	if len(n.Tags) != 1 || n.Tags[0] != "body-tag" {
 		t.Fatalf("tags: %v", n.Tags)
+	}
+}
+
+func TestWriteRejectsNULAndInvalidUTF8Bytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"nul title", `{"title":"bad\u0000title","body":"body"}`},
+		{"nul body", `{"title":"ok","body":"bad\u0000body"}`},
+		{"invalid utf8 escape path", "{\"title\":\"ok\",\"body\":\"bad\xff\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			newAPI().ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestWriteConditionalETagAndHash(t *testing.T) {
+	api := newAPI()
+	write := func(payload string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		api.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := write(`{"title":"Conditional","body":"one"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ContentHash == "" {
+		t.Fatal("create response has no content hash")
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest("GET", "/api/notes/"+created.ID, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get status = %d", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("GET did not return an ETag")
+	}
+
+	rec = write(`{"id":"`+created.ID+`","title":"Conditional","body":"two"}`,
+		map[string]string{"If-Match": etag})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("conditional update status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replaying the ETag from before the update must lose the race.
+	rec = write(`{"id":"`+created.ID+`","title":"Conditional","body":"three"}`,
+		map[string]string{"If-Match": etag})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale If-Match status = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = write(`{"id":"`+created.ID+`","title":"Conditional","body":"three","if_hash":"`+updated.ContentHash+`"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("if_hash update status = %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = write(`{"id":"`+created.ID+`","title":"Conditional","body":"four","if_hash":"`+updated.ContentHash+`"}`, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale if_hash status = %d, want 409", rec.Code)
+	}
+
+	rec = write(`{"id":"`+created.ID+`","title":"Conditional","body":"four"}`,
+		map[string]string{"If-Match": "not-an-etag"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid If-Match status = %d, want 400", rec.Code)
+	}
+}
+
+func TestWriteDerivedIDCollisionReturnsConflict(t *testing.T) {
+	api := newAPI()
+	for _, title := range []string{"Deploy notes!", "deploy: notes"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(
+			`{"title":`+strconv.Quote(title)+`,"body":"body"}`))
+		req.Header.Set("Content-Type", "application/json")
+		api.ServeHTTP(rec, req)
+		if title == "Deploy notes!" && rec.Code != http.StatusOK {
+			t.Fatalf("first write status = %d: %s", rec.Code, rec.Body.String())
+		}
+		if title == "deploy: notes" && rec.Code != http.StatusConflict {
+			t.Fatalf("collision status = %d, want 409: %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestWriteEmbeddingFailureReturnsWarning(t *testing.T) {
+	api := rest.New(core.NewEngine(newMem(), failingEmbedder{})).Routes()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/notes", strings.NewReader(`{"title":"Warn","body":"body"}`))
+	req.Header.Set("Content-Type", "application/json")
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var n core.Note
+	if err := json.Unmarshal(rec.Body.Bytes(), &n); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.Warnings) == 0 {
+		t.Fatalf("expected embedding warning, got %+v", n)
+	}
+}
+
+// --- tests ------------------------------------------------------------------
+
+func TestWriteRejectsInvalidUTF8RequestBytes(t *testing.T) {
+	// Raw invalid UTF-8 in the request must be rejected before encoding/json
+	// replaces it with U+FFFD. NUL arrives as a valid JSON escape and is
+	// caught by core validation instead.
+	payload := append([]byte(`{"title":"ok","body":"`), 0xff, 0xfe)
+	payload = append(payload, []byte(`"}`)...)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/notes", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	newAPI().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "invalid JSON body") {
+		t.Fatalf("error should be the generic decode failure: %s", rec.Body.String())
 	}
 }
 

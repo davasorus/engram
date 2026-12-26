@@ -124,6 +124,7 @@ type writeIn struct {
 	Body        string         `json:"body" jsonschema:"markdown body; leading YAML frontmatter becomes stored metadata"`
 	Frontmatter map[string]any `json:"frontmatter,omitempty" jsonschema:"optional structured metadata; body YAML takes precedence on conflicting keys"`
 	Tags        []string       `json:"tags,omitempty" jsonschema:"optional tags; frontmatter tags take precedence when present"`
+	IfHash      string         `json:"if_hash,omitempty" jsonschema:"optional content_hash from mem_read; the write fails with conflict if the note changed since that read"`
 }
 type patchIn struct {
 	ID     string `json:"id" jsonschema:"note id"`
@@ -308,6 +309,7 @@ func (a *Adapter) registerTools() {
 			n, err := a.eng.Write(ctx, core.WriteInput{
 				ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body,
 				Frontmatter: in.Frontmatter, Tags: in.Tags,
+				Expect: conditionalWrite(in.IfHash),
 			})
 			if err != nil {
 				return errResult(err), nil, nil
@@ -483,6 +485,13 @@ func jsonResult(v any) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}
 }
 
+func conditionalWrite(ifHash string) *core.NoteVersion {
+	if strings.TrimSpace(ifHash) == "" {
+		return nil
+	}
+	return &core.NoteVersion{ContentHash: strings.TrimSpace(ifHash)}
+}
+
 // errResult maps engine failures to stable, caller-safe MCP error text.
 // Store/embedding errors are logged server-side only: returning raw
 // driver/connection text would disclose internals and encourage agents to
@@ -499,6 +508,9 @@ func errResult(err error) *mcp.CallToolResult {
 		code = "not_found"
 		msg = err.Error()
 	case core.IsConflict(err):
+		code = "conflict"
+		msg = err.Error()
+	case core.IsEmbeddingModelConflict(err):
 		code = "conflict"
 		msg = err.Error()
 	case core.IsNotConfigured(err):

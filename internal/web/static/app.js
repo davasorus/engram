@@ -146,7 +146,9 @@ function wikilinks() {
   return {
     open: false, items: [], active: 0, x: 0, y: 0, triggerPos: -1, status: "",
     save() {
-      var id = document.querySelector(".editor").getAttribute("data-id") || "";
+      var editor = document.querySelector(".editor");
+      var id = editor.getAttribute("data-id") || "";
+      var etag = editor.getAttribute("data-etag") || "";
       var title = document.getElementById("ed-title").value;
       var project = document.getElementById("ed-project").value.trim();
       var body = document.getElementById("ed-body").value;
@@ -162,12 +164,20 @@ function wikilinks() {
       }
       this.status = "saving…";
       var self = this;
+      var headers = { "Content-Type": "application/json" };
+      if (etag) headers["If-Match"] = etag;
       fetch("/api/notes", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: headers,
         body: JSON.stringify({ id: id, title: title, project: project, body: body, frontmatter: frontmatter, tags: tags })
-      }).then(function (r) { return r.json(); }).then(function (n) {
-        if (n.error) { self.status = "error: " + n.error; return; }
-        location.href = "/note/" + encodeURIComponent(n.id);
+      }).then(function (r) {
+        return r.json().then(function (body) { return { status: r.status, body: body }; });
+      }).then(function (res) {
+        if (res.status === 409) {
+          self.status = "conflict: this note changed on the server; reload and merge your edits";
+          return;
+        }
+        if (res.body.error) { self.status = "error: " + res.body.error; return; }
+        location.href = "/note/" + encodeURIComponent(res.body.id);
       }).catch(function () { self.status = "save failed"; });
     },
     onKeyup(e) {

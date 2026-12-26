@@ -66,7 +66,9 @@ podman-compose -f compose.yml up -d  # pulls engram + engram-migrate from GHCR
 
 `ENGRAM_DIMS` sets the database vector width. The migration changes the
 column when this value differs. A change clears the existing vectors but
-keeps the notes. Run `engram reembed -full` after a change. Set
+keeps the notes. When vectors already exist, the migration refuses this
+destructive change unless `ENGRAM_CONFIRM_DIMS_CHANGE=1` is set; unset it
+afterward. Run `engram reembed -full` after a change. Set
 `ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports a
 `dimensions` request field.
 
@@ -140,6 +142,10 @@ shared/provider key for that endpoint.
   `POST /api/reembed`, `GET /api/stats`, `GET /api/health`. Health is a
   cheap liveness probe returning only `{"status":"ok"}`; stats reports
   `notes_missing_vector`.
+  `GET /api/notes/{id}` returns an `ETag`; send it back as `If-Match` on
+  `POST /api/notes` to reject an overwrite if another writer changed the
+  note. The body may instead carry `if_hash` with the `content_hash` from a
+  previous read. Both forms return `409` on conflict.
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.

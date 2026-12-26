@@ -19,6 +19,7 @@ type Config struct {
 	DSN                  string
 	DBSSLMode            string // sslmode used when DSN is assembled from ENGRAM_DB_*
 	Dims                 int
+	ConfirmDimsChange    bool // required when changing an existing vector width
 	Addr                 string
 	AuthToken            string   // bearer token required on /mcp, /api, and the UI when set
 	AllowUnauthenticated bool     // explicit opt-out of the non-loopback auth requirement
@@ -89,6 +90,7 @@ func (c *Config) Resolve() {
 		c.EmbedDimensions = envInt("ENGRAM_EMBED_DIMENSIONS", 0)
 	}
 	c.EmbedURLs = splitCSV(env("ENGRAM_EMBED_URL", "http://127.0.0.1:1234"))
+	c.ConfirmDimsChange = envBool("ENGRAM_CONFIRM_DIMS_CHANGE", false)
 	c.CompleteURLs = splitCSV(env("ENGRAM_COMPLETE_URL", ""))
 	c.APIKey = env("ENGRAM_API_KEY", "")
 	c.EmbedAPIKey = env("ENGRAM_EMBED_API_KEY", c.APIKey)
@@ -139,6 +141,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Dims <= 0 {
 		return fmt.Errorf("ENGRAM_DIMS/-dims must be positive, got %d", c.Dims)
+	}
+	if c.Dims > 2000 {
+		return fmt.Errorf("ENGRAM_DIMS/-dims must be at most 2000: the pgvector HNSW index cannot index more than 2000 dimensions; set the provider-side ENGRAM_EMBED_DIMENSIONS to 2000 or fewer, or use halfvec for larger models")
 	}
 	if c.EmbedDimensions < 0 {
 		return fmt.Errorf("ENGRAM_EMBED_DIMENSIONS/-embed-dimensions must not be negative, got %d", c.EmbedDimensions)

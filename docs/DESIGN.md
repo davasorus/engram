@@ -201,6 +201,10 @@ resurrect it on the next patch.
   `POST /api/notes` accepts `body`, first-class `tags`, and an optional
   `frontmatter` JSON object; responses include merged `frontmatter`,
   `tags`, and any response-only `warnings`.
+  `GET /api/notes/{id}` returns an `ETag`; send it as `If-Match` on
+  `POST /api/notes` to make a whole-note write conditional. The body may
+  instead carry `if_hash` with a previously read `content_hash`. Both forms
+  return `409` on conflict.
   Project-scoped IDs are `project/slug`, so REST path parameters must be
   URL-encoded (e.g. `/api/notes/my-project%2Fmy-note`); the CLI escapes IDs
   and the web UI uses multi-segment `/note/{id...}` routes.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // ErrInvalidInput marks an error as caused by bad caller input, rather than
@@ -25,6 +26,23 @@ var ErrNotConfigured = errors.New("not configured")
 // ErrConflict marks a conditional write that lost a race: the note changed
 // between the read and the write. Callers should re-read and retry.
 var ErrConflict = errors.New("note was changed by another writer")
+
+// ErrEmbeddingModelConflict marks a write from a process whose configured
+// embedding model differs from the model currently recorded in the store.
+// Running two processes with different models would otherwise corrupt the
+// vector index for each other.
+var ErrEmbeddingModelConflict = errors.New("embedding model does not match stored model")
+
+func IsEmbeddingModelConflict(err error) bool {
+	return errors.Is(err, ErrEmbeddingModelConflict)
+}
+
+// conflictError preserves a specific explanation while still matching
+// ErrConflict through errors.Is.
+type conflictError struct{ msg string }
+
+func (e *conflictError) Error() string        { return e.msg }
+func (e *conflictError) Is(target error) bool { return target == ErrConflict }
 
 // IsConflict reports whether err represents a lost write race.
 func IsConflict(err error) bool { return errors.Is(err, ErrConflict) }
@@ -121,6 +139,12 @@ func validateWriteInput(in WriteInput) error {
 	}
 	if len(in.Body) > MaxBodyLen {
 		return invalidf("body exceeds %d bytes", MaxBodyLen)
+	}
+	if !utf8.ValidString(in.Title) || !utf8.ValidString(in.Body) {
+		return invalidf("title and body must be valid UTF-8")
+	}
+	if strings.ContainsRune(in.Title, '\x00') || strings.ContainsRune(in.Body, '\x00') {
+		return invalidf("title and body must not contain NUL bytes")
 	}
 	if in.ID != "" {
 		if err := validateID(in.ID); err != nil {

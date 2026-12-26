@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,10 +36,9 @@ type PoolConfig struct {
 	MaxConnIdleTime time.Duration // pgxpool default: 30m
 }
 
-// Open connects to Postgres, ensures the pgvector extension and schema exist,
-// and returns a Store. dims is the embedding dimensionality (e.g. 768 for
-// nomic-embed-text). The vector column is created at this width; changing
-// models with a different width requires a migration (see docs).
+// Open connects to Postgres and returns a Store. dims is the embedding
+// dimensionality (e.g. 768 for nomic-embed-text). The vector column is owned
+// by Liquibase; changing models with a different width requires a migration.
 func Open(ctx context.Context, dsn string, dims int) (*Postgres, error) {
 	return OpenWithPool(ctx, dsn, dims, PoolConfig{})
 }
@@ -133,7 +133,7 @@ SELECT EXISTS (
 				"(see docs/MIGRATIONS.md) before starting engram", col)
 		}
 	}
-	for _, table := range []string{"note_revisions", "note_tombstones"} {
+	for _, table := range []string{"note_revisions", "note_tombstones", "embedding_meta"} {
 		var exists bool
 		if err := p.pool.QueryRow(ctx, `
 SELECT EXISTS (
@@ -148,10 +148,36 @@ SELECT EXISTS (
 				"(see docs/MIGRATIONS.md) before starting engram", table)
 		}
 	}
+	return p.checkVectorWidth(ctx)
+}
+
+// checkVectorWidth catches a common deployment mistake early: ENGRAM_DIMS was
+// changed but the migration did not run. A migrated column with vectors is
+// only accepted when the operator explicitly confirms the destructive change.
+func (p *Postgres) checkVectorWidth(ctx context.Context) error {
+	var width int
+	err := p.pool.QueryRow(ctx, `
+SELECT atttypmod
+FROM pg_attribute
+WHERE attrelid = 'notes'::regclass AND attname = 'embedding'`).Scan(&width)
+	if err != nil {
+		return fmt.Errorf("schema vector-width check failed: %w", err)
+	}
+	if width != p.dims {
+		return fmt.Errorf("ENGRAM_DIMS=%d does not match notes.embedding vector(%d); "+
+			"run Liquibase with -Ddims=%d to migrate the schema before starting engram "+
+			"(changing width clears vectors)", p.dims, width, p.dims)
+	}
 	return nil
 }
 
 func (p *Postgres) Close() error { p.pool.Close(); return nil }
+
+// Ping is a DB-7 liveness check: it avoids the aggregate query set that
+// /api/stats needs.
+func (p *Postgres) Ping(ctx context.Context) error {
+	return p.pool.Ping(ctx)
+}
 
 // --- Store implementation ---------------------------------------------------
 
@@ -224,6 +250,9 @@ func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
 	if err := checkExpected(ctx, tx, n); err != nil {
 		return err
 	}
+	if err := checkEmbeddingModel(ctx, tx, n); err != nil {
+		return err
+	}
 	if !n.SkipRevision {
 		if err := recordBaseline(ctx, tx, n.ID); err != nil {
 			return err
@@ -293,12 +322,66 @@ func checkExpected(ctx context.Context, tx pgx.Tx, n core.Note) error {
 		return nil
 	}
 	var same bool
-	err := tx.QueryRow(ctx, `SELECT updated=$2 AND content_hash=$3 FROM notes WHERE id=$1`,
-		n.ID, n.Expect.Updated, n.Expect.ContentHash).Scan(&same)
+	var err error
+	if n.Expect.Updated.IsZero() {
+		err = tx.QueryRow(ctx, `SELECT content_hash=$2 FROM notes WHERE id=$1`,
+			n.ID, n.Expect.ContentHash).Scan(&same)
+	} else {
+		err = tx.QueryRow(ctx, `
+SELECT date_trunc('microsecond', updated) = date_trunc('microsecond', $2::timestamptz)
+       AND content_hash=$3
+FROM notes WHERE id=$1`,
+			n.ID, n.Expect.Updated, n.Expect.ContentHash).Scan(&same)
+	}
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !same) {
 		return core.ErrConflict
 	}
 	return err
+}
+
+// checkEmbeddingModel prevents a process with a different configured model
+// from writing over vectors owned by another process. It runs inside the same
+// transaction as the upsert, so a concurrent model transition cannot slip
+// between the check and the write. The advisory lock is shared with the
+// resolver, which serializes model transitions with in-flight writes.
+func checkEmbeddingModel(ctx context.Context, tx pgx.Tx, n core.Note) error {
+	if n.ExpectedEmbeddingModel == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('embedding_model_generation', 0))`); err != nil {
+		return err
+	}
+	var model string
+	err := tx.QueryRow(ctx, `SELECT model FROM embedding_meta WHERE id=TRUE`).Scan(&model)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Empty model means the store has not been initialized by a write yet;
+	// this process is allowed to claim it.
+	if model == "" {
+		return nil
+	}
+	if model != n.ExpectedEmbeddingModel {
+		return &embeddingModelConflict{stored: model, configured: n.ExpectedEmbeddingModel}
+	}
+	return nil
+}
+
+type embeddingModelConflict struct {
+	stored     string
+	configured string
+}
+
+func (e *embeddingModelConflict) Error() string {
+	return "embedding model " + strconv.Quote(e.configured) +
+		" does not match stored model " + strconv.Quote(e.stored) +
+		"; another process is using a different model"
+}
+func (e *embeddingModelConflict) Is(target error) bool {
+	return target == core.ErrEmbeddingModelConflict
 }
 
 // recordBaseline snapshots the current row before its first tracked change.
@@ -320,6 +403,25 @@ WHERE id=$1 AND NOT EXISTS (SELECT 1 FROM note_revisions WHERE note_id=$1)`,
 // UpdateVector stores a rebuilt vector and links if the note still holds the
 // title and body they were derived from. It never creates a note, touches
 // content columns, or appends a revision.
+// CheckVersion verifies a note version under the per-note write lock. It is
+// used by conditional no-op writes so a concurrent edit cannot be missed
+// just because the submitted content was unchanged.
+func (p *Postgres) CheckVersion(ctx context.Context, id string, version core.NoteVersion) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := noteRevisionLock(ctx, tx, id); err != nil {
+		return err
+	}
+	n := core.Note{ID: id, Expect: &version}
+	if err := checkExpected(ctx, tx, n); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (p *Postgres) UpdateVector(ctx context.Context, n core.Note) (bool, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -327,6 +429,12 @@ func (p *Postgres) UpdateVector(ctx context.Context, n core.Note) (bool, error) 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := noteRevisionLock(ctx, tx, n.ID); err != nil {
+		return false, err
+	}
+	if err := checkExpected(ctx, tx, n); err != nil {
+		return false, err
+	}
+	if err := checkEmbeddingModel(ctx, tx, n); err != nil {
 		return false, err
 	}
 	var emb any
@@ -757,7 +865,10 @@ func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
 	if err != nil {
 		return nil, err
 	}
-	n.Links, _ = p.outgoingLinks(ctx, id)
+	n.Links, err = p.outgoingLinks(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	return n, nil
 }
 
@@ -945,6 +1056,46 @@ func (p *Postgres) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.N
 	return notes, nil
 }
 
+// ExportSnapshot returns all notes matching q from one REPEATABLE READ
+// snapshot, ordered by ID so concurrent updates cannot move a row to a page
+// the export has already passed.
+func (p *Postgres) ExportSnapshot(ctx context.Context, q core.ListQuery) ([]core.Note, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	where, args, next := filterSQL(q.Filter, 1)
+	var sb strings.Builder
+	sb.WriteString(`SELECT ` + noteColumns + ` FROM notes`)
+	sb.WriteString(where)
+	// ID ordering is stable for the lifetime of the snapshot: concurrent
+	// updates cannot move a row to a page the export has already passed.
+	sb.WriteString(` ORDER BY id ASC`)
+	if q.Limit > 0 {
+		limitPh := fmt.Sprintf("$%d", next)
+		args = append(args, q.Limit)
+		next++
+		sb.WriteString(` LIMIT ` + limitPh)
+	}
+	if q.Offset > 0 {
+		offPh := fmt.Sprintf("$%d", next)
+		args = append(args, q.Offset)
+		sb.WriteString(` OFFSET ` + offPh)
+	}
+	notes, err := p.scanManyTx(ctx, tx, sb.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := hydrateLinksQuery(ctx, tx, notes); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return notes, nil
+}
+
 // ListAfter returns up to `limit` notes whose ID is lexicographically greater
 // than `afterID`, ordered by ID asc. It is used for cursor-based pagination
 // in bulk operations (e.g. reembedAll) so that concurrent writes cannot cause
@@ -959,6 +1110,14 @@ FROM notes
 WHERE id > $1
 ORDER BY id ASC
 LIMIT $2`, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return p.scanMany(rows)
+}
+
+func (p *Postgres) scanManyTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]core.Note, error) {
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -995,6 +1154,10 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 // Search result rows do not carry links, but callers rely on Note.Links for
 // MCP context controls (include_links) and link suggestions.
 func (p *Postgres) hydrateLinks(ctx context.Context, notes []core.Note) error {
+	return hydrateLinksQuery(ctx, p.pool, notes)
+}
+
+func hydrateLinksQuery(ctx context.Context, q queryer, notes []core.Note) error {
 	if len(notes) == 0 {
 		return nil
 	}
@@ -1002,7 +1165,7 @@ func (p *Postgres) hydrateLinks(ctx context.Context, notes []core.Note) error {
 	for _, n := range notes {
 		ids = append(ids, n.ID)
 	}
-	rows, err := p.pool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT src, dst FROM links WHERE src = ANY($1) ORDER BY src, dst`, ids)
 	if err != nil {
 		return err
@@ -1081,6 +1244,51 @@ ON CONFLICT (id) DO UPDATE SET
   model = EXCLUDED.model, generation = EXCLUDED.generation, updated = now()`,
 		model, generation)
 	return err
+}
+
+// ResolveEmbeddingState atomically records a non-empty configured model. If
+// another process already recorded a different model, its generation is
+// advanced, not silently reused. The subsequent write's model check prevents
+// the previous process from committing vectors under the new generation.
+func (p *Postgres) ResolveEmbeddingState(ctx context.Context, model string) (core.EmbeddingState, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return core.EmbeddingState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('embedding_model_generation', 0))`); err != nil {
+		return core.EmbeddingState{}, err
+	}
+	var st core.EmbeddingState
+	err = tx.QueryRow(ctx, `SELECT model, generation FROM embedding_meta WHERE id=TRUE FOR UPDATE`).
+		Scan(&st.Model, &st.Generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		st = core.EmbeddingState{Model: model, Generation: 1}
+		if _, err := tx.Exec(ctx, `
+INSERT INTO embedding_meta (id, model, generation, updated)
+VALUES (TRUE, $1, $2, now())`, model, st.Generation); err != nil {
+			return core.EmbeddingState{}, err
+		}
+		return st, tx.Commit(ctx)
+	}
+	if err != nil {
+		return core.EmbeddingState{}, err
+	}
+	if st.Generation <= 0 {
+		st.Generation = 1
+	}
+	if st.Model != model {
+		if st.Model != "" {
+			st.Generation++
+		}
+		st.Model = model
+		if _, err := tx.Exec(ctx, `
+UPDATE embedding_meta SET model=$1, generation=$2, updated=now() WHERE id=TRUE`,
+			st.Model, st.Generation); err != nil {
+			return core.EmbeddingState{}, err
+		}
+	}
+	return st, tx.Commit(ctx)
 }
 
 func (p *Postgres) Stats(ctx context.Context) (core.Stats, error) {

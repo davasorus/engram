@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/davasorus/engram/internal/core"
 	"github.com/davasorus/engram/internal/portability"
@@ -60,10 +61,13 @@ func (a *API) Routes() *http.ServeMux {
 	return mux
 }
 
-func (a *API) health(w http.ResponseWriter, _ *http.Request) {
-	// Health is intentionally a cheap liveness probe. Counts and embedder
-	// status live at /api/stats so a load balancer does not run the full
-	// statistics query set on every probe.
+func (a *API) health(w http.ResponseWriter, r *http.Request) {
+	// DB-7: liveness uses a cheap ping rather than the aggregate statistics
+	// query set. Counts and embedder status live at /api/stats.
+	if _, err := a.eng.HealthLive(r.Context()); err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
@@ -133,11 +137,22 @@ type writeBody struct {
 	Body        string         `json:"body"`
 	Frontmatter map[string]any `json:"frontmatter"`
 	Tags        []string       `json:"tags"`
+	IfHash      string         `json:"if_hash"`
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	dec := json.NewDecoder(r.Body)
+	// encoding/json replaces malformed UTF-8 with U+FFFD instead of
+	// returning an error. Read the raw request first so CORE-8 validation
+	// can reject invalid input before the decoder loses it.
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if !utf8.Valid(raw) {
+		return errInvalidUTF8
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -153,20 +168,43 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+var errInvalidUTF8 = errors.New("request body must be valid UTF-8")
+
 func (a *API) write(w http.ResponseWriter, r *http.Request) {
 	var b writeBody
 	if err := decodeJSONBody(w, r, &b); err != nil {
 		writeErr(w, http.StatusBadRequest, bodyDecodeErr(wrapMaxBytesError(err)))
 		return
 	}
-	n, err := a.eng.Write(r.Context(), core.WriteInput{
+	in := core.WriteInput{
 		ID: b.ID, Project: b.Project, Title: b.Title, Body: b.Body,
 		Frontmatter: b.Frontmatter, Tags: b.Tags,
-	})
+	}
+	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+	if b.IfHash != "" {
+		ifMatch = strings.TrimSpace(b.IfHash)
+	}
+	if ifMatch != "" {
+		if b.IfHash != "" {
+			// if_hash is a content hash, not an ETag. A stale value
+			// must conflict even if the timestamp is unknown.
+			in.Expect = &core.NoteVersion{ContentHash: b.IfHash}
+		} else {
+			expected, err := core.ParseETag(ifMatch)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid If-Match")
+				return
+			}
+			in.Expect = expected
+		}
+	}
+	n, err := a.eng.Write(r.Context(), in)
 	if err != nil {
 		writeEngErr(w, r, err)
 		return
 	}
+	n.ETag = n.ETagValue()
+	w.Header().Set("ETag", n.ETag)
 	writeJSON(w, http.StatusOK, n)
 }
 
@@ -180,6 +218,7 @@ func (a *API) get(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "note not found")
 		return
 	}
+	w.Header().Set("ETag", n.ETagValue())
 	writeJSON(w, http.StatusOK, n)
 }
 
@@ -464,53 +503,25 @@ func (a *API) export(w http.ResponseWriter, r *http.Request) {
 			writeEngErr(w, r, err)
 			return
 		}
-		// A full export means the whole matching vault, not one default
-		// list page. Walk the keyset cursor until exhausted, honoring an
-		// optional caller-provided total note limit.
-		var cursor *core.NoteCursor
-		noteCount := 0
-		for {
-			pageSize := core.MaxListLimit
-			if limit > 0 {
-				remaining := limit - noteCount
-				if remaining <= 0 {
-					break
+		notes, err := a.eng.ExportNotes(r.Context(), core.ListQuery{Filter: filter, Limit: limit})
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		for _, n := range notes {
+			if include == "history" {
+				recs, found, err := a.exportOneHistory(r, n.ID)
+				if err != nil {
+					writeEngErr(w, r, err)
+					return
 				}
-				if remaining < pageSize {
-					pageSize = remaining
-				}
-			}
-			page, err := a.eng.ListPage(r.Context(), core.ListQuery{
-				Filter: filter, Limit: pageSize, After: cursor,
-			})
-			if err != nil {
-				writeEngErr(w, r, err)
-				return
-			}
-			for _, n := range page.Notes {
-				if include == "history" {
-					recs, found, err := a.exportOneHistory(r, n.ID)
-					if err != nil {
-						writeEngErr(w, r, err)
-						return
-					}
-					if found {
-						records = append(records, recs...)
-					} else {
-						records = append(records, portability.NoteRecord(n))
-					}
+				if found {
+					records = append(records, recs...)
 				} else {
 					records = append(records, portability.NoteRecord(n))
 				}
-				noteCount++
-			}
-			if page.NextCursor == "" || (limit > 0 && noteCount >= limit) {
-				break
-			}
-			cursor, err = core.DecodeCursor(page.NextCursor)
-			if err != nil {
-				writeEngErr(w, r, err)
-				return
+			} else {
+				records = append(records, portability.NoteRecord(n))
 			}
 		}
 		if include == "history" {
@@ -767,7 +778,7 @@ func writeEngErr(w http.ResponseWriter, r *http.Request, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case core.IsNotFound(err):
 		writeErr(w, http.StatusNotFound, err.Error())
-	case core.IsConflict(err):
+	case core.IsConflict(err), core.IsEmbeddingModelConflict(err):
 		writeErr(w, http.StatusConflict, err.Error())
 	case core.IsNotConfigured(err):
 		writeErr(w, http.StatusNotImplemented, err.Error())

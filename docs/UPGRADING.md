@@ -56,10 +56,13 @@ podman logs engram-migrate                        # Liquibase "Update successful
 
 ### Change the embedding width
 
-Set `ENGRAM_DIMS` to the new output width before you run `up`. The migration
-changes the `vector(N)` column and clears the existing vectors. It keeps the
-notes and their metadata. Set `ENGRAM_EMBED_DIMENSIONS` to the same value when
-the provider supports the `dimensions` request field.
+Set `ENGRAM_DIMS` to the new output width before you run `up`, and set
+`ENGRAM_CONFIRM_DIMS_CHANGE=1` for the migration step when the database
+already has vectors. The migration changes the `vector(N)` column and clears
+the existing vectors. It keeps the notes and their metadata. Unset
+`ENGRAM_CONFIRM_DIMS_CHANGE` after the migration. Set
+`ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports the
+`dimensions` request field.
 
 Migration 004 also records embedding-model provenance. A same-width model
 swap cannot be detected from the `vector(N)` type, so engram stores the model
