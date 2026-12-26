@@ -17,10 +17,16 @@ The schema is defined in exactly one place:
 - `db/changelog/changes/*.yaml` — the Liquibase YAML changesets.
 
 That directory is baked into a migration image
-(`db/Dockerfile`: `FROM docker.io/liquibase/liquibase:4.29` plus
-`COPY db/changelog/`). Every deployment path uses this one image, so the
-changelog is never duplicated or hand-copied anywhere. There are no bind
-mounts and no ConfigMaps that hold SQL.
+(`db/Dockerfile`: `FROM docker.io/liquibase/liquibase:5.0` plus the PostgreSQL
+JDBC driver and `COPY db/changelog/`). Every deployment path uses this one
+image, so the changelog is never duplicated or hand-copied anywhere. There are
+no bind mounts and no ConfigMaps that hold SQL.
+
+Liquibase 5.0 no longer bundles database drivers, so the image installs a
+checksum-pinned PostgreSQL JDBC driver. It also preserves the Liquibase 4.x
+working directory and search path, keeping the established
+`--changelog-file=changelog/changelog-master.yaml` invocation unchanged across
+compose, Kubernetes, and CI.
 
 ## Changeset conventions
 
