@@ -439,6 +439,7 @@ jobs:
           ENGRAM_TEST_MIGRATED=1 ENGRAM_TEST_DSN="$dsn?sslmode=disable" \
             go test -tags=integration -run '^TestLiquibaseSchemaMatchesTestContract$' ./internal/store/
           sql "INSERT INTO notes (id, title, body, embedding) VALUES ('schema-contract-vector', 'vector', 'vector', ('[' || repeat('0,', 767) || '0]')::vector)"
+          if migrate 1024; then
             echo "unconfirmed dimension change unexpectedly succeeded" >&2
             exit 1
           fi
