@@ -5,7 +5,7 @@
   "dependencies": {
     "alpinejs": "3.17.6",
     "htmx.org": "2.0.11",
-    "katex": "0.16.47",
+    "katex": "0.19.1",
     "mermaid": "10.9.8"
   },
   "scripts": {
