@@ -113,8 +113,9 @@ func excerpt(body string, n int) string {
 	b = mdNoiseRe.ReplaceAllString(b, " ")
 	b = wsRe.ReplaceAllString(b, " ")
 	b = strings.TrimSpace(b)
-	if len(b) > n {
-		b = strings.TrimSpace(b[:n]) + "…"
+	runes := []rune(b)
+	if len(runes) > n {
+		b = strings.TrimSpace(string(runes[:n])) + "…"
 	}
 	return b
 }

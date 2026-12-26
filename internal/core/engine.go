@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/davasorus/engram/internal/markdown"
 )
 
 // Engine is the single source of business logic. MCP, REST, and the web UI are
@@ -89,10 +91,7 @@ func (e *Engine) WithSummarizer(sm Summarizer) *Engine {
 	return e
 }
 
-var (
-	wikilinkRe = regexp.MustCompile(`\[\[([^\]|]+)(?:\|[^\]]+)?\]\]`)
-	slugRe     = regexp.MustCompile(`[^a-z0-9]+`)
-)
+var slugRe = regexp.MustCompile(`[^a-z0-9]+`)
 
 // WriteInput is what callers supply to create/update a note. The engine derives
 // links, hash, and vector.
@@ -660,6 +659,51 @@ func (e *Engine) ListFiltered(ctx context.Context, q ListQuery) ([]Note, error) 
 		notes = []Note{}
 	}
 	return notes, nil
+}
+
+// TitleEntries returns lightweight title-prefix matches for autocomplete and
+// other type-ahead surfaces. Stores with a TitleSearcher avoid reading full
+// bodies; other stores fall back to a bounded ordinary list.
+func (e *Engine) TitleEntries(ctx context.Context, prefix, project string, limit int) ([]TitleEntry, error) {
+	prefix = strings.TrimSpace(prefix)
+	if project != "" {
+		if len([]rune(project)) > MaxProjectLen {
+			return nil, invalidf("project exceeds %d characters", MaxProjectLen)
+		}
+		if err := validateID(project); err != nil {
+			return nil, invalidf("invalid project: %s", err.Error())
+		}
+	}
+	limit = clampLimit(limit, 10, 25)
+	if ts, ok := e.store.(TitleSearcher); ok {
+		entries, err := ts.SearchTitles(ctx, prefix, project, limit)
+		if err != nil {
+			return nil, err
+		}
+		if entries == nil {
+			entries = []TitleEntry{}
+		}
+		return entries, nil
+	}
+	notes, err := e.store.List(ctx, project, MaxListLimit, 0)
+	if err != nil {
+		return nil, err
+	}
+	needle := strings.ToLower(prefix)
+	out := make([]TitleEntry, 0, limit)
+	for _, n := range notes {
+		if project != "" && n.Project != project {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(n.Title), needle) {
+			continue
+		}
+		out = append(out, TitleEntry{ID: n.ID, Project: n.Project, Title: n.Title})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // ListPage is the cursor-pagination counterpart to List. It fetches one
@@ -1345,8 +1389,8 @@ func (e *Engine) EmbeddingStatus(ctx context.Context) (EmbeddingState, bool, err
 func parseLinks(body, project string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, m := range wikilinkRe.FindAllStringSubmatch(body, -1) {
-		t := LinkID(m[1], project)
+	for _, target := range markdown.ExtractWikilinks([]byte(body), project) {
+		t := LinkID(target, project)
 		if t != "" && !seen[t] {
 			seen[t] = true
 			out = append(out, t)

@@ -210,7 +210,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           bash scripts/render-release-assets.sh "$version" .release-assets
 
-      - uses: anchore/sbom-action/download-syft@v0.24.0
+      - uses: anchore/sbom-action/download-syft@v0.24.4
 
       - name: release
         uses: goreleaser/goreleaser-action@v7

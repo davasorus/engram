@@ -40,6 +40,7 @@ func New(eng *core.Engine) *API { return &API{eng: eng} }
 func (a *API) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/search", a.search)
+	mux.HandleFunc("GET /api/titles", a.titles)
 	mux.HandleFunc("GET /api/notes", a.list)
 	mux.HandleFunc("POST /api/notes", a.write)
 	mux.HandleFunc("GET /api/notes/{id}", a.get)
@@ -90,6 +91,17 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, hits)
+}
+
+func (a *API) titles(w http.ResponseWriter, r *http.Request) {
+	values := r.URL.Query()
+	limit, _ := strconv.Atoi(values.Get("limit"))
+	entries, err := a.eng.TitleEntries(r.Context(), values.Get("prefix"), values.Get("project"), limit)
+	if err != nil {
+		writeEngErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, entries)
 }
 
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +212,10 @@ func (a *API) write(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := a.eng.Write(r.Context(), in)
 	if err != nil {
+		if core.IsConflict(err) {
+			writeConflictWithNote(w, r, a.eng, in.ID, err)
+			return
+		}
 		writeEngErr(w, r, err)
 		return
 	}
@@ -766,6 +782,19 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": strings.TrimSpace(msg)})
+}
+
+// writeConflictWithNote returns a 409 with the current server note when a
+// conditional write loses a race. This lets clients show both versions.
+func writeConflictWithNote(w http.ResponseWriter, r *http.Request, eng *core.Engine, id string, err error) {
+	body := map[string]any{"error": err.Error()}
+	if id != "" {
+		if n, readErr := eng.Read(r.Context(), id); readErr == nil && n != nil {
+			n.ETag = n.ETagValue()
+			body["note"] = n
+		}
+	}
+	writeJSON(w, http.StatusConflict, body)
 }
 
 // writeEngErr maps a core.Engine error to the correct HTTP status: 400 for

@@ -181,6 +181,20 @@ type SearchHit struct {
 	Kind  string  `json:"kind"`  // "semantic" | "keyword" | "hybrid" | "suggestion"
 }
 
+// TitleEntry is a lightweight note reference for type-ahead/autocomplete
+// surfaces. It deliberately excludes bodies and vectors.
+type TitleEntry struct {
+	ID      string `json:"id"`
+	Project string `json:"project,omitempty"`
+	Title   string `json:"title"`
+}
+
+// TitleSearcher is implemented by stores that can return title-prefix
+// matches without reading full note bodies or vectors.
+type TitleSearcher interface {
+	SearchTitles(ctx context.Context, prefix, project string, limit int) ([]TitleEntry, error)
+}
+
 // Backlink is a note that links TO the note being inspected.
 type Backlink struct {
 	ID    string `json:"id"`

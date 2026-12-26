@@ -5,8 +5,8 @@
   "dependencies": {
     "alpinejs": "3.17.6",
     "htmx.org": "2.0.11",
-    "katex": "0.16.47",
-    "mermaid": "10.9.8"
+    "katex": "0.19.1",
+    "mermaid": "13.0.0"
   },
   "scripts": {
     "assets": "sh scripts/vendor-web-assets.sh"
