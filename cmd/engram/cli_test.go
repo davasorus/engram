@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -34,7 +35,13 @@ func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
 	}
 	return &n, nil
 }
-func (m *memStore) Delete(_ context.Context, id string) error { delete(m.notes, id); return nil }
+func (m *memStore) Delete(_ context.Context, id string) error {
+	if _, ok := m.notes[id]; !ok {
+		return core.ErrNotFound
+	}
+	delete(m.notes, id)
+	return nil
+}
 func (m *memStore) List(_ context.Context, _ string, limit, offset int) ([]core.Note, error) {
 	var out []core.Note
 	for _, n := range m.notes {
@@ -126,9 +133,29 @@ func newTestServer(t *testing.T) (url string, serverArgs []string) {
 
 func runCLIForTest(t *testing.T, args []string) (stdout string, code int) {
 	t.Helper()
-	var buf bytes.Buffer
-	code = runCLI(context.Background(), &buf, args)
-	return buf.String(), code
+	return runCLICombinedForTest(t, args)
+}
+
+func runCLIStdoutForTest(t *testing.T, args []string) (stdout string, code int) {
+	t.Helper()
+	stdout, _, code = runCLIStreamsForTest(t, args)
+	return stdout, code
+}
+
+// runCLICombinedForTest keeps stdout and diagnostics together for behavior
+// tests that only care about the message. Use runCLIStreamsForTest when the
+// stdout/stderr contract matters.
+func runCLICombinedForTest(t *testing.T, args []string) (string, int) {
+	t.Helper()
+	stdout, stderr, code := runCLIStreamsForTest(t, args)
+	return stdout + stderr, code
+}
+
+func runCLIStreamsForTest(t *testing.T, args []string) (stdout, stderr string, code int) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	code = runCLIWriters(context.Background(), &outBuf, &errBuf, args)
+	return outBuf.String(), errBuf.String(), code
 }
 
 func TestCLI_ProjectScopedNote_RoundTrip(t *testing.T) {
@@ -268,6 +295,97 @@ func TestCLI_SummaryNotConfigured(t *testing.T) {
 	}
 }
 
+func TestCLI_HelpFlagExitsZeroForAllSubcommands(t *testing.T) {
+	for name := range cliCommands {
+		if name == "--help" || name == "-h" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			stdout, stderr, code := runCLIStreamsForTest(t, []string{name, "-h"})
+			if code != 0 {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			// Top-level "help" is the command that prints global usage; -h
+			// on real subcommands is handled by flag.FlagSet.
+			if name == "help" {
+				if !strings.Contains(stdout, "engram: memory service") {
+					t.Fatalf("help output missing global usage: stdout=%q stderr=%q", stdout, stderr)
+				}
+				return
+			}
+			if !strings.Contains(stderr, "Usage of") {
+				t.Fatalf("help output missing usage: stdout=%q stderr=%q", stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestCLI_InterspersedFlagsAfterPositionalArgs(t *testing.T) {
+	_, sa := newTestServer(t)
+	out, code := runCLIForTest(t, append([]string{"write", "-title", "Interspersed", "-id", "interspersed"}, sa...))
+	if code != 0 {
+		t.Fatalf("write: code=%d out=%s", code, out)
+	}
+	// -server appears after the positional ID and must still be honored.
+	out, code = runCLIForTest(t, []string{"get", "interspersed", sa[0], sa[1]})
+	if code != 0 || !strings.Contains(out, `"interspersed"`) {
+		t.Fatalf("get with trailing -server: code=%d out=%s", code, out)
+	}
+}
+
+func TestCLI_ListRequestsSummaryByDefaultAndFullOnFlag(t *testing.T) {
+	var includeBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		includeBody = r.URL.Query().Get("include_body")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	out, code := runCLIForTest(t, []string{"list", "-server", srv.URL})
+	if code != 0 {
+		t.Fatalf("list: code=%d out=%s", code, out)
+	}
+	if includeBody != "false" {
+		t.Fatalf("default include_body=%q, want false (CLI asks for summaries)", includeBody)
+	}
+
+	out, code = runCLIForTest(t, []string{"list", "-server", srv.URL, "-full"})
+	if code != 0 {
+		t.Fatalf("list -full: code=%d out=%s", code, out)
+	}
+	if includeBody != "" {
+		t.Fatalf("-full include_body = %q, want full REST default", includeBody)
+	}
+}
+
+func TestCLI_DeleteMissingNoteFails(t *testing.T) {
+	_, sa := newTestServer(t)
+	out, code := runCLIForTest(t, append(append([]string{"delete"}, sa...), "missing"))
+	if code == 0 || !strings.Contains(out, "404") || !strings.Contains(out, "not found") {
+		t.Fatalf("delete missing: code=%d out=%s", code, out)
+	}
+}
+
+func TestCLI_PurgeHistoryDryRun(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("purge body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"purged":12,"dry_run":true}`))
+	}))
+	defer srv.Close()
+	out, code := runCLIForTest(t, []string{"purge-history", "-dry-run", "-before", "2026-01-01T00:00:00Z", "-server", srv.URL})
+	if code != 0 {
+		t.Fatalf("code=%d out=%s", code, out)
+	}
+	if body["dry_run"] != true || !strings.Contains(out, `"purged": 12`) {
+		t.Fatalf("body=%v out=%s", body, out)
+	}
+}
+
 func TestCLI_UnknownCommand(t *testing.T) {
 	out, code := runCLIForTest(t, []string{"bogus"})
 	if code != 1 {
@@ -396,7 +514,7 @@ func TestCLI_HistoryRestoreTombstonesAndPurge(t *testing.T) {
 // --- Flag parse error paths ---
 
 func TestCLI_Search_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"search", "-bogus", "query"})
+	out, code := runCLIStdoutForTest(t, []string{"search", "-bogus", "query"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -417,7 +535,7 @@ func TestCLI_Search_MissingQuery(t *testing.T) {
 }
 
 func TestCLI_List_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"list", "-bogus"})
+	out, code := runCLIStdoutForTest(t, []string{"list", "-bogus"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -428,7 +546,7 @@ func TestCLI_List_FlagParseError(t *testing.T) {
 
 func TestCLI_Get_FlagParseError(t *testing.T) {
 	_, sa := newTestServer(t)
-	out, code := runCLIForTest(t, append([]string{"get", "-bogus"}, sa...))
+	out, code := runCLIStdoutForTest(t, append([]string{"get", "-bogus"}, sa...))
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -472,7 +590,7 @@ func TestCLI_Write_BodyFileError(t *testing.T) {
 
 func TestCLI_Patch_FlagParseError(t *testing.T) {
 	_, sa := newTestServer(t)
-	out, code := runCLIForTest(t, append([]string{"patch", "-bogus", "n1"}, sa...))
+	out, code := runCLIStdoutForTest(t, append([]string{"patch", "-bogus", "n1"}, sa...))
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -504,7 +622,7 @@ func TestCLI_Patch_MissingID(t *testing.T) {
 }
 
 func TestCLI_Delete_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"delete", "-bogus", "id"})
+	out, code := runCLIStdoutForTest(t, []string{"delete", "-bogus", "id"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -525,7 +643,7 @@ func TestCLI_Delete_MissingID(t *testing.T) {
 }
 
 func TestCLI_Links_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"links", "-bogus", "id"})
+	out, code := runCLIStdoutForTest(t, []string{"links", "-bogus", "id"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -546,7 +664,7 @@ func TestCLI_Links_MissingID(t *testing.T) {
 }
 
 func TestCLI_Suggest_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"suggest", "-bogus", "id"})
+	out, code := runCLIStdoutForTest(t, []string{"suggest", "-bogus", "id"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -567,7 +685,7 @@ func TestCLI_Suggest_MissingID(t *testing.T) {
 }
 
 func TestCLI_Summary_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"summary", "-bogus", "id"})
+	out, code := runCLIStdoutForTest(t, []string{"summary", "-bogus", "id"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -588,7 +706,7 @@ func TestCLI_Summary_MissingID(t *testing.T) {
 }
 
 func TestCLI_Reembed_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"reembed", "-bogus"})
+	out, code := runCLIStdoutForTest(t, []string{"reembed", "-bogus"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}
@@ -598,7 +716,7 @@ func TestCLI_Reembed_FlagParseError(t *testing.T) {
 }
 
 func TestCLI_Stats_FlagParseError(t *testing.T) {
-	out, code := runCLIForTest(t, []string{"stats", "-bogus"})
+	out, code := runCLIStdoutForTest(t, []string{"stats", "-bogus"})
 	if code != 2 {
 		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
 	}

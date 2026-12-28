@@ -29,9 +29,20 @@ type Adapter struct {
 // (e.g. from ENGRAM_MCP_TOOLS). When empty, all tools are
 // exposed. Entries are matched case-insensitively and trimmed, so a
 // human-edited "mem_search, MEM_READ " behaves as expected. Unknown entries
-// are ignored (they simply match no tool).
+// are ignored (they simply match no tool). The server version defaults to
+// "dev"; use NewWithVersion to report a release version.
 func New(eng *core.Engine, allow []string) *Adapter {
-	s := mcp.NewServer(&mcp.Implementation{Name: "engram", Version: "0.1.0"}, nil)
+	return NewWithVersion(eng, allow, "dev")
+}
+
+// NewWithVersion is New with an explicit version reported to MCP clients.
+// The running server stamps its build version here so an agent can tell
+// which engram it is talking to (OPS-7).
+func NewWithVersion(eng *core.Engine, allow []string, version string) *Adapter {
+	if strings.TrimSpace(version) == "" {
+		version = "dev"
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "engram", Version: version}, nil)
 	a := &Adapter{eng: eng, server: s, allow: normalizeAllow(allow)}
 	a.registerTools()
 	return a
@@ -187,10 +198,11 @@ var (
 		ReadOnlyHint:  true,
 		OpenWorldHint: boolPtr(false),
 	}
-	// writeAnnotations marks additive, non-destructive mutations. Destructive
-	// updates (delete, restore-overwrites-content) use destructiveAnnotations.
+	// writeAnnotations marks mutations. DestructiveHint is true even for
+	// additive writes because an upsert can replace existing content.
 	writeAnnotations = &mcp.ToolAnnotations{
-		OpenWorldHint: boolPtr(false),
+		DestructiveHint: boolPtr(true),
+		OpenWorldHint:   boolPtr(false),
 	}
 	destructiveAnnotations = &mcp.ToolAnnotations{
 		DestructiveHint: boolPtr(true),

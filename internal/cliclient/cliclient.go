@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/davasorus/engram/internal/core"
-	"github.com/davasorus/engram/internal/portability"
 )
 
 // Client talks to one engram server's REST API.
@@ -161,22 +160,27 @@ func (c *Client) List(ctx context.Context, project string, limit, offset int) ([
 }
 
 // SearchOptions carries the structured search filters supported by REST.
-// Zero values are omitted.
+// Zero values are omitted. Summary asks for a short excerpt instead of the
+// full body; ExcerptChars controls that excerpt (0 uses the server default).
 type SearchOptions struct {
-	Filter core.NoteFilter
-	Query  string
-	Limit  int
-	Kind   string
+	Filter       core.NoteFilter
+	Query        string
+	Limit        int
+	Kind         string
+	Summary      bool
+	ExcerptChars int
 }
 
 // ListOptions carries list filters and an optional keyset page request.
 // Paginate asks for the first cursor page; Cursor continues a prior page.
 type ListOptions struct {
-	Filter   core.NoteFilter
-	Limit    int
-	Offset   int
-	Cursor   string
-	Paginate bool
+	Filter       core.NoteFilter
+	Limit        int
+	Offset       int
+	Cursor       string
+	Paginate     bool
+	Summary      bool
+	ExcerptChars int
 }
 
 // addFilterParams encodes the shared filter contract into query parameters.
@@ -223,6 +227,12 @@ func (c *Client) SearchFiltered(ctx context.Context, opts SearchOptions) ([]core
 	if opts.Kind != "" {
 		q.Set("kind", opts.Kind)
 	}
+	if opts.Summary {
+		q.Set("include_body", "false")
+	}
+	if opts.ExcerptChars > 0 {
+		q.Set("excerpt_chars", strconv.Itoa(opts.ExcerptChars))
+	}
 	var out []core.SearchHit
 	err := c.do(ctx, http.MethodGet, "/api/search?"+q.Encode(), nil, &out)
 	return out, err
@@ -241,6 +251,12 @@ func (c *Client) ListFiltered(ctx context.Context, opts ListOptions) (core.NoteP
 	}
 	if opts.Offset > 0 {
 		q.Set("offset", strconv.Itoa(opts.Offset))
+	}
+	if opts.Summary {
+		q.Set("include_body", "false")
+	}
+	if opts.ExcerptChars > 0 {
+		q.Set("excerpt_chars", strconv.Itoa(opts.ExcerptChars))
 	}
 	paginate := opts.Paginate || opts.Cursor != ""
 	if paginate {
@@ -426,19 +442,20 @@ func (c *Client) Export(ctx context.Context, opts ExportOptions, w io.Writer) er
 		}
 		return fmt.Errorf("%s: %s", resp.Status, truncate(strings.TrimSpace(string(raw)), maxErrorBytes))
 	}
-	lw := &limitedWriter{w: w, remaining: maxExportBytes}
-	if _, err := io.Copy(lw, resp.Body); err != nil {
-		return err
+	if maxExportBytes > 0 {
+		lw := &limitedWriter{w: w, remaining: maxExportBytes}
+		if _, err := io.Copy(lw, resp.Body); err != nil {
+			return err
+		}
+		return nil
 	}
-	return nil
+	_, err = io.Copy(w, resp.Body)
+	return err
 }
 
-// limitedWriter accepts at most remaining bytes and then returns an error.
-// Export is streamed, so the bound has to be enforced while copying rather
-// than after a potentially oversized file has already been written.
-// maxExportBytes is a variable so tests can exercise the bound with a small
-// payload; production uses portability.MaxExportBytes.
-var maxExportBytes = portability.MaxExportBytes
+// maxExportBytes is a test hook for the optional client-side export bound.
+// Zero (the production default) means the CLI streams an export of any size.
+var maxExportBytes int
 
 type limitedWriter struct {
 	w         io.Writer
@@ -513,14 +530,37 @@ func (c *Client) Import(ctx context.Context, format, policy string, dryRun bool,
 
 // PurgeHistory calls POST /api/revisions/purge.
 func (c *Client) PurgeHistory(ctx context.Context, before time.Time) (int, error) {
-	payload, err := json.Marshal(map[string]string{"before": before.UTC().Format(time.RFC3339)})
+	return c.PurgeHistoryWithOptions(ctx, before, false)
+}
+
+// PurgeHistoryWithOptions is PurgeHistory with a dry-run mode. The response
+// always reports the number of revisions that were (or would be) removed.
+func (c *Client) PurgeHistoryWithOptions(ctx context.Context, before time.Time, dryRun bool) (int, error) {
+	payload := map[string]string{"before": before.UTC().Format(time.RFC3339)}
+	if dryRun {
+		raw, err := json.Marshal(struct {
+			Before string `json:"before"`
+			DryRun bool   `json:"dry_run"`
+		}{Before: payload["before"], DryRun: true})
+		if err != nil {
+			return 0, err
+		}
+		var out struct {
+			Purged int `json:"purged"`
+		}
+		if err := c.do(ctx, http.MethodPost, "/api/revisions/purge", bytes.NewReader(raw), &out); err != nil {
+			return 0, err
+		}
+		return out.Purged, nil
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return 0, err
 	}
 	var out struct {
 		Purged int `json:"purged"`
 	}
-	if err := c.do(ctx, http.MethodPost, "/api/revisions/purge", bytes.NewReader(payload), &out); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/revisions/purge", bytes.NewReader(raw), &out); err != nil {
 		return 0, err
 	}
 	return out.Purged, nil

@@ -13,6 +13,19 @@ import (
 	"time"
 )
 
+// NormalizeBaseURL accepts a provider base URL in the forms operators
+// commonly paste from gateway documentation. The embed and complete clients
+// append "/v1/..." themselves, so a trailing "/v1" (or "/v1/") would produce
+// a broken "/v1/v1/embeddings" path. Strip it once, after trailing slashes,
+// while leaving unrelated paths such as "/openai" untouched.
+func NormalizeBaseURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(strings.ToLower(u), "/v1") {
+		u = strings.TrimRight(u[:len(u)-len("/v1")], "/")
+	}
+	return u
+}
+
 // NewProviderClient builds the HTTP client used for embedding/completion
 // requests. Redirects are limited to a handful and must stay on the same
 // host; a redirect may not downgrade https to http, point at a

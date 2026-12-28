@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
@@ -34,6 +35,28 @@ type PoolConfig struct {
 	MinConns        int32         // pgxpool default: 0
 	MaxConnLifetime time.Duration // pgxpool default: unlimited
 	MaxConnIdleTime time.Duration // pgxpool default: 30m
+}
+
+// RetryableOpen reports whether a failed OpenWithPool call represents a
+// transient condition worth retrying. PostgreSQL startup ("the database
+// system is starting up"), connection resets, and timeouts are transient;
+// malformed DSNs and authentication failures will fail identically on every
+// attempt and should surface immediately.
+func RetryableOpen(err error) bool {
+	if err == nil {
+		return false
+	}
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// 28xxx = invalid authorization specification; retrying a bad
+		// password only delays the failure.
+		return !strings.HasPrefix(pgErr.Code, "28")
+	}
+	return true
 }
 
 // Open connects to Postgres and returns a Store. dims is the embedding
@@ -523,7 +546,7 @@ func (p *Postgres) Delete(ctx context.Context, id string) error {
 	}
 	n, err := scanOneTx(ctx, tx, `SELECT `+noteColumns+` FROM notes WHERE id=$1 FOR UPDATE`, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return fmt.Errorf("note %q: %w", id, core.ErrNotFound)
 	}
 	if err != nil {
 		return err
@@ -839,9 +862,7 @@ FROM note_tombstones WHERE note_id=$1`, noteID).Scan(
 	return &t, nil
 }
 
-func (p *Postgres) PurgeRevisions(ctx context.Context, before time.Time) (int, error) {
-	tag, err := p.pool.Exec(ctx, `
-DELETE FROM note_revisions r
+const purgeEligibilitySQL = `
 WHERE r.recorded_at < $1
   AND r.revision < (
     SELECT MAX(latest.revision) FROM note_revisions latest
@@ -850,11 +871,25 @@ WHERE r.recorded_at < $1
   AND NOT EXISTS (
     SELECT 1 FROM note_tombstones t
     WHERE t.note_id = r.note_id AND t.revision = r.revision
-  )`, before)
+  )`
+
+func (p *Postgres) PurgeRevisions(ctx context.Context, before time.Time) (int, error) {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM note_revisions r `+purgeEligibilitySQL, before)
 	if err != nil {
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// CountPurgeRevisions returns the number of rows PurgeRevisions would remove
+// for the same cutoff. Sharing the predicate keeps dry-run and deletion in
+// lockstep.
+func (p *Postgres) CountPurgeRevisions(ctx context.Context, before time.Time) (int, error) {
+	var n int
+	if err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM note_revisions r `+purgeEligibilitySQL, before).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {

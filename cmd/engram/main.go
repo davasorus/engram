@@ -11,15 +11,20 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/felixge/httpsnoop"
 
 	"github.com/davasorus/engram/internal/complete"
 	"github.com/davasorus/engram/internal/config"
@@ -52,6 +57,8 @@ type deps struct {
 	sleep     func(time.Duration)
 	stdio     func(ctx context.Context, s *mcp.Server) error
 	serve     func(srv *http.Server) error
+	shutdown  func(ctx context.Context, srv *http.Server) error
+	stderr    io.Writer
 }
 
 func defaultDeps() deps {
@@ -64,6 +71,10 @@ func defaultDeps() deps {
 			return s.Run(ctx, &mcp.StdioTransport{})
 		},
 		serve: func(srv *http.Server) error { return srv.ListenAndServe() },
+		shutdown: func(ctx context.Context, srv *http.Server) error {
+			return srv.Shutdown(ctx)
+		},
+		stderr: os.Stderr,
 	}
 }
 
@@ -73,22 +84,54 @@ const (
 )
 
 func main() {
+	level := slog.LevelInfo
+	if v := strings.TrimSpace(os.Getenv("ENGRAM_LOG_LEVEL")); v != "" {
+		switch strings.ToLower(v) {
+		case "debug":
+			level = slog.LevelDebug
+		case "warn", "warning":
+			level = slog.LevelWarn
+		case "error":
+			level = slog.LevelError
+		}
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
+	// Keep the standard log package on the same handler so package-level
+	// log.Printf calls from core/store remain visible and structured.
+	log.SetFlags(0)
+	log.SetOutput(slog.NewLogLogger(logger.Handler(), level).Writer())
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, defaultDeps()))
 }
 
 // run is the testable body of main: it returns the process exit code.
 func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
+	stderr := d.stderr
+	if stderr == nil {
+		// Tests and library callers that provide one output stream keep the
+		// historical combined behavior. The real binary always supplies a
+		// distinct stderr in defaultDeps.
+		stderr = stdout
+	}
 	// A recognized subcommand as the first argument runs the CLI client
-	// against a running server instead of starting one; this must be
-	// checked before flags are parsed, and before any server-only flag
-	// (like -dsn) is defined, so "engram search foo" works without
-	// colliding with the server's own flag set.
-	if len(args) > 0 && isCLICommand(args[0]) {
-		return runCLI(ctx, stdout, args)
+	// against a running server instead of starting one. "serve" is the
+	// explicit server form; bare server flags and no arguments retain the
+	// old default. An unknown bare word is a typo, not a reason to start a
+	// process and wait on Postgres (CLI-1).
+	if len(args) > 0 {
+		switch {
+		case args[0] == "serve":
+			args = args[1:]
+		case isCLICommand(args[0]):
+			return runCLIWriters(ctx, stdout, stderr, args)
+		case !strings.HasPrefix(args[0], "-"):
+			_, _ = fmt.Fprintf(stderr, "unknown command %q; run %q for a list\n", args[0], "engram help")
+			return 1
+		}
 	}
 
 	fs := flag.NewFlagSet("engram", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs.SetOutput(stderr)
 	cfg := config.DefineFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -98,6 +141,11 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		return 2
 	}
 	cfg.Resolve()
+
+	if cfg.Version {
+		_, _ = fmt.Fprintf(stdout, "engram %s (%s)\n", version, commit)
+		return 0
+	}
 
 	if cfg.Healthcheck {
 		return runHealthcheck(cfg.Addr)
@@ -121,7 +169,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	defer func() { _ = st.Close() }()
 
 	eng := newEngine(st, cfg)
-	mcpAdapter := emcp.New(eng, cfg.MCPTools)
+	mcpAdapter := emcp.NewWithVersion(eng, cfg.MCPTools, version)
 
 	// Stdio mode: expose ONLY the MCP server over stdin/stdout (for clients
 	// that spawn the process as a subprocess).
@@ -155,15 +203,41 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	log.Printf("  UI:   http://%s/", healthcheckHost(cfg.Addr))
 	log.Printf("  MCP:  http://%s/mcp/", healthcheckHost(cfg.Addr))
 	log.Printf("  REST: http://%s/api/", healthcheckHost(cfg.Addr))
-	if err := d.serve(srv); err != nil {
-		log.Printf("serve: %v", err)
-		return 1
+	// Serve in the background so a termination signal can trigger a
+	// graceful shutdown instead of cutting in-flight writes and embeddings.
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- d.serve(srv) }()
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			log.Printf("serve: %v", err)
+			return 1
+		}
+		return 0
+	case <-sigCtx.Done():
+		stop()
+		log.Printf("engram: shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		shutdown := d.shutdown
+		if shutdown == nil {
+			shutdown = func(context.Context, *http.Server) error { return nil }
+		}
+		if err := shutdown(shutdownCtx, srv); err != nil {
+			log.Printf("shutdown: %v", err)
+			return 1
+		}
+		return 0
 	}
-	return 0
 }
 
 // openStoreWithRetry connects to Postgres, retrying briefly because the
 // database may still be starting when engram launches (compose ordering).
+// Configuration/authentication errors are permanent and fail immediately;
+// retrying them for a minute only hides the real error and delays a health
+// failure (OPS-6).
 func openStoreWithRetry(ctx context.Context, d deps, cfg *config.Config) (closableStore, error) {
 	poolCfg := store.PoolConfig{
 		MaxConns:        cfg.MaxConns,
@@ -182,6 +256,9 @@ func openStoreWithRetry(ctx context.Context, d deps, cfg *config.Config) (closab
 			return st, nil
 		}
 		lastErr = err
+		if !store.RetryableOpen(err) {
+			return nil, err
+		}
 		if attempt == 1 {
 			log.Print(deployHint)
 		}
@@ -390,25 +467,19 @@ func healthcheckHost(addr string) string {
 	return net.JoinHostPort(host, port)
 }
 
-// logRequests logs each request method, path, and duration. It uses a
-// buffered channel so the HTTP handler never blocks on log output — under
-// load the channel may drop entries rather than stall the response.
+// logRequests records one structured entry per request with method, path,
+// status, and duration. It writes synchronously through slog so entries are
+// not dropped under load, and uses httpsnoop so streaming/HTTP interfaces
+// (SSE for MCP) keep working.
 func logRequests(next http.Handler) http.Handler {
-	ch := make(chan string, 64)
-	go func() {
-		for msg := range ch {
-			log.Print(msg)
-		}
-	}()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		next.ServeHTTP(w, r)
-		msg := fmt.Sprintf("%s %s (%s)", sanitizeLog(r.Method), sanitizeLog(r.URL.EscapedPath()), time.Since(start).Round(time.Millisecond))
-		select {
-		case ch <- msg:
-		default:
-			// Channel full — drop the log entry rather than block.
-		}
+		m := httpsnoop.CaptureMetrics(next, w, r)
+		slog.Info("http request",
+			"method", sanitizeLog(r.Method),
+			"path", sanitizeLog(r.URL.EscapedPath()),
+			"status", m.Code,
+			"duration", m.Duration.Round(time.Millisecond),
+		)
 	})
 }
 

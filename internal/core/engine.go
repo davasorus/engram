@@ -639,6 +639,17 @@ func (e *Engine) PurgeHistory(ctx context.Context, before time.Time) (int, error
 	return store.PurgeRevisions(ctx, before)
 }
 
+func (e *Engine) CountPurgeHistory(ctx context.Context, before time.Time) (int, error) {
+	if before.IsZero() {
+		return 0, invalidf("purge cutoff is required")
+	}
+	store, ok := e.store.(RevisionPurgeCounter)
+	if !ok {
+		return 0, ErrNotConfigured
+	}
+	return store.CountPurgeRevisions(ctx, before)
+}
+
 func (e *Engine) List(ctx context.Context, project string, limit, offset int) ([]Note, error) {
 	return e.ListFiltered(ctx, ListQuery{
 		Filter: NoteFilter{Project: project}, Limit: limit, Offset: offset,

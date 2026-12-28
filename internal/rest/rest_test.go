@@ -65,6 +65,9 @@ func (m *memStore) Delete(_ context.Context, id string) error {
 	if m.fail["Delete"] {
 		return fmt.Errorf("store error: Delete")
 	}
+	if _, ok := m.notes[id]; !ok {
+		return core.ErrNotFound
+	}
 	delete(m.notes, id)
 	return nil
 }
@@ -400,6 +403,13 @@ func (s *revisionStore) GetTombstone(_ context.Context, noteID string) (*core.To
 }
 
 func (s *revisionStore) PurgeRevisions(context.Context, time.Time) (int, error) {
+	if err := s.historyFail("PurgeRevisions"); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func (s *revisionStore) CountPurgeRevisions(context.Context, time.Time) (int, error) {
 	if err := s.historyFail("PurgeRevisions"); err != nil {
 		return 0, err
 	}
@@ -976,6 +986,118 @@ func TestListEndpoint(t *testing.T) {
 	}
 	if len(notes) != 3 {
 		t.Fatalf("expected 3 notes, got %d", len(notes))
+	}
+	// Compatibility: the original REST list response includes full bodies.
+	for _, n := range notes {
+		if n.Body == "" {
+			t.Fatalf("default list must include bodies: %+v", notes)
+		}
+	}
+}
+
+// TestListSummaryModeIsOptIn verifies the compact shape used by the CLI:
+// include_body=false removes body and adds excerpt, while the legacy default
+// and explicit include_body=true keep the original full-note shape.
+func TestListSummaryModeIsOptIn(t *testing.T) {
+	api := newAPI()
+	_, _ = writeNote(api, "Alpha", strings.Repeat("body text ", 40))
+
+	for _, tc := range []struct {
+		name        string
+		query       string
+		wantBody    bool
+		wantExcerpt bool
+	}{
+		{name: "default legacy", query: "", wantBody: true},
+		{name: "explicit full", query: "?include_body=true", wantBody: true},
+		{name: "summary", query: "?include_body=false", wantExcerpt: true},
+		{name: "summary custom excerpt", query: "?include_body=false&excerpt_chars=25", wantExcerpt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes"+tc.query, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows = %d, want 1", len(rows))
+			}
+			body, hasBody := rows[0]["body"]
+			excerpt, hasExcerpt := rows[0]["excerpt"]
+			if tc.wantBody {
+				if !hasBody || body == "" {
+					t.Fatalf("body missing in %s: %v", tc.name, rows[0])
+				}
+				if hasExcerpt {
+					t.Fatalf("unexpected excerpt in full mode: %v", rows[0])
+				}
+				return
+			}
+			if !tc.wantExcerpt {
+				t.Fatal("test case must want body or excerpt")
+			}
+			if hasBody {
+				t.Fatalf("summary leaked body: %v", rows[0])
+			}
+			if !hasExcerpt || excerpt == "" {
+				t.Fatalf("summary missing excerpt: %v", rows[0])
+			}
+		})
+	}
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes?include_body=maybe", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid include_body status = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notes?excerpt_chars=-1", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid excerpt_chars status = %d, want 400", rec.Code)
+	}
+}
+
+func TestSearchSummaryModeIsOptIn(t *testing.T) {
+	api := newAPI()
+	_, _ = writeNote(api, "Alpha", "shared keyword "+strings.Repeat("x", 100))
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=shared&kind=keyword", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var legacy []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	note := legacy[0]["note"].(map[string]any)
+	if note["body"] == "" {
+		t.Fatal("legacy search must include full body")
+	}
+	if _, ok := note["excerpt"]; ok {
+		t.Fatal("legacy search must not include excerpt")
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=shared&kind=keyword&include_body=false&excerpt_chars=20", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var summary []struct {
+		Note map[string]any `json:"note"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := summary[0].Note["body"]; ok {
+		t.Fatalf("summary leaked body: %v", summary[0].Note)
+	}
+	if excerpt, _ := summary[0].Note["excerpt"].(string); excerpt == "" {
+		t.Fatalf("summary missing excerpt: %v", summary[0].Note)
 	}
 }
 

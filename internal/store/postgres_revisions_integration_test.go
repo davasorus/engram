@@ -204,9 +204,9 @@ func TestPostgresDeleteCreatesFinalRevisionAndTombstone(t *testing.T) {
 		t.Fatalf("latest deleted revision = %+v, %v", latest, err)
 	}
 
-	// Re-deleting a missing note is a no-op and must not grow history.
-	if err := eng.Delete(ctx, n.ID); err != nil {
-		t.Fatalf("second delete: %v", err)
+	// Re-deleting a missing note reports not-found and must not grow history.
+	if err := eng.Delete(ctx, n.ID); !core.IsNotFound(err) {
+		t.Fatalf("second delete = %v, want not found", err)
 	}
 	if got := mustHistory(t, ctx, eng, n.ID); len(got) != 2 {
 		t.Fatalf("second delete changed history: %d revisions", len(got))
@@ -518,6 +518,18 @@ func TestPostgresPurgeRevisionsRetainsLatestAndTombstoned(t *testing.T) {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit backdate: %v", err)
+	}
+
+	// The dry-run count must match what the purge then removes, and must
+	// not delete anything itself.
+	for range 2 {
+		count, err := eng.CountPurgeHistory(ctx, time.Now().UTC().Add(-24*time.Hour))
+		if err != nil || count != 3 {
+			t.Fatalf("purge count = %d, %v; want 3", count, err)
+		}
+	}
+	if _, err := eng.CountPurgeHistory(ctx, time.Time{}); err == nil {
+		t.Fatal("expected zero cutoff to be rejected by count")
 	}
 
 	purged, err := eng.PurgeHistory(ctx, time.Now().UTC().Add(-24*time.Hour))

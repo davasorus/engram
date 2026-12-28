@@ -104,7 +104,7 @@ func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
 		if u == "" {
 			continue
 		}
-		cleaned = append(cleaned, strings.TrimRight(u, "/"))
+		cleaned = append(cleaned, httpx.NormalizeBaseURL(u))
 	}
 	c := &Client{
 		baseURLs: cleaned,
