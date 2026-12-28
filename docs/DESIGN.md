@@ -54,7 +54,9 @@ optional settings tune it for busier deployments: `ENGRAM_DB_MAX_CONNS`,
 `ENGRAM_DB_MIN_CONNS`, `ENGRAM_DB_CONN_MAX_LIFETIME`, and
 `ENGRAM_DB_CONN_MAX_IDLE_TIME`. Set these when you see connection
 exhaustion, or want to keep a minimum pool warm. Leave them unset to keep
-pgxpool's own defaults.
+pgxpool's own defaults. Malformed integer or duration environment values
+stop startup instead of silently using a default; an explicitly supplied
+flag takes precedence over its environment default.
 
 When the DSN is assembled from discrete `ENGRAM_DB_*` variables,
 `ENGRAM_DB_SSLMODE` controls Postgres TLS. The default is `disable` for the
@@ -215,6 +217,11 @@ resurrect it on the next patch.
   responses preserve their legacy shapes. Passing `cursor` (empty for the
   first page) to `/api/notes` returns a `{notes,next_cursor}` keyset page
   ordered by `(updated DESC, id DESC)`.
+  REST list/search responses keep full note bodies by default. The
+  `include_body=false` opt-in returns compact summaries with an `excerpt`
+  and no `body` field; `excerpt_chars` sets the excerpt length (default
+  200). `POST /api/revisions/purge` accepts `{"dry_run":true}` and
+  returns the count that would be removed without deleting.
 - **Web UI**: the server renders markdown to HTML with goldmark
   (CommonMark and GFM, extended for `[[wikilinks]]` and callouts). The
   client renders mermaid diagrams and math (KaTeX). The UI favors
@@ -228,16 +235,18 @@ resurrect it on the next patch.
 
 The `engram` binary also acts as a REST client against a running server.
 A recognized subcommand as the first argument, for example `engram search
-foo`, switches the binary to client mode. Any other invocation, for
-example `engram -addr :9000`, starts the server as before. `internal/
-cliclient` holds the HTTP calls; each subcommand in `cmd/engram/cli.go`
-issues one REST call and prints JSON or a short message. This gives a
-human a terminal-based way to manage, inspect, or debug notes, without
-the web UI or hand-written `curl` calls.
+foo`, switches the binary to client mode. `engram serve` starts the
+server explicitly. Any other flag-based invocation, for example
+`engram -addr :9000`, starts the server as before. An unknown bare word is
+a typo and exits with an error rather than starting the server.
+`internal/cliclient` holds the HTTP calls; each subcommand in
+`cmd/engram/cli.go` issues one REST call and prints JSON or a short
+message. This gives a human a terminal-based way to manage, inspect, or
+debug notes, without the web UI or hand-written `curl` calls.
 
 Subcommands: `health`, `search`, `list`, `get`, `write`, `patch`,
 `delete`, `links`, `suggest`, `summary`, `reembed`, `history`, `restore`,
-`tombstones`, `export`, `import`, `purge-history`. Each accepts a
+`tombstones`, `export`, `import`, `purge-history`, `stats`. Each accepts a
 `-server` flag (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
 Run `engram help` for the full list with per-command options.
 
@@ -247,7 +256,16 @@ Run `engram help` for the full list with per-command options.
 `-updated-before`, and `-metadata` (a JSON object). `list` also accepts
 `-offset` for legacy paging, plus `-cursor` and `-paginate` for keyset
 paging. `-paginate` returns a `{notes,next_cursor}` envelope; `-cursor`
-continues from a prior `next_cursor`.
+continues from a prior `next_cursor`. Both commands request compact
+summaries (`excerpt`, no `body`) unless `-full` is passed. On a terminal,
+`search`, `list`, and `get` render human-oriented output; redirected
+output stays JSON. `-json` forces JSON on a terminal. Flags may appear
+before or after positional arguments.
+
+`delete` and `purge-history` prompt on a terminal and accept `-yes` to
+skip confirmation. Non-interactive callers proceed without a prompt.
+`purge-history -dry-run` reports the eligible revision count without
+deleting. Errors and usage go to stderr, leaving redirected stdout clean.
 
 ## Portability
 

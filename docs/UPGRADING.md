@@ -107,6 +107,21 @@ Purging is irreversible. History exports can contain deleted and
 superseded content, so store them with the same controls as the database
 backup.
 
+Before the purge, you can count eligible revisions and confirm the
+operation explicitly:
+
+```bash
+engram purge-history -dry-run -before 2025-01-01T00:00:00Z
+engram purge-history -yes -before 2025-01-01T00:00:00Z
+# REST dry run:
+curl -X POST 'http://localhost:8088/api/revisions/purge' \
+  -H 'content-type: application/json' \
+  -d '{"before":"2025-01-01T00:00:00Z","dry_run":true}'
+```
+
+On a terminal, `purge-history` and `delete` ask for confirmation unless
+`-yes` is supplied. Non-interactive invocations proceed without prompting.
+
 ## Development upgrade (build from source)
 
 When you work on engram itself, use the dev overlay to build both images

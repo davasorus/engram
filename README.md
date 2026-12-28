@@ -72,6 +72,15 @@ afterward. Run `engram reembed -full` after a change. Set
 `ENGRAM_EMBED_DIMENSIONS` to the same value when the provider supports a
 `dimensions` request field.
 
+The server logs structured requests to stderr with method, path, status,
+and duration. `ENGRAM_LOG_LEVEL` accepts `debug`, `info` (the default),
+`warn`, or `error`. Termination signals trigger a graceful HTTP shutdown,
+so in-flight requests finish before the process exits. Invalid numeric or
+duration environment values such as `ENGRAM_DIMS=abc` or
+`ENGRAM_DB_CONN_MAX_IDLE_TIME=soon` stop startup with a clear error instead
+of silently falling back to defaults; an explicit flag overrides the
+corresponding environment value.
+
 By default engram binds `127.0.0.1:8088`. To serve other machines, set
 `ENGRAM_ADDR` (or `ENGRAM_BIND` in compose) and `ENGRAM_AUTH_TOKEN`; the
 server refuses a non-loopback listen address without a token unless
@@ -134,6 +143,11 @@ For fallback endpoint lists with different credentials, set
 positional list aligned with the URL list. An empty entry uses the
 shared/provider key for that endpoint.
 
+Provider base URLs may be configured with or without a trailing `/v1`; engram
+normalizes the base and appends `/v1/embeddings` or
+`/v1/chat/completions`, so `http://host:1234`, `http://host:1234/`, and
+`http://host:1234/v1` all reach the same endpoint.
+
 ## Interfaces
 
 - **MCP** — `POST /mcp/` for streamable HTTP. Run `engram -stdio` for a
@@ -154,13 +168,20 @@ shared/provider key for that endpoint.
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.
-  `/api/search` and `/api/notes` accept structured filters: `project`,
+`/api/search` and `/api/notes` accept structured filters: `project`,
   comma-separated `tags` (all required), RFC3339 `created_after`,
   `created_before`, `updated_after`, and `updated_before`, and `metadata`
   as a URL-encoded JSON object. List endpoints keep the legacy array
   response by default; pass a `cursor` parameter (even empty for the first
   page) to get a `{notes,next_cursor}` envelope with stable
   `(updated DESC, id DESC)` keyset pagination.
+
+  REST list and search responses keep full note bodies by default. Pass
+  `include_body=false` to receive compact summaries instead: each note has
+  an `excerpt` and no `body` field, and `excerpt_chars` controls the excerpt
+  length (default 200). `include_body=true` is the explicit legacy form.
+  `POST /api/revisions/purge` accepts `{"dry_run":true}` and returns the
+  number of revisions that would be removed without deleting them.
 - **Web UI** — browse notes, view rendered markdown (GFM, callouts, mermaid,
   KaTeX), run semantic, keyword, or hybrid search, and edit notes with a
   live-preview editor and wikilink autocomplete.
@@ -184,7 +205,14 @@ shared/provider key for that endpoint.
   engram delete meeting-notes
   ```
 
-  History and portability commands operate against the same server:
+`search` and `list` request compact summaries by default: a note's body is
+replaced by a 200-rune `excerpt`. Pass `-full` to include complete bodies.
+On a terminal, `search`, `list`, and `get` print tables and formatted
+notes; output remains JSON when piped or redirected. Use `-json` to force
+JSON on a terminal. Flags may appear before or after positional arguments,
+so both `engram get -server URL ID` and `engram get ID -server URL` work.
+
+History and portability commands operate against the same server:
 
   ```bash
   engram history meeting-notes
@@ -194,8 +222,14 @@ shared/provider key for that endpoint.
   engram export -output vault.jsonl
   engram export -include-history -output vault-history.jsonl
   engram import -file vault-history.jsonl -policy skip
+  engram purge-history -dry-run -before 2025-01-01T00:00:00Z
   engram purge-history -before 2025-01-01T00:00:00Z
   ```
+
+`delete` and `purge-history` ask for confirmation when attached to a
+terminal. Pass `-yes` to skip the prompt. Non-interactive calls proceed
+without a prompt so existing scripts keep working; use `-yes` in scripts
+for clarity and to guard against accidental terminal execution.
 
 `-include-history` exports each matching note's complete revision stream,
 plus tombstones and their recoverable history. Without it, export contains
@@ -219,6 +253,10 @@ legacy array output.
 
 Run `engram help` for the full command list. Every subcommand accepts
 `-server` (default `http://localhost:8088`, or `ENGRAM_CLI_SERVER`).
+`engram serve [server flags]` starts the service explicitly. Running with
+no arguments or with server flags also starts the service, but an unknown
+bare command now exits with an error instead of starting the server.
+`engram -version` prints the build version.
 
 ### History, retention, and portability
 
@@ -234,7 +272,9 @@ History grows until an operator purges it. `purge-history` removes revisions
 recorded before the supplied RFC3339 cutoff, while preserving each note's latest
 revision and any revision referenced by a tombstone. Purging is irreversible
 and does not affect live note content. Example: `engram purge-history -before
-2025-01-01T00:00:00Z`.
+2025-01-01T00:00:00Z`. On a terminal, confirm the count before deletion;
+`-dry-run` reports the eligible revision count without deleting, and
+`-yes` bypasses the prompt.
 
 JSONL exports are versioned, line-delimited records. The default export contains
 live notes only; `include=history` adds revision records and tombstone records.
