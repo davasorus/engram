@@ -398,6 +398,126 @@ func TestMemWrite_IfHashConflict(t *testing.T) {
 	}
 }
 
+// TestMemWrite_PreservesOmittedMetadata verifies API-7: an update that sends
+// only title/body keeps the stored tags and frontmatter instead of clearing
+// them. Explicit empty values still clear.
+func TestMemWrite_PreservesOmittedMetadata(t *testing.T) {
+	st := newFakeStore()
+	res := callTool(t, st, "mem_write", map[string]any{
+		"id": "keep", "title": "Keep", "body": "body",
+		"frontmatter": map[string]any{"owner": "agent"}, "tags": []string{"one"},
+	})
+	if res.IsError {
+		t.Fatalf("create failed: %+v", res.Content)
+	}
+	res = callTool(t, st, "mem_write", map[string]any{"id": "keep", "title": "Keep", "body": "body v2"})
+	if res.IsError {
+		t.Fatalf("update failed: %+v", res.Content)
+	}
+	var n core.Note
+	toolJSON(t, res, &n)
+	if !reflect.DeepEqual(n.Tags, []string{"one"}) {
+		t.Fatalf("tags = %v, want preserved", n.Tags)
+	}
+	if n.Frontmatter["owner"] != "agent" {
+		t.Fatalf("frontmatter = %#v, want preserved", n.Frontmatter)
+	}
+
+	res = callTool(t, st, "mem_write", map[string]any{
+		"id": "keep", "title": "Keep", "body": "body v3",
+		"tags": []string{}, "frontmatter": map[string]any{},
+	})
+	if res.IsError {
+		t.Fatalf("clearing update failed: %+v", res.Content)
+	}
+	var cleared core.Note
+	toolJSON(t, res, &cleared)
+	if len(cleared.Tags) != 0 || len(cleared.Frontmatter) != 0 {
+		t.Fatalf("explicit empty values did not clear: tags=%v frontmatter=%#v", cleared.Tags, cleared.Frontmatter)
+	}
+}
+
+// TestMemList_SummaryDefaults verifies API-1: mem_list returns excerpts by
+// default and full bodies only when include_body=true.
+func TestMemList_SummaryDefaults(t *testing.T) {
+	st := newFakeStore()
+	long := strings.Repeat("word ", 80)
+	st.notes["proj/one"] = core.Note{ID: "proj/one", Project: "proj", Title: "One", Body: long, Tags: []string{"t"}}
+	res := callTool(t, st, "mem_list", map[string]any{})
+	if res.IsError {
+		t.Fatalf("mem_list failed: %+v", res.Content)
+	}
+	var summaries []map[string]any
+	toolJSON(t, res, &summaries)
+	if len(summaries) != 1 {
+		t.Fatalf("summaries = %d", len(summaries))
+	}
+	if _, ok := summaries[0]["body"]; ok {
+		t.Fatalf("body present by default: %#v", summaries[0]["body"])
+	}
+	excerpt, _ := summaries[0]["excerpt"].(string)
+	if excerpt == "" || len([]rune(excerpt)) > defaultExcerptCharsForTest {
+		t.Fatalf("excerpt = %q", excerpt)
+	}
+	res = callTool(t, st, "mem_list", map[string]any{"include_body": true})
+	var full []map[string]any
+	toolJSON(t, res, &full)
+	if full[0]["body"] != long {
+		t.Fatalf("body = %#v, want full body", full[0]["body"])
+	}
+}
+
+const defaultExcerptCharsForTest = 200
+
+// TestToolAnnotations verifies clients can distinguish read-only and
+// destructive tools without a name allowlist.
+func TestToolAnnotations(t *testing.T) {
+	eng := core.NewEngine(newFakeStore(), fakeEmbedder{})
+	a := emcp.New(eng, nil)
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := a.Server().Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = serverSession.Close() }()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = clientSession.Close() }()
+	tools, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	seen := map[string]*mcp.Tool{}
+	for _, tool := range tools.Tools {
+		seen[tool.Name] = tool
+	}
+	readOnly := []string{"mem_search", "mem_read", "mem_links", "mem_list", "mem_stats", "mem_history", "mem_tombstones", "mem_suggest_links", "mem_summarize"}
+	for _, name := range readOnly {
+		tool := seen[name]
+		if tool == nil || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+			t.Fatalf("%s is not annotated read-only: %+v", name, tool)
+		}
+	}
+	for _, name := range []string{"mem_write", "mem_patch", "mem_delete", "mem_restore"} {
+		tool := seen[name]
+		if tool == nil || tool.Annotations == nil || tool.Annotations.ReadOnlyHint {
+			t.Fatalf("%s is annotated read-only: %+v", name, tool)
+		}
+	}
+	for _, name := range []string{"mem_delete", "mem_restore"} {
+		if tool := seen[name]; tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
+			t.Fatalf("%s is not annotated destructive", name)
+		}
+	}
+	if tool := seen["mem_links"]; tool == nil || !strings.Contains(tool.Description, "notes that link to") {
+		t.Fatalf("mem_links description is unclear: %+v", tool)
+	}
+}
+
 // --- Phase 5: HTTPHandler (5.8) ---
 
 // TestHTTPHandler_ReturnsHandler confirms HTTPHandler returns a non-nil
@@ -1218,21 +1338,37 @@ func TestMemSearch_ContextControls(t *testing.T) {
 		},
 	}
 
-	t.Run("defaults preserve body and links", func(t *testing.T) {
+	t.Run("default returns excerpt and links", func(t *testing.T) {
 		result := callSearchTool(t, store, map[string]any{"query": "test", "kind": "keyword"})
 		note := searchHitNote(t, result, 0)
-		if note["body"] != "hello world" {
-			t.Fatalf("body = %#v", note["body"])
+		if _, ok := note["body"]; ok {
+			t.Fatalf("body present by default: %#v", note["body"])
+		}
+		if note["excerpt"] != "hello world" {
+			t.Fatalf("excerpt = %#v", note["excerpt"])
 		}
 		if links, ok := note["links"].([]any); !ok || len(links) != 1 {
 			t.Fatalf("links = %#v", note["links"])
 		}
 	})
 
+	t.Run("include_body returns full body", func(t *testing.T) {
+		result := callSearchTool(t, store, map[string]any{
+			"query": "test", "kind": "keyword", "include_body": true,
+		})
+		note := searchHitNote(t, result, 0)
+		if note["body"] != "hello world" {
+			t.Fatalf("body = %#v", note["body"])
+		}
+		if _, ok := note["excerpt"]; ok {
+			t.Fatalf("excerpt present with include_body: %#v", note["excerpt"])
+		}
+	})
+
 	t.Run("excerpt and include flags", func(t *testing.T) {
 		result := callSearchTool(t, store, map[string]any{
 			"query": "test", "kind": "keyword",
-			"excerpt_chars": 5, "include_links": false,
+			"excerpt_chars": 5, "include_body": true, "include_links": false,
 		})
 		note := searchHitNote(t, result, 0)
 		if note["body"] != "hell…" {
@@ -1255,7 +1391,7 @@ func TestMemSearch_ContextControls(t *testing.T) {
 
 	t.Run("aggregate budget", func(t *testing.T) {
 		result := callSearchTool(t, store, map[string]any{
-			"query": "test", "kind": "keyword", "max_chars": 8,
+			"query": "test", "kind": "keyword", "max_chars": 8, "include_body": true,
 		})
 		first := searchHitNote(t, result, 0)["body"]
 		second := searchHitNote(t, result, 1)["body"]

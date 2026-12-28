@@ -125,6 +125,17 @@ func normalizeFrontmatter(in map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
+// frontmatterHasTags reports whether fm contains a tags key, including a
+// key with an invalid value; resolveMetadata will surface the appropriate
+// error or warning for it.
+func frontmatterHasTags(fm map[string]any) bool {
+	if fm == nil {
+		return false
+	}
+	_, ok := fm["tags"]
+	return ok
+}
+
 // frontmatterTags extracts a tags value. present reports whether the key
 // existed; valid reports whether it had a supported scalar-list shape.
 func frontmatterTags(fm map[string]any) (tags []string, present, valid bool) {

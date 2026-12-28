@@ -103,8 +103,8 @@ type searchIn struct {
 	Project       string         `json:"project,omitempty" jsonschema:"restrict to this project scope (optional; omit to search all)"`
 	Limit         int            `json:"limit,omitempty" jsonschema:"max results (default 10)"`
 	Kind          string         `json:"kind,omitempty" jsonschema:"'semantic' (default), 'keyword', or 'hybrid' (combines both)"`
-	ExcerptChars  int            `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of each note body to return; 0 returns the full body"`
-	IncludeBody   *bool          `json:"include_body,omitempty" jsonschema:"include note bodies in results (default true); set false to return metadata and scores only"`
+	ExcerptChars  int            `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of the returned excerpt (or body when include_body=true); default 200, 0 uses the default"`
+	IncludeBody   *bool          `json:"include_body,omitempty" jsonschema:"include full note bodies (default false); when false, results carry a short excerpt instead"`
 	IncludeLinks  *bool          `json:"include_links,omitempty" jsonschema:"include outgoing wikilinks in results (default true)"`
 	MaxChars      int            `json:"max_chars,omitempty" jsonschema:"total character budget for all returned note bodies; 0 means no budget"`
 	Tags          []string       `json:"tags,omitempty" jsonschema:"require all of these tags (optional)"`
@@ -122,10 +122,17 @@ type writeIn struct {
 	Project     string         `json:"project,omitempty" jsonschema:"project scope this memory belongs to; prefixes the derived id"`
 	Title       string         `json:"title" jsonschema:"note title (required)"`
 	Body        string         `json:"body" jsonschema:"markdown body; leading YAML frontmatter becomes stored metadata"`
-	Frontmatter map[string]any `json:"frontmatter,omitempty" jsonschema:"optional structured metadata; body YAML takes precedence on conflicting keys"`
-	Tags        []string       `json:"tags,omitempty" jsonschema:"optional tags; frontmatter tags take precedence when present"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty" jsonschema:"optional structured metadata; body YAML takes precedence on conflicting keys; omitted on update preserves existing metadata"`
+	Tags        []string       `json:"tags,omitempty" jsonschema:"optional tags; frontmatter tags take precedence when present; omitted on update preserves existing tags"`
 	IfHash      string         `json:"if_hash,omitempty" jsonschema:"optional content_hash from mem_read; the write fails with conflict if the note changed since that read"`
 }
+
+// preserveMetadata reports whether this write omitted tags and frontmatter
+// entirely, which means "keep the stored values" for existing notes.
+func (in writeIn) preserveMetadata() (tags, frontmatter bool) {
+	return in.Tags == nil, in.Frontmatter == nil
+}
+
 type patchIn struct {
 	ID     string `json:"id" jsonschema:"note id"`
 	OldStr string `json:"old_str" jsonschema:"exact text to replace (must be unique)"`
@@ -145,6 +152,8 @@ type listIn struct {
 	Project       string         `json:"project,omitempty" jsonschema:"restrict to this project scope (optional)"`
 	Limit         int            `json:"limit,omitempty"`
 	Offset        int            `json:"offset,omitempty"`
+	ExcerptChars  int            `json:"excerpt_chars,omitempty" jsonschema:"maximum characters of each excerpt (default 200 when omitted)"`
+	IncludeBody   *bool          `json:"include_body,omitempty" jsonschema:"include full note bodies (default false); when false, each note carries a short excerpt instead"`
 	Tags          []string       `json:"tags,omitempty" jsonschema:"require all of these tags (optional)"`
 	CreatedAfter  string         `json:"created_after,omitempty" jsonschema:"RFC3339 lower bound on creation time (optional)"`
 	CreatedBefore string         `json:"created_before,omitempty" jsonschema:"RFC3339 upper bound on creation time (optional)"`
@@ -173,6 +182,24 @@ type tombstonesIn struct {
 
 type statsIn struct{}
 
+var (
+	readOnlyAnnotations = &mcp.ToolAnnotations{
+		ReadOnlyHint:  true,
+		OpenWorldHint: boolPtr(false),
+	}
+	// writeAnnotations marks additive, non-destructive mutations. Destructive
+	// updates (delete, restore-overwrites-content) use destructiveAnnotations.
+	writeAnnotations = &mcp.ToolAnnotations{
+		OpenWorldHint: boolPtr(false),
+	}
+	destructiveAnnotations = &mcp.ToolAnnotations{
+		DestructiveHint: boolPtr(true),
+		OpenWorldHint:   boolPtr(false),
+	}
+)
+
+func boolPtr(v bool) *bool { return &v }
+
 // searchResult mirrors core.SearchHit's JSON shape while allowing mem_search's
 // context controls to omit or truncate note bodies. Body is a pointer so an
 // intentionally empty body remains visible when include_body is true, while
@@ -188,6 +215,7 @@ type searchResultNote struct {
 	Project     string         `json:"project,omitempty"`
 	Title       string         `json:"title"`
 	Body        *string        `json:"body,omitempty"`
+	Excerpt     string         `json:"excerpt,omitempty"`
 	Frontmatter map[string]any `json:"frontmatter,omitempty"`
 	Links       []string       `json:"links,omitempty"`
 	Tags        []string       `json:"tags,omitempty"`
@@ -197,8 +225,59 @@ type searchResultNote struct {
 	Warnings    []string       `json:"warnings,omitempty"`
 }
 
+// listResult shapes mem_list output. Summaries are the default; when
+// include_body=true, Body replaces Excerpt.
+type listResult struct {
+	ID          string         `json:"id"`
+	Project     string         `json:"project,omitempty"`
+	Title       string         `json:"title"`
+	Body        *string        `json:"body,omitempty"`
+	Excerpt     string         `json:"excerpt,omitempty"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Links       []string       `json:"links,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	ContentHash string         `json:"content_hash,omitempty"`
+	Created     time.Time      `json:"created"`
+	Updated     time.Time      `json:"updated"`
+}
+
+type listPageResult struct {
+	Notes      []listResult `json:"notes"`
+	NextCursor string       `json:"next_cursor,omitempty"`
+}
+
+func shapeListResults(notes []core.Note, excerptChars int, includeBody bool) []listResult {
+	out := make([]listResult, 0, len(notes))
+	for _, n := range notes {
+		item := listResult{
+			ID: n.ID, Project: n.Project, Title: n.Title,
+			Frontmatter: n.Frontmatter, Links: n.Links, Tags: n.Tags,
+			ContentHash: n.ContentHash, Created: n.Created, Updated: n.Updated,
+		}
+		if includeBody {
+			body := n.Body
+			if excerptChars > 0 {
+				body = truncateContext(body, excerptChars)
+			}
+			item.Body = &body
+		} else {
+			limit := excerptChars
+			if limit <= 0 {
+				limit = defaultExcerptChars
+			}
+			item.Excerpt = truncateContext(n.Body, limit)
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// defaultExcerptChars bounds list/search result size when the caller does
+// not opt into full bodies.
+const defaultExcerptChars = 200
+
 func shapeSearchResults(hits []core.SearchHit, in searchIn) []searchResult {
-	includeBody := in.IncludeBody == nil || *in.IncludeBody
+	includeBody := in.IncludeBody != nil && *in.IncludeBody
 	includeLinks := in.IncludeLinks == nil || *in.IncludeLinks
 	excerptChars := clampContextChars(in.ExcerptChars)
 	maxChars := clampContextChars(in.MaxChars)
@@ -230,6 +309,12 @@ func shapeSearchResults(hits []core.SearchHit, in searchIn) []searchResult {
 				}
 			}
 			result.Note.Body = &body
+		} else {
+			limit := excerptChars
+			if limit <= 0 {
+				limit = defaultExcerptChars
+			}
+			result.Note.Excerpt = truncateContext(n.Body, limit)
 		}
 		if includeLinks {
 			result.Note.Links = n.Links
@@ -271,7 +356,8 @@ func (a *Adapter) registerTools() {
 	if a.enabled("mem_search") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_search",
-			Description: "Search the agent's memory by meaning (semantic), by keyword, or with hybrid rank fusion of both. Returns ranked notes with scores. Use excerpt_chars, include_body, include_links, and max_chars to keep responses within a context budget; use mem_read for full note content.",
+			Description: "Search the agent's memory by meaning (semantic), by keyword, or with hybrid rank fusion of both. Returns ranked notes with scores. By default each result includes a short excerpt, not the full body; set include_body=true for full content, or use mem_read. Use excerpt_chars, include_links, and max_chars to control context size.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
 			filter, err := filterFromParts(in.Project, in.Tags, in.CreatedAfter, in.CreatedBefore, in.UpdatedAfter, in.UpdatedBefore, in.Metadata)
 			if err != nil {
@@ -289,6 +375,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_read",
 			Description: "Read a note from memory by id, including its markdown body and outgoing links.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, any, error) {
 			n, err := a.eng.Read(ctx, in.ID)
 			if err != nil {
@@ -304,12 +391,16 @@ func (a *Adapter) registerTools() {
 	if a.enabled("mem_write") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_write",
-			Description: "Create or update a memory note. The body is markdown; [[wikilinks]] are parsed into links, and the note is embedded for semantic search.",
+			Description: "Create or update a memory note. The body is markdown; [[wikilinks]] are parsed into links, and the note is embedded for semantic search. Omitted tags and frontmatter are preserved on update; pass an empty value to clear them.",
+			Annotations: writeAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, any, error) {
+			preserveTags, preserveFrontmatter := in.preserveMetadata()
 			n, err := a.eng.Write(ctx, core.WriteInput{
 				ID: in.ID, Project: in.Project, Title: in.Title, Body: in.Body,
 				Frontmatter: in.Frontmatter, Tags: in.Tags,
-				Expect: conditionalWrite(in.IfHash),
+				Expect:              conditionalWrite(in.IfHash),
+				PreserveTags:        preserveTags,
+				PreserveFrontmatter: preserveFrontmatter,
 			})
 			if err != nil {
 				return errResult(err), nil, nil
@@ -322,6 +413,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_patch",
 			Description: "Edit an existing note by replacing an exact, unique substring. Re-embeds and re-links automatically.",
+			Annotations: writeAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in patchIn) (*mcp.CallToolResult, any, error) {
 			n, err := a.eng.Patch(ctx, in.ID, in.OldStr, in.NewStr)
 			if err != nil {
@@ -334,7 +426,8 @@ func (a *Adapter) registerTools() {
 	if a.enabled("mem_links") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_links",
-			Description: "List backlinks: notes out of the given note id or title.",
+			Description: "List notes that link to the given note (backlinks), by note id or title.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in linksIn) (*mcp.CallToolResult, any, error) {
 			bl, err := a.eng.Backlinks(ctx, in.ID, "")
 			if err != nil {
@@ -348,6 +441,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_suggest_links",
 			Description: "Suggest notes in memory that are semantically related to a given note but not yet linked from it. Use this after writing a note to find candidates for [[wikilinks]].",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in suggestIn) (*mcp.CallToolResult, any, error) {
 			hits, err := a.eng.SuggestLinks(ctx, in.ID, in.Limit)
 			if err != nil {
@@ -361,6 +455,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_summarize",
 			Description: "Summarize a note's body in 2-3 sentences using a completion model. Only available when the deployment has a completion endpoint configured; returns an error otherwise.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in summarizeIn) (*mcp.CallToolResult, any, error) {
 			s, err := a.eng.Summarize(ctx, in.ID)
 			if err != nil {
@@ -373,7 +468,8 @@ func (a *Adapter) registerTools() {
 	if a.enabled("mem_list") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_list",
-			Description: "List notes, most-recently-updated first. Supports project, tags, time, and metadata filters; set paginate=true for an initial {notes,next_cursor} page and pass cursor to continue.",
+			Description: "List notes, most-recently-updated first. By default returns id, title, tags, project, dates, and a short excerpt without full bodies; set include_body=true for full content. Supports project, tags, time, and metadata filters; set paginate=true for an initial {notes,next_cursor} page and pass cursor to continue.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
 			filter, err := filterFromParts(in.Project, in.Tags, in.CreatedAfter, in.CreatedBefore, in.UpdatedAfter, in.UpdatedBefore, in.Metadata)
 			if err != nil {
@@ -388,7 +484,12 @@ func (a *Adapter) registerTools() {
 				if err != nil {
 					return errResult(err), nil, nil
 				}
-				return jsonResult(page), nil, nil
+				includeBody := in.IncludeBody != nil && *in.IncludeBody
+				shaped := listPageResult{
+					Notes:      shapeListResults(page.Notes, clampContextChars(in.ExcerptChars), includeBody),
+					NextCursor: page.NextCursor,
+				}
+				return jsonResult(shaped), nil, nil
 			}
 			ns, err := a.eng.ListFiltered(ctx, core.ListQuery{
 				Filter: filter, Limit: in.Limit, Offset: in.Offset,
@@ -396,14 +497,16 @@ func (a *Adapter) registerTools() {
 			if err != nil {
 				return errResult(err), nil, nil
 			}
-			return jsonResult(ns), nil, nil
+			includeBody := in.IncludeBody != nil && *in.IncludeBody
+			return jsonResult(shapeListResults(ns, clampContextChars(in.ExcerptChars), includeBody)), nil, nil
 		})
 	}
 
 	if a.enabled("mem_delete") {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_delete",
-			Description: "Delete a note by id.",
+			Description: "Delete a note by id. The note's final content stays in revision history and is recoverable with mem_restore.",
+			Annotations: destructiveAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in deleteIn) (*mcp.CallToolResult, any, error) {
 			if err := a.eng.Delete(ctx, in.ID); err != nil {
 				return errResult(err), nil, nil
@@ -416,6 +519,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_stats",
 			Description: "Report summary statistics about the memory store: total notes, notes per project, total links, notes missing a vector, and notes updated in the last 7 days.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ statsIn) (*mcp.CallToolResult, any, error) {
 			st, err := a.eng.Stats(ctx)
 			if err != nil {
@@ -429,6 +533,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_history",
 			Description: "List a note's immutable content revisions, newest first. Set revision to retrieve one full historical snapshot. Deleted notes retain their history.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, any, error) {
 			if in.Revision > 0 {
 				rev, err := a.eng.Revision(ctx, in.ID, in.Revision)
@@ -452,6 +557,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_restore",
 			Description: "Restore a note's content from a prior revision (or its latest revision when revision is omitted). Restoration creates a new revision and re-embeds the note.",
+			Annotations: destructiveAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in restoreIn) (*mcp.CallToolResult, any, error) {
 			n, err := a.eng.Restore(ctx, in.ID, in.Revision)
 			if err != nil {
@@ -465,6 +571,7 @@ func (a *Adapter) registerTools() {
 		mcp.AddTool(a.server, &mcp.Tool{
 			Name:        "mem_tombstones",
 			Description: "List deleted notes and the final revision that holds their recoverable content, most recently deleted first.",
+			Annotations: readOnlyAnnotations,
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in tombstonesIn) (*mcp.CallToolResult, any, error) {
 			stones, err := a.eng.Tombstones(ctx, in.Limit)
 			if err != nil {
@@ -478,7 +585,7 @@ func (a *Adapter) registerTools() {
 // --- result helpers ---------------------------------------------------------
 
 func jsonResult(v any) *mcp.CallToolResult {
-	b, err := json.MarshalIndent(v, "", "  ")
+	b, err := json.Marshal(v)
 	if err != nil {
 		return errResult(err)
 	}

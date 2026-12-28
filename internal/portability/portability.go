@@ -350,6 +350,10 @@ type RecordError struct {
 	Err  string `json:"error"`
 }
 
+// ErrConflict marks a PolicyFail import that stopped because a record's ID
+// already exists. REST maps it to 409; other failures are server errors.
+var ErrConflict = errors.New("import conflict")
+
 // Importer applies records through the core engine. It holds no storage
 // knowledge; the engine decides how each write is persisted.
 type Importer struct {
@@ -368,6 +372,16 @@ func (im *Importer) Import(ctx context.Context, records []Record, opts ImportOpt
 	res := Result{DryRun: opts.DryRun}
 	if opts.DryRun {
 		res.Would = map[string]int{}
+	}
+
+	// PolicyFail must not leave earlier records in place when a later record
+	// conflicts. Check all IDs first and refuse the run before writing.
+	if policy == PolicyFail && !opts.DryRun {
+		if conflict := im.firstConflict(ctx, records); conflict != "" {
+			res.Failed = 1
+			res.Errors = append(res.Errors, RecordError{ID: conflict, Err: "note already exists"})
+			return res, fmt.Errorf("%s: %w", res.Errors[0].Err, ErrConflict)
+		}
 	}
 
 	// History exports contain multiple records per note. Group them so an
@@ -612,6 +626,23 @@ func (im *Importer) noteExists(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	return rev != nil, nil
+}
+
+// firstConflict returns the first note ID that already exists, or an empty
+// string. It is used to reject a PolicyFail import before any write.
+func (im *Importer) firstConflict(ctx context.Context, records []Record) string {
+	seen := map[string]bool{}
+	for _, rec := range records {
+		if seen[rec.ID] {
+			continue
+		}
+		seen[rec.ID] = true
+		exists, err := im.noteExists(ctx, rec.ID)
+		if err == nil && exists {
+			return rec.ID
+		}
+	}
+	return ""
 }
 
 // MarkdownBundle is the human-readable export shape: one entry per note,

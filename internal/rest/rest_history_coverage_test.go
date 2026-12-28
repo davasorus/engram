@@ -309,3 +309,24 @@ func TestPurgeRevisionsEndpoint(t *testing.T) {
 		t.Fatalf("purge store error status = %d", rec.Code)
 	}
 }
+
+// TestQueryValidationRejectsBadNumbers verifies API-5: malformed or
+// negative limit/offset values are client errors, not silent defaults.
+func TestQueryValidationRejectsBadNumbers(t *testing.T) {
+	for _, path := range []string{
+		"/api/search?q=x&limit=abc",
+		"/api/search?q=x&limit=-1",
+		"/api/titles?limit=abc",
+		"/api/notes?limit=abc",
+		"/api/notes?offset=abc",
+		"/api/notes?limit=-3",
+		"/api/notes/n1/suggestions?limit=abc",
+		"/api/export?limit=abc",
+	} {
+		rec := httptest.NewRecorder()
+		newAPI().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s status = %d, want 400: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}

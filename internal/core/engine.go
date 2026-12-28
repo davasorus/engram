@@ -105,6 +105,11 @@ type WriteInput struct {
 	// RevisionOp overrides the default create/update revision label. It is
 	// used by Patch and Restore so history shows the operation that occurred.
 	RevisionOp string
+	// PreserveTags and PreserveFrontmatter keep the stored value for an
+	// omitted field on an existing note. Adapters set them when the caller
+	// left the field out; an explicit empty value still clears it.
+	PreserveTags        bool
+	PreserveFrontmatter bool
 	// Created and Updated preserve source timestamps during portability
 	// imports. Ordinary writes leave them zero and use server time.
 	Created time.Time
@@ -135,6 +140,19 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	}
 	hash := hashBody(in.Body)
 
+	existing, err := e.store.Get(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("get existing note: %w", err)
+	}
+	if existing != nil {
+		if in.PreserveTags && in.Tags == nil && !frontmatterHasTags(in.Frontmatter) {
+			in.Tags = existing.Tags
+		}
+		if in.PreserveFrontmatter && in.Frontmatter == nil {
+			in.Frontmatter = existing.Frontmatter
+		}
+	}
+
 	frontmatter, tags, warnings, err := resolveMetadata(in)
 	if err != nil {
 		return nil, err
@@ -144,18 +162,6 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve embedding state: %w", err)
 	}
-
-	// Reuse the existing vector when the embedding input is unchanged. The
-	// hash covers the body and the title check covers title-only edits; the
-	// generation check prevents an old model's vector from being carried
-	// forward after a same-dimension model swap.
-	var vector []float32
-	vectorModel, vectorGen := "", int64(0)
-	existing, err := e.store.Get(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("get existing note: %w", err)
-	}
-	// A derived ID can collide: two different titles may slug to the same
 	// value. Silently replacing the other note is data loss, so make the
 	// caller choose an explicit ID instead.
 	if in.ID == "" && existing != nil && existing.Title != in.Title {
@@ -252,6 +258,11 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		existing.Warnings = warnings
 		return existing, nil
 	}
+	// Vector state is only needed on the write path; identical writes and
+	// vector-only repairs return above.
+	var vector []float32
+	var vectorModel string
+	var vectorGen int64
 	if contentUnchanged {
 		vector = existing.Vector
 		vectorModel, vectorGen = existing.EmbeddingModel, existing.EmbeddingGeneration

@@ -78,7 +78,11 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing ?q=")
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, err := parseNonNegativeQuery(r.URL.Query(), "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	kind := r.URL.Query().Get("kind")
 	filter, err := core.FilterFromQuery(r.URL.Query())
 	if err != nil {
@@ -95,7 +99,11 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) titles(w http.ResponseWriter, r *http.Request) {
 	values := r.URL.Query()
-	limit, _ := strconv.Atoi(values.Get("limit"))
+	limit, err := parseNonNegativeQuery(values, "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	entries, err := a.eng.TitleEntries(r.Context(), values.Get("prefix"), values.Get("project"), limit)
 	if err != nil {
 		writeEngErr(w, r, err)
@@ -106,8 +114,16 @@ func (a *API) titles(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
 	values := r.URL.Query()
-	limit, _ := strconv.Atoi(values.Get("limit"))
-	offset, _ := strconv.Atoi(values.Get("offset"))
+	limit, err := parseNonNegativeQuery(values, "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := parseNonNegativeQuery(values, "offset")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	filter, err := core.FilterFromQuery(values)
 	if err != nil {
 		writeEngErr(w, r, err)
@@ -275,7 +291,11 @@ func (a *API) links(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) suggestions(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, err := parseNonNegativeQuery(r.URL.Query(), "limit")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	hits, err := a.eng.SuggestLinks(r.Context(), r.PathValue("id"), limit)
 	if err != nil {
 		writeEngErr(w, r, err)
@@ -513,7 +533,11 @@ func (a *API) export(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "revision requires id")
 			return
 		}
-		limit, _ := strconv.Atoi(values.Get("limit"))
+		limit, err := parseNonNegativeQuery(values, "limit")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		filter, err := core.FilterFromQuery(values)
 		if err != nil {
 			writeEngErr(w, r, err)
@@ -719,8 +743,12 @@ func (a *API) importNotes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result, err := portability.NewImporter(a.eng).Import(r.Context(), records, opts)
-	if err != nil && policy == portability.PolicyFail {
+	if errors.Is(err, portability.ErrConflict) {
 		writeJSON(w, http.StatusConflict, result)
+		return
+	}
+	if err != nil && policy == portability.PolicyFail {
+		writeJSON(w, http.StatusBadRequest, result)
 		return
 	}
 	if err != nil {
