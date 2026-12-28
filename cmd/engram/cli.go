@@ -344,8 +344,9 @@ func cliHelpRequested(err error) bool {
 }
 
 // cliTerminal reports whether w is a terminal. Only *os.File writers can be
-// terminals; bytes.Buffer and pipes produce JSON instead.
-func cliTerminal(w io.Writer) bool {
+// terminals; bytes.Buffer and pipes produce JSON instead. It is a variable
+// so tests can exercise the terminal-only paths.
+var cliTerminal = func(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	return ok && term.IsTerminal(int(f.Fd()))
 }
