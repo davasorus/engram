@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/davasorus/engram/internal/cliclient"
 	"github.com/davasorus/engram/internal/core"
@@ -19,7 +24,34 @@ import (
 // first argument against this set before falling through to server
 // startup, so "engram search foo" and "engram -addr :9000" both work: a
 // bare flag never collides with a subcommand name.
-var cliCommands = map[string]func(ctx context.Context, out io.Writer, args []string) int{
+// cliWriters separates normal command output from diagnostics. Production
+// passes stdout and stderr; tests and library callers may pass the same
+// writer for both.
+type cliWriters struct {
+	out    io.Writer
+	errOut io.Writer
+	in     io.Reader
+}
+
+func (w cliWriters) input() io.Reader {
+	if w.in != nil {
+		return w.in
+	}
+	return os.Stdin
+}
+
+func (w cliWriters) err() io.Writer {
+	if w.errOut != nil {
+		return w.errOut
+	}
+	return w.out
+}
+
+func (w cliWriters) printJSON(v any) int {
+	return cliPrintJSONTo(w.out, w.err(), v)
+}
+
+var cliCommands = map[string]func(ctx context.Context, w cliWriters, args []string) int{
 	"health":        cliHealth,
 	"search":        cliSearch,
 	"list":          cliList,
@@ -49,17 +81,24 @@ func isCLICommand(name string) bool {
 	return ok
 }
 
-// runCLI dispatches a CLI subcommand and returns the process exit code. It
-// is a thin wrapper over internal/cliclient: every subcommand issues one
-// REST call to a running engram server and prints the result, so a human
-// can manage or debug notes from a terminal without the web UI or curl.
+// runCLI dispatches a CLI subcommand and returns the process exit code.
+// Diagnostics go to the same writer as normal output so existing callers
+// keep one stream; runCLIWriters lets the process separate stderr.
 func runCLI(ctx context.Context, out io.Writer, args []string) int {
+	return runCLIWriters(ctx, out, out, args)
+}
+
+// runCLIWriters is runCLI with distinct stdout and stderr streams. All
+// error and usage paths write to stderr so a shell redirect such as
+// `engram export > backup.jsonl` can never contain an error message.
+func runCLIWriters(ctx context.Context, stdout, stderr io.Writer, args []string) int {
+	w := cliWriters{out: stdout, errOut: stderr, in: os.Stdin}
 	if len(args) == 0 {
-		return cliHelp(ctx, out, args)
+		return cliHelp(ctx, w, args)
 	}
 	fn, ok := cliCommands[args[0]]
 	if !ok {
-		_, _ = fmt.Fprintf(out, "unknown command %q; run \"engram help\" for a list\n", args[0])
+		_, _ = fmt.Fprintf(w.err(), "unknown command %q; run \"engram help\" for a list\n", args[0])
 		return 1
 	}
 	// Validate the effective server URL before any subcommand runs. The
@@ -67,11 +106,11 @@ func runCLI(ctx context.Context, out io.Writer, args []string) int {
 	// input, and note contents are sent to it.
 	if args[0] != "help" && args[0] != "--help" && args[0] != "-h" {
 		if err := validateCLIServerArgs(args[1:]); err != nil {
-			_, _ = fmt.Fprintf(out, "error: %v\n", err)
+			_, _ = fmt.Fprintf(w.err(), "error: %v\n", err)
 			return 2
 		}
 	}
-	return fn(ctx, out, args[1:])
+	return fn(ctx, w, args[1:])
 }
 
 // validateCLIServerArgs resolves -server (flag wins, then ENGRAM_CLI_SERVER,
@@ -80,6 +119,10 @@ func runCLI(ctx context.Context, out io.Writer, args []string) int {
 // fast; the subcommand still performs the real flag parse.
 func validateCLIServerArgs(args []string) error {
 	server := cliEnv("ENGRAM_CLI_SERVER", "http://localhost:8088")
+	boolFlags := map[string]bool{
+		"json": true, "full": true, "paginate": true, "yes": true,
+		"dry-run": true, "include-history": true, "revision": false,
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -94,8 +137,24 @@ func validateCLIServerArgs(args []string) error {
 		}
 		if strings.HasPrefix(a, "-server=") {
 			server = strings.TrimPrefix(a, "-server=")
-		} else if strings.HasPrefix(a, "--server=") {
+			continue
+		}
+		if strings.HasPrefix(a, "--server=") {
 			server = strings.TrimPrefix(a, "--server=")
+			continue
+		}
+		if len(a) < 2 || a[0] != '-' {
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if _, _, hasValue := strings.Cut(name, "="); hasValue {
+			continue
+		}
+		// Skip a value flag's argument so a title/body value that happens to
+		// be "-server" cannot be mistaken for the server flag. Unknown flags
+		// are treated as value-taking here; the real parser rejects them.
+		if !boolFlags[name] && i+1 < len(args) {
+			i++
 		}
 	}
 	_, err := cliclient.NewChecked(server)
@@ -174,10 +233,16 @@ func (f *cliFilterFlags) filter() (core.NoteFilter, error) {
 }
 
 func cliPrintJSON(out io.Writer, v any) int {
-	enc := json.NewEncoder(out)
+	return cliPrintJSONTo(out, os.Stderr, v)
+}
+
+// cliPrintJSONTo keeps encode failures out of the stdout stream so a
+// redirected backup or pipeline cannot contain a diagnostic line.
+func cliPrintJSONTo(stdout, stderr io.Writer, v any) int {
+	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
-		_, _ = fmt.Fprintf(out, "error: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -186,6 +251,155 @@ func cliPrintJSON(out io.Writer, v any) int {
 func cliFail(out io.Writer, err error) int {
 	_, _ = fmt.Fprintf(out, "error: %v\n", err)
 	return 1
+}
+
+func cliConfirm(w cliWriters, prompt string) bool {
+	_, _ = fmt.Fprint(w.err(), prompt)
+	answer, err := bufio.NewReader(w.input()).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// cliNeedsConfirm reports whether a destructive command should stop for a
+// terminal prompt. Non-interactive callers proceed: there is no terminal to
+// answer, and requiring a flag would break existing scripts. On a terminal,
+// -yes bypasses the prompt (CLI-8).
+func cliNeedsConfirm(w cliWriters, yes bool) bool {
+	if yes {
+		return false
+	}
+	// Prompt only when a person can answer: stdin must be a terminal. A
+	// redirected stdout does not make a destructive command safer, and a
+	// piped stdin cannot answer, so scripts proceed as before.
+	if f, ok := w.input().(*os.File); ok {
+		return term.IsTerminal(int(f.Fd()))
+	}
+	return cliTerminal(w.out)
+}
+
+// parseCLIFlags parses a subcommand's flags, writing usage and errors to
+// stderr. Go's flag package stops at the first positional argument, so
+// `engram get ID -server URL` previously ignored the trailing flag. The
+// argument list is reordered so flags may appear before or after
+// positional arguments (CLI-3), matching what users expect from other CLIs.
+func parseCLIFlags(fs *flag.FlagSet, stderr io.Writer, args []string) error {
+	fs.SetOutput(stderr)
+	return fs.Parse(interspersedFlags(fs, args))
+}
+
+// cliFlagTakesValue reports whether a flag consumes the following argument.
+func cliFlagTakesValue(f *flag.Flag) bool {
+	if f == nil {
+		return true
+	}
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return !ok || !b.IsBoolFlag()
+}
+
+// interspersedFlags moves flags ahead of positional arguments while
+// preserving their relative order. A `--` ends flag processing, matching
+// the standard flag package's behavior.
+func interspersedFlags(fs *flag.FlagSet, args []string) []string {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || a[0] != '-' {
+			positional = append(positional, a)
+			continue
+		}
+		name := strings.TrimLeft(a, "-")
+		if name == "" {
+			positional = append(positional, a)
+			continue
+		}
+		if _, _, hasValue := strings.Cut(name, "="); !hasValue && cliFlagTakesValue(fs.Lookup(name)) {
+			flags = append(flags, a)
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		flags = append(flags, a)
+	}
+	return append(flags, positional...)
+}
+
+// cliHelpRequested reports whether parsing exited because the user asked
+// for help. The flag package returns flag.ErrHelp for -h/-help when the
+// flag is not otherwise defined.
+func cliHelpRequested(err error) bool {
+	return errors.Is(err, flag.ErrHelp)
+}
+
+// cliTerminal reports whether w is a terminal. Only *os.File writers can be
+// terminals; bytes.Buffer and pipes produce JSON instead.
+func cliTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+// printCLI emits v as a table when the destination is a terminal and
+// jsonOutput is false, and as JSON otherwise (CLI-7). A pipe or -json flag
+// keeps the stable machine-readable contract.
+func printCLI(w cliWriters, jsonOutput bool, v any, table func(io.Writer) error) int {
+	if jsonOutput || !cliTerminal(w.out) {
+		return cliPrintJSONTo(w.out, w.err(), v)
+	}
+	if err := table(w.out); err != nil {
+		return cliFail(w.err(), err)
+	}
+	return 0
+}
+
+// cliTable renders simple rows as tab-aligned columns.
+func cliTable(out io.Writer, headers []string, rows [][]string) int {
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	if len(headers) > 0 {
+		_, _ = fmt.Fprintln(tw, strings.Join(headers, "\t"))
+	}
+	for _, row := range rows {
+		_, _ = fmt.Fprintln(tw, strings.Join(row, "\t"))
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func noteTableRow(n core.Note) []string {
+	body := n.Body
+	if body == "" {
+		body = n.Excerpt
+	}
+	if r := []rune(body); len(r) > 60 {
+		body = string(r[:59]) + "…"
+	}
+	return []string{n.ID, n.Title, strings.Join(n.Tags, ","), n.Updated.Format("2006-01-02 15:04"), body}
+}
+
+// cliNoteDetail prints the complete note for a terminal. Unlike a table row,
+// it never truncates the body; this is what `engram get` is for.
+func cliNoteDetail(out io.Writer, n core.Note) {
+	_, _ = fmt.Fprintf(out, "ID:      %s\n", n.ID)
+	_, _ = fmt.Fprintf(out, "Title:   %s\n", n.Title)
+	if n.Project != "" {
+		_, _ = fmt.Fprintf(out, "Project: %s\n", n.Project)
+	}
+	if len(n.Tags) > 0 {
+		_, _ = fmt.Fprintf(out, "Tags:    %s\n", strings.Join(n.Tags, ", "))
+	}
+	_, _ = fmt.Fprintf(out, "Updated: %s\n\n", n.Updated.Format(time.RFC3339))
+	_, _ = fmt.Fprintln(out, n.Body)
 }
 
 // readCLIBody reads at most core.MaxBodyLen bytes from r and rejects larger
@@ -202,47 +416,65 @@ func readCLIBody(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-func cliHealth(ctx context.Context, out io.Writer, args []string) int {
+func cliHealth(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("health", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	h, err := cliclient.New(server()).Health(ctx)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, h)
+	return w.printJSON(h)
 }
 
-func cliSearch(ctx context.Context, out io.Writer, args []string) int {
+func cliSearch(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	filters := addCLIFilterFlags(fs)
 	limit := fs.Int("limit", 0, "max results (0 = server default)")
 	kind := fs.String("kind", "", "semantic (default) | keyword | hybrid")
-	if err := fs.Parse(args); err != nil {
+	jsonOut := fs.Bool("json", false, "emit JSON even on a terminal")
+	full := fs.Bool("full", false, "include full note bodies (default: 200-rune excerpts)")
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	q := strings.Join(fs.Args(), " ")
 	if q == "" {
-		_, _ = fmt.Fprintln(out, "usage: engram search [-project P] [-tags a,b] [-kind semantic|keyword|hybrid] [-created-after T] [-created-before T] [-updated-after T] [-updated-before T] [-metadata JSON] <query>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram search [-project P] [-tags a,b] [-kind semantic|keyword|hybrid] [-created-after T] [-created-before T] [-updated-after T] [-updated-before T] [-metadata JSON] <query>")
 		return 2
 	}
 	filter, err := filters.filter()
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	hits, err := cliclient.New(server()).SearchFiltered(ctx, cliclient.SearchOptions{
-		Filter: filter, Query: q, Limit: *limit, Kind: *kind,
+		Filter: filter, Query: q, Limit: *limit, Kind: *kind, Summary: !*full,
 	})
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, hits)
+	return printCLI(w, *jsonOut, hits, func(w io.Writer) error {
+		rows := make([][]string, 0, len(hits))
+		for _, h := range hits {
+			rows = append(rows, []string{
+				fmt.Sprintf("%.3f", h.Score), h.Kind, h.Note.ID, h.Note.Title,
+				strings.Join(h.Note.Tags, ","),
+			})
+		}
+		cliTable(w, []string{"SCORE", "KIND", "ID", "TITLE", "TAGS"}, rows)
+		return nil
+	})
 }
 
-func cliList(ctx context.Context, out io.Writer, args []string) int {
+func cliList(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	filters := addCLIFilterFlags(fs)
@@ -250,44 +482,73 @@ func cliList(ctx context.Context, out io.Writer, args []string) int {
 	offset := fs.Int("offset", 0, "pagination offset (legacy mode)")
 	cursor := fs.String("cursor", "", "continue from an opaque keyset cursor")
 	paginate := fs.Bool("paginate", false, "return a {notes,next_cursor} page")
-	if err := fs.Parse(args); err != nil {
+	full := fs.Bool("full", false, "include full note bodies (default: 200-rune excerpts)")
+	jsonOut := fs.Bool("json", false, "emit JSON even on a terminal")
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	filter, err := filters.filter()
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	page, err := cliclient.New(server()).ListFiltered(ctx, cliclient.ListOptions{
 		Filter: filter, Limit: *limit, Offset: *offset, Cursor: *cursor,
-		Paginate: *paginate,
+		Paginate: *paginate, Summary: !*full,
 	})
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	if !*paginate && *cursor == "" {
-		return cliPrintJSON(out, page.Notes)
+		return printCLI(w, *jsonOut, page.Notes, func(w io.Writer) error {
+			rows := make([][]string, 0, len(page.Notes))
+			for _, n := range page.Notes {
+				rows = append(rows, noteTableRow(n))
+			}
+			cliTable(w, []string{"ID", "TITLE", "TAGS", "UPDATED", "BODY"}, rows)
+			return nil
+		})
 	}
-	return cliPrintJSON(out, page)
+	return printCLI(w, *jsonOut, page, func(w io.Writer) error {
+		rows := make([][]string, 0, len(page.Notes))
+		for _, n := range page.Notes {
+			rows = append(rows, noteTableRow(n))
+		}
+		cliTable(w, []string{"ID", "TITLE", "TAGS", "UPDATED", "BODY"}, rows)
+		if page.NextCursor != "" {
+			_, _ = fmt.Fprintf(w, "next cursor: %s\n", page.NextCursor)
+		}
+		return nil
+	})
 }
 
-func cliGet(ctx context.Context, out io.Writer, args []string) int {
+func cliGet(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	jsonOut := fs.Bool("json", false, "emit JSON even on a terminal")
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram get <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram get <id>")
 		return 2
 	}
 	n, err := cliclient.New(server()).Get(ctx, fs.Arg(0))
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, n)
+	return printCLI(w, *jsonOut, n, func(w io.Writer) error {
+		cliNoteDetail(w, *n)
+		return nil
+	})
 }
 
-func cliWrite(ctx context.Context, out io.Writer, args []string) int {
+func cliWrite(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("write", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	id := fs.String("id", "", "note id (optional; derived from title if empty)")
@@ -296,11 +557,14 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 	tags := fs.String("tags", "", "comma-separated tags")
 	frontmatter := fs.String("frontmatter", "", "JSON object of structured metadata (optional)")
 	bodyFile := fs.String("body-file", "", "read the note body from this file (- for stdin)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if *title == "" {
-		_, _ = fmt.Fprintln(out, "usage: engram write -title T [-id ID] [-project P] [-tags a,b] [-frontmatter JSON] [-body-file F|-]")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram write -title T [-id ID] [-project P] [-tags a,b] [-frontmatter JSON] [-body-file F|-]")
 		return 2
 	}
 	// An empty -body-file writes an empty body (e.g. for a title-only
@@ -320,7 +584,7 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 		}
 	}
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	var tagList []string
 	if *tags != "" {
@@ -329,7 +593,7 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 	var fm map[string]any
 	if *frontmatter != "" {
 		if err := json.Unmarshal([]byte(*frontmatter), &fm); err != nil {
-			return cliFail(out, fmt.Errorf("-frontmatter must be a JSON object: %w", err))
+			return cliFail(w.err(), fmt.Errorf("-frontmatter must be a JSON object: %w", err))
 		}
 	}
 	n, err := cliclient.New(server()).Write(ctx, core.WriteInput{
@@ -337,99 +601,118 @@ func cliWrite(ctx context.Context, out io.Writer, args []string) int {
 		Frontmatter: fm, Tags: tagList,
 	})
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, n)
+	return w.printJSON(n)
 }
 
-func cliPatch(ctx context.Context, out io.Writer, args []string) int {
+func cliPatch(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("patch", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	oldStr := fs.String("old", "", "exact text to replace (required)")
 	newStr := fs.String("new", "", "replacement text")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 || *oldStr == "" {
-		_, _ = fmt.Fprintln(out, "usage: engram patch -old TEXT [-new TEXT] <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram patch -old TEXT [-new TEXT] <id>")
 		return 2
 	}
 	n, err := cliclient.New(server()).Patch(ctx, fs.Arg(0), *oldStr, *newStr)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, n)
+	return w.printJSON(n)
 }
 
-func cliDelete(ctx context.Context, out io.Writer, args []string) int {
+func cliDelete(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("delete", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	yes := fs.Bool("yes", false, "delete without confirmation on a terminal")
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram delete <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram delete [-yes] <id>")
 		return 2
 	}
-	if err := cliclient.New(server()).Delete(ctx, fs.Arg(0)); err != nil {
-		return cliFail(out, err)
+	id := fs.Arg(0)
+	if cliNeedsConfirm(w, *yes) && !cliConfirm(w, fmt.Sprintf("Delete note %q? [y/N] ", id)) {
+		return cliFail(w.err(), fmt.Errorf("delete cancelled"))
 	}
-	_, _ = fmt.Fprintf(out, "deleted %s\n", fs.Arg(0))
+	if err := cliclient.New(server()).Delete(ctx, id); err != nil {
+		return cliFail(w.err(), err)
+	}
+	_, _ = fmt.Fprintf(out, "deleted %s\n", id)
 	return 0
 }
 
-func cliHistory(ctx context.Context, out io.Writer, args []string) int {
+func cliHistory(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("history", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	limit := fs.Int("limit", 50, "max revisions to return")
 	revision := fs.Int64("revision", 0, "show one revision instead of the history list")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram history [-limit N] [-revision N] <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram history [-limit N] [-revision N] <id>")
 		return 2
 	}
 	if *revision < 0 {
-		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+		return cliFail(w.err(), fmt.Errorf("-revision must not be negative"))
 	}
 	c := cliclient.New(server())
 	if *revision > 0 {
 		rev, err := c.Revision(ctx, fs.Arg(0), *revision)
 		if err != nil {
-			return cliFail(out, err)
+			return cliFail(w.err(), err)
 		}
-		return cliPrintJSON(out, rev)
+		return w.printJSON(rev)
 	}
 	revs, err := c.History(ctx, fs.Arg(0), *limit)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, revs)
+	return w.printJSON(revs)
 }
 
-func cliRestore(ctx context.Context, out io.Writer, args []string) int {
+func cliRestore(ctx context.Context, w cliWriters, args []string) int {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	revision := fs.Int64("revision", 0, "revision to restore (0 = latest)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram restore [-revision N] <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram restore [-revision N] <id>")
 		return 2
 	}
 	if *revision < 0 {
-		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+		return cliFail(w.err(), fmt.Errorf("-revision must not be negative"))
 	}
 	n, err := cliclient.New(server()).Restore(ctx, fs.Arg(0), *revision)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, n)
+	return w.printJSON(n)
 }
 
-func cliExport(ctx context.Context, out io.Writer, args []string) int {
+func cliExport(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	format := fs.String("format", "jsonl", "export format: jsonl | markdown")
@@ -440,28 +723,31 @@ func cliExport(ctx context.Context, out io.Writer, args []string) int {
 	limit := fs.Int("limit", 0, "maximum notes for a full export (0 = all)")
 	includeHistory := fs.Bool("include-history", false, "include all revision history and tombstones")
 	output := fs.String("output", "", "write to this file instead of stdout")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if *format != "jsonl" && *format != "markdown" {
-		return cliFail(out, fmt.Errorf("-format must be jsonl or markdown"))
+		return cliFail(w.err(), fmt.Errorf("-format must be jsonl or markdown"))
 	}
 	if *revision < 0 {
-		return cliFail(out, fmt.Errorf("-revision must not be negative"))
+		return cliFail(w.err(), fmt.Errorf("-revision must not be negative"))
 	}
 	if *limit < 0 {
-		return cliFail(out, fmt.Errorf("-limit must not be negative"))
+		return cliFail(w.err(), fmt.Errorf("-limit must not be negative"))
 	}
 	c := cliclient.New(server()).WithTimeout(bulkRequestTimeout)
 	run := func(opts cliclient.ExportOptions) int {
 		if err := exportTo(ctx, c, opts, *output, out); err != nil {
-			return cliFail(out, err)
+			return cliFail(w.err(), err)
 		}
 		return 0
 	}
 	if *id != "" {
 		if *project != "" || *tags != "" || *limit != 0 {
-			return cliFail(out, fmt.Errorf("-project, -tags, and -limit cannot be combined with -id"))
+			return cliFail(w.err(), fmt.Errorf("-project, -tags, and -limit cannot be combined with -id"))
 		}
 		return run(cliclient.ExportOptions{
 			Format: *format, ID: *id, Revision: *revision,
@@ -469,7 +755,7 @@ func cliExport(ctx context.Context, out io.Writer, args []string) int {
 		})
 	}
 	if *revision != 0 {
-		return cliFail(out, fmt.Errorf("-revision requires -id"))
+		return cliFail(w.err(), fmt.Errorf("-revision requires -id"))
 	}
 	return run(cliclient.ExportOptions{
 		Format: *format, Project: *project, Tags: *tags, Limit: *limit,
@@ -511,134 +797,185 @@ func exportTo(ctx context.Context, c *cliclient.Client, opts cliclient.ExportOpt
 	return os.Rename(tmp.Name(), path)
 }
 
-func cliImport(ctx context.Context, out io.Writer, args []string) int {
+func cliImport(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	format := fs.String("format", "jsonl", "import format: jsonl | markdown")
 	policy := fs.String("policy", "skip", "on existing ids: skip | overwrite | fail")
 	dryRun := fs.Bool("dry-run", false, "validate and report without writing")
 	file := fs.String("file", "", "read export from this file (- for stdin)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if *format != "jsonl" && *format != "markdown" {
-		return cliFail(out, fmt.Errorf("-format must be jsonl or markdown"))
+		return cliFail(w.err(), fmt.Errorf("-format must be jsonl or markdown"))
 	}
 	var r io.Reader
 	switch *file {
 	case "":
-		_, _ = fmt.Fprintln(out, "usage: engram import -file F|- [-format jsonl|markdown] [-policy skip|overwrite|fail] [-dry-run]")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram import -file F|- [-format jsonl|markdown] [-policy skip|overwrite|fail] [-dry-run]")
 		return 2
 	case "-":
-		r = os.Stdin
+		r = w.input()
 	default:
 		f, err := os.Open(*file)
 		if err != nil {
-			return cliFail(out, err)
+			return cliFail(w.err(), err)
 		}
 		defer func() { _ = f.Close() }()
 		r = f
 	}
 	raw, err := cliclient.New(server()).WithTimeout(bulkRequestTimeout).Import(ctx, *format, *policy, *dryRun, r)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, raw)
+	return cliPrintJSONTo(out, w.err(), raw)
 }
 
-func cliTombstones(ctx context.Context, out io.Writer, args []string) int {
+func cliTombstones(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("tombstones", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	limit := fs.Int("limit", 100, "max tombstones to return")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if *limit < 0 {
-		return cliFail(out, fmt.Errorf("-limit must not be negative"))
+		return cliFail(w.err(), fmt.Errorf("-limit must not be negative"))
 	}
 	stones, err := cliclient.New(server()).Tombstones(ctx, *limit)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	return cliPrintJSON(out, stones)
 }
 
-func cliPurgeHistory(ctx context.Context, out io.Writer, args []string) int {
+func cliPurgeHistory(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("purge-history", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	beforeRaw := fs.String("before", "", "delete eligible revisions created before this RFC3339 timestamp (required)")
-	if err := fs.Parse(args); err != nil {
+	dryRun := fs.Bool("dry-run", false, "count eligible revisions without deleting them")
+	yes := fs.Bool("yes", false, "purge without confirmation on a terminal")
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	before, err := time.Parse(time.RFC3339, strings.TrimSpace(*beforeRaw))
 	if err != nil {
-		return cliFail(out, fmt.Errorf("-before must be an RFC3339 timestamp"))
+		return cliFail(w.err(), fmt.Errorf("-before must be an RFC3339 timestamp"))
 	}
-	n, err := cliclient.New(server()).PurgeHistory(ctx, before)
+	client := cliclient.New(server())
+	if *dryRun {
+		n, err := client.PurgeHistoryWithOptions(ctx, before, true)
+		if err != nil {
+			return cliFail(w.err(), err)
+		}
+		return cliPrintJSON(out, map[string]any{"purged": n, "dry_run": true})
+	}
+	if cliNeedsConfirm(w, *yes) {
+		n, err := client.PurgeHistoryWithOptions(ctx, before, true)
+		if err != nil {
+			return cliFail(w.err(), err)
+		}
+		if n == 0 {
+			_, _ = fmt.Fprintln(out, "no eligible revisions to purge")
+			return 0
+		}
+		if !cliConfirm(w, fmt.Sprintf("Permanently delete %d revisions? [y/N] ", n)) {
+			return cliFail(w.err(), fmt.Errorf("purge cancelled"))
+		}
+	}
+	n, err := client.PurgeHistory(ctx, before)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	return cliPrintJSON(out, map[string]int{"purged": n})
 }
 
-func cliLinks(ctx context.Context, out io.Writer, args []string) int {
+func cliLinks(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("links", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram links <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram links <id>")
 		return 2
 	}
 	bl, err := cliclient.New(server()).Links(ctx, fs.Arg(0))
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	return cliPrintJSON(out, bl)
 }
 
-func cliSuggest(ctx context.Context, out io.Writer, args []string) int {
+func cliSuggest(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("suggest", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	limit := fs.Int("limit", 0, "max results (0 = server default)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram suggest [-limit N] <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram suggest [-limit N] <id>")
 		return 2
 	}
 	hits, err := cliclient.New(server()).Suggestions(ctx, fs.Arg(0), *limit)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	return cliPrintJSON(out, hits)
 }
 
-func cliSummary(ctx context.Context, out io.Writer, args []string) int {
+func cliSummary(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("summary", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	if fs.NArg() != 1 {
-		_, _ = fmt.Fprintln(out, "usage: engram summary <id>")
+		_, _ = fmt.Fprintln(w.err(), "usage: engram summary <id>")
 		return 2
 	}
 	s, err := cliclient.New(server()).Summary(ctx, fs.Arg(0))
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	_, _ = fmt.Fprintln(out, s)
 	return 0
 }
 
-func cliReembed(ctx context.Context, out io.Writer, args []string) int {
+func cliReembed(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("reembed", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	full := fs.Bool("full", false, "rebuild every note's vector, not just notes missing one")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	// Both modes call the provider once per note, so use the bulk timeout;
@@ -646,29 +983,32 @@ func cliReembed(ctx context.Context, out io.Writer, args []string) int {
 	c := cliclient.New(server()).WithTimeout(bulkRequestTimeout)
 	n, err := c.Reembed(ctx, *full)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	_, _ = fmt.Fprintf(out, "reembedded %d notes\n", n)
 	return 0
 }
 
-func cliStats(ctx context.Context, out io.Writer, args []string) int {
+func cliStats(ctx context.Context, w cliWriters, args []string) int {
+	out := w.out
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	server := cliServerFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCLIFlags(fs, w.err(), args); err != nil {
+		if cliHelpRequested(err) {
+			return 0
+		}
 		return 2
 	}
 	st, err := cliclient.New(server()).Stats(ctx)
 	if err != nil {
-		return cliFail(out, err)
+		return cliFail(w.err(), err)
 	}
 	return cliPrintJSON(out, st)
 }
 
 const cliHelpText = `engram: memory service for AI agents
 
-Run with no subcommand (or with server flags like -dsn/-addr) to start the
-service. Run with one of these subcommands to act as a client against a
+Run with no subcommand, "serve", or server flags to start the service. Run with one of these subcommands to act as a client against a
 running server (default http://localhost:8088, override with -server or
 ENGRAM_CLI_SERVER):
 
@@ -678,7 +1018,7 @@ ENGRAM_CLI_SERVER):
   get <id>                        fetch one note
   write -title T [opts]           create or update a note
   patch -old T [-new T] <id>      replace one exact string in a note's body
-  delete <id>                     delete a note
+  delete [-yes] <id>               delete a note (prompts on a terminal)
   history [-revision N] <id>      list revisions, or show one revision
   restore [-revision N] <id>      restore a note from history
   tombstones [-limit N]           list deleted-note tombstones
@@ -688,7 +1028,8 @@ ENGRAM_CLI_SERVER):
   import -file F|- [-format jsonl|markdown]
          [-policy skip|overwrite|fail] [-dry-run]
                                   import notes or restore portable history
-  purge-history -before T         delete eligible revisions before RFC3339 T
+  purge-history [-dry-run] [-yes] -before T
+                                  count or delete eligible history before RFC3339 T
   links <id>                      list backlinks to a note
   suggest [-limit N] <id>         suggest related notes to cross-link
   summary <id>                    summarize a note (needs ENGRAM_COMPLETE_URL)
@@ -712,10 +1053,11 @@ ENGRAM_ALLOWED_HOSTS                 extra Host values (comma-separated)
   ENGRAM_COMPLETE_URL                  completion endpoint(s)
   ENGRAM_COMPLETE_MODEL                completion model id
   ENGRAM_MCP_TOOLS                     optional MCP tool allowlist
-  -stdio / -healthcheck                alternate process modes
+  -stdio / -healthcheck / -version
+                                      alternate process modes
 `
 
-func cliHelp(_ context.Context, out io.Writer, _ []string) int {
-	_, _ = fmt.Fprint(out, cliHelpText)
+func cliHelp(_ context.Context, w cliWriters, _ []string) int {
+	_, _ = fmt.Fprint(w.out, cliHelpText)
 	return 0
 }

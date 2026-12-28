@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/davasorus/engram/internal/config"
 	"github.com/davasorus/engram/internal/store"
 )
 
@@ -49,6 +51,9 @@ func newTestDeps(failOpens int) testDeps {
 		sleep: func(time.Duration) { *sleeps++ },
 		stdio: func(context.Context, *mcp.Server) error { return nil },
 		serve: func(srv *http.Server) error { served = srv; return nil },
+		shutdown: func(context.Context, *http.Server) error {
+			return nil
+		},
 	}
 	return td
 }
@@ -60,6 +65,45 @@ func TestRun_CLISubcommandDispatch(t *testing.T) {
 	}
 	if out.Len() == 0 {
 		t.Fatal("expected CLI help output")
+	}
+}
+
+func TestRun_UnknownCommandDoesNotStartServer(t *testing.T) {
+	td := newTestDeps(0)
+	var stdout, stderr bytes.Buffer
+	td.stderr = &stderr
+	if code := run(context.Background(), []string{"serach", "foo"}, &stdout, td.deps); code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if *td.opens != 0 {
+		t.Fatal("unknown command must not open the store")
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "unknown command") {
+		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestRun_ExplicitServeStartsServer(t *testing.T) {
+	td := newTestDeps(0)
+	if code := run(context.Background(), []string{"serve", "-addr", "127.0.0.1:0"}, &bytes.Buffer{}, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if *td.opens != 1 {
+		t.Fatalf("opens = %d, want 1", *td.opens)
+	}
+}
+
+func TestRun_VersionFlag(t *testing.T) {
+	oldVersion, oldCommit := version, commit
+	version, commit = "1.2.3", "abc123"
+	t.Cleanup(func() { version, commit = oldVersion, oldCommit })
+	td := newTestDeps(0)
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"-version"}, &out, td.deps); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if *td.opens != 0 || !strings.Contains(out.String(), "engram 1.2.3 (abc123)") {
+		t.Fatalf("opens=%d out=%q", *td.opens, out.String())
 	}
 }
 
@@ -103,6 +147,58 @@ func TestRun_Healthcheck(t *testing.T) {
 	_ = l.Close()
 	if code := run(context.Background(), []string{"-healthcheck", "-addr", dead}, &bytes.Buffer{}, td.deps); code != 1 {
 		t.Fatalf("unhealthy exit = %d, want 1", code)
+	}
+}
+
+func TestRun_GracefulShutdown(t *testing.T) {
+	td := newTestDeps(0)
+	td.serve = func(*http.Server) error { return nil }
+	done := make(chan int, 1)
+	go func() { done <- run(context.Background(), nil, &bytes.Buffer{}, td.deps) }()
+	if code := <-done; code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+
+	// A cancelable context takes the shutdown path and must not return until
+	// the injected Shutdown completes.
+	td2 := newTestDeps(0)
+	shutdownCalled := make(chan struct{}, 1)
+	td2.serve = func(*http.Server) error {
+		<-shutdownCalled
+		return nil
+	}
+	td2.shutdown = func(context.Context, *http.Server) error {
+		shutdownCalled <- struct{}{}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done2 := make(chan int, 1)
+	go func() { done2 <- run(ctx, nil, &bytes.Buffer{}, td2.deps) }()
+	cancel()
+	select {
+	case code := <-done2:
+		if code != 0 {
+			t.Fatalf("shutdown exit = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run did not shut down after context cancellation")
+	}
+}
+
+func TestOpenStoreWithRetry_PermanentFailureDoesNotRetry(t *testing.T) {
+	td := newTestDeps(0)
+	opens := 0
+	td.openStore = func(context.Context, string, int, store.PoolConfig) (closableStore, error) {
+		opens++
+		_, err := pgxpool.ParseConfig("postgres://%zz")
+		return nil, err
+	}
+	_, err := openStoreWithRetry(context.Background(), td.deps, &config.Config{})
+	if err == nil {
+		t.Fatal("expected permanent open error")
+	}
+	if opens != 1 {
+		t.Fatalf("opens = %d, want 1", opens)
 	}
 }
 

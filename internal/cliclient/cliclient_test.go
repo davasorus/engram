@@ -758,8 +758,9 @@ func TestListFiltered(t *testing.T) {
 				CreatedAfter: &created,
 				Metadata:     map[string]any{"k": "v"},
 			},
-			Limit:  25,
-			Offset: 10,
+			Limit:   25,
+			Offset:  10,
+			Summary: true,
 		})
 		if err != nil {
 			t.Fatalf("ListFiltered: %v", err)
@@ -774,6 +775,7 @@ func TestListFiltered(t *testing.T) {
 			"project": "proj", "tags": "a,b", "limit": "25", "offset": "10",
 			"created_after": created.Format(time.RFC3339Nano),
 			"metadata":      `{"k":"v"}`,
+			"include_body":  "false",
 		} {
 			if got := got.Get(key); got != want {
 				t.Errorf("%s = %q, want %q", key, got, want)
@@ -781,6 +783,9 @@ func TestListFiltered(t *testing.T) {
 		}
 		if _, ok := got["cursor"]; ok {
 			t.Error("legacy list request unexpectedly set cursor")
+		}
+		if got.Get("excerpt_chars") != "" {
+			t.Errorf("excerpt_chars = %q, want omitted", got.Get("excerpt_chars"))
 		}
 	})
 

@@ -20,6 +20,7 @@ type Config struct {
 	DBSSLMode            string // sslmode used when DSN is assembled from ENGRAM_DB_*
 	Dims                 int
 	ConfirmDimsChange    bool // required when changing an existing vector width
+	Version              bool // print build version and exit
 	Addr                 string
 	AuthToken            string   // bearer token required on /mcp, /api, and the UI when set
 	AllowUnauthenticated bool     // explicit opt-out of the non-loopback auth requirement
@@ -43,29 +44,55 @@ type Config struct {
 	_minConns            int // internal, used for flag binding
 	ConnMaxLifetime      time.Duration
 	ConnMaxIdleTime      time.Duration
-	dsnFromParts         bool // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
+	dsnFromParts         bool          // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
+	fs                   *flag.FlagSet // parsed flags, used to know which env defaults were overridden
+	envBindings          []envBinding  // env-derived defaults that must not be silently ignored
+}
+
+type envBinding struct {
+	flag string
+	key  string
+	raw  string
+	kind string
 }
 
 // DefineFlags registers all engram server flags on fs and returns a Config
 // placeholder for callers to read after flag.Parse().
 func DefineFlags(fs *flag.FlagSet) *Config {
-	c := &Config{}
+	c := &Config{fs: fs}
 	fs.StringVar(&c.DSN, "dsn", "", "Postgres connection string")
-	fs.IntVar(&c.Dims, "dims", envInt("ENGRAM_DIMS", 768), "embedding vector dimensionality")
+	c.bindEnvInt(fs, "dims", "ENGRAM_DIMS", 768, "embedding vector dimensionality", &c.Dims)
 	fs.StringVar(&c.Addr, "addr", env("ENGRAM_ADDR", "127.0.0.1:8088"), "HTTP listen address")
 	fs.StringVar(&c.EmbedModel, "embed-model", env("ENGRAM_EMBED_MODEL", "text-embedding-nomic-embed-text-v1.5"), "embedding model id")
-	fs.IntVar(&c.EmbedDimensions, "embed-dimensions", envInt("ENGRAM_EMBED_DIMENSIONS", 0), "optional provider-side embedding width")
+	c.bindEnvInt(fs, "embed-dimensions", "ENGRAM_EMBED_DIMENSIONS", 0, "optional provider-side embedding width", &c.EmbedDimensions)
 	fs.StringVar(&c.CompleteModel, "complete-model", env("ENGRAM_COMPLETE_MODEL", ""), "chat-completion model id")
 	fs.BoolVar(&c.Stdio, "stdio", false, "run MCP over stdio")
 	fs.BoolVar(&c.Healthcheck, "healthcheck", false, "probe /api/health and exit")
+	fs.BoolVar(&c.Version, "version", false, "print version and exit")
 	// flag.FlagSet has no Int32Var; use int then cast.
 	// We defer setting MaxConns/MinConns to Resolve() because the flag
 	// values are only available after flag.Parse().
-	fs.IntVar(&c._maxConns, "db-max-conns", envInt("ENGRAM_DB_MAX_CONNS", 0), "max Postgres pool connections")
-	fs.IntVar(&c._minConns, "db-min-conns", envInt("ENGRAM_DB_MIN_CONNS", 0), "min idle Postgres pool connections")
-	fs.DurationVar(&c.ConnMaxLifetime, "db-conn-max-lifetime", envDuration("ENGRAM_DB_CONN_MAX_LIFETIME", 0), "max lifetime of a pooled connection")
-	fs.DurationVar(&c.ConnMaxIdleTime, "db-conn-max-idle-time", envDuration("ENGRAM_DB_CONN_MAX_IDLE_TIME", 0), "max idle time of a pooled connection")
+	c.bindEnvInt(fs, "db-max-conns", "ENGRAM_DB_MAX_CONNS", 0, "max Postgres pool connections", &c._maxConns)
+	c.bindEnvInt(fs, "db-min-conns", "ENGRAM_DB_MIN_CONNS", 0, "min idle Postgres pool connections", &c._minConns)
+	c.bindEnvDuration(fs, "db-conn-max-lifetime", "ENGRAM_DB_CONN_MAX_LIFETIME", 0, "max lifetime of a pooled connection", &c.ConnMaxLifetime)
+	c.bindEnvDuration(fs, "db-conn-max-idle-time", "ENGRAM_DB_CONN_MAX_IDLE_TIME", 0, "max idle time of a pooled connection", &c.ConnMaxIdleTime)
 	return c
+}
+
+// bindEnvInt binds an integer flag whose default comes from an env var. The
+// env value is validated later by Validate so a typo such as ENGRAM_DIMS=abc
+// fails at startup instead of silently becoming 768.
+func (c *Config) bindEnvInt(fs *flag.FlagSet, name, key string, def int, usage string, dst *int) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	fs.IntVar(dst, name, envInt(key, def), usage)
+	c.envBindings = append(c.envBindings, envBinding{flag: name, key: key, raw: raw, kind: "int"})
+}
+
+// bindEnvDuration is bindEnvInt for time.Duration flags.
+func (c *Config) bindEnvDuration(fs *flag.FlagSet, name, key string, def time.Duration, usage string, dst *time.Duration) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	fs.DurationVar(dst, name, envDuration(key, def), usage)
+	c.envBindings = append(c.envBindings, envBinding{flag: name, key: key, raw: raw, kind: "duration"})
 }
 
 // Resolve applies environment-variable fallbacks and returns the final config.
@@ -86,6 +113,12 @@ func (c *Config) Resolve() {
 	if c.CompleteModel == "" {
 		c.CompleteModel = env("ENGRAM_COMPLETE_MODEL", "")
 	}
+	// embed-dimensions can come from env even if its flag was set to 0.
+	// Validate the raw env value unless the flag was explicitly supplied.
+	c.envBindings = append(c.envBindings, envBinding{
+		flag: "embed-dimensions", key: "ENGRAM_EMBED_DIMENSIONS",
+		raw: strings.TrimSpace(os.Getenv("ENGRAM_EMBED_DIMENSIONS")), kind: "int",
+	})
 	if c.EmbedDimensions == 0 {
 		c.EmbedDimensions = envInt("ENGRAM_EMBED_DIMENSIONS", 0)
 	}
@@ -128,6 +161,12 @@ func resolveDSNWithSSLMode(mode string) string {
 // at runtime, so the server fails fast with a clear message instead of
 // appearing healthy and erroring on every write/summarize call.
 func (c *Config) Validate() error {
+	// A malformed env value silently falls back to the flag default in
+	// envInt/envDuration. Report it before the resulting config misleads the
+	// operator. An explicit -flag overrides an invalid env default.
+	if err := c.firstInvalidEnv(); err != nil {
+		return err
+	}
 	// A non-loopback listener without authentication hands the vault to
 	// anyone who can route to the host. Require an explicit opt-out.
 	if !c.Loopback() && c.AuthToken == "" && !c.AllowUnauthenticated {
@@ -152,6 +191,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ENGRAM_EMBED_DIMENSIONS (%d) must equal ENGRAM_DIMS (%d) or be 0; otherwise writes fail with a vector-width mismatch", c.EmbedDimensions, c.Dims)
 	}
 	for _, u := range append(append([]string{}, c.EmbedURLs...), c.CompleteURLs...) {
+		if strings.TrimSpace(u) == "" {
+			continue
+		}
 		if err := validateProviderURL(u); err != nil {
 			return err
 		}
@@ -163,6 +205,41 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// firstInvalidEnv checks each env-derived flag default. If the flag was set
+// explicitly, the env value was ignored anyway and must not cause a failure.
+// Bindings without a real flag (env-only fallbacks) use flag "-".
+func (c *Config) firstInvalidEnv() error {
+	for _, b := range c.envBindings {
+		if b.raw == "" || c.flagWasSet(b.flag) {
+			continue
+		}
+		switch b.kind {
+		case "int":
+			if _, err := strconv.Atoi(b.raw); err != nil {
+				return fmt.Errorf("%s must be an integer, got %q", b.key, b.raw)
+			}
+		case "duration":
+			if _, err := time.ParseDuration(b.raw); err != nil {
+				return fmt.Errorf("%s must be a Go duration such as 5m or 1h, got %q", b.key, b.raw)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) flagWasSet(name string) bool {
+	if name == "" || name == "-" || c.fs == nil {
+		return false
+	}
+	set := false
+	c.fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
 }
 
 // validateKeyList ensures per-endpoint credentials stay aligned with the

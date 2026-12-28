@@ -48,6 +48,9 @@ func (s *fakeStore) Get(_ context.Context, id string) (*core.Note, error) {
 	return nil, nil
 }
 func (s *fakeStore) Delete(_ context.Context, id string) error {
+	if _, ok := s.notes[id]; !ok {
+		return core.ErrNotFound
+	}
 	delete(s.notes, id)
 	return nil
 }
@@ -508,8 +511,9 @@ func TestToolAnnotations(t *testing.T) {
 			t.Fatalf("%s is annotated read-only: %+v", name, tool)
 		}
 	}
-	for _, name := range []string{"mem_delete", "mem_restore"} {
-		if tool := seen[name]; tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
+	for _, name := range []string{"mem_write", "mem_patch", "mem_delete", "mem_restore"} {
+		tool := seen[name]
+		if tool == nil || tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
 			t.Fatalf("%s is not annotated destructive", name)
 		}
 	}
@@ -1102,6 +1106,9 @@ func (s *fakeStoreWithFail) Get(_ context.Context, id string) (*core.Note, error
 func (s *fakeStoreWithFail) Delete(_ context.Context, id string) error {
 	if s.fails["Delete"] {
 		return fmt.Errorf("store error: Delete")
+	}
+	if _, ok := s.notes[id]; !ok {
+		return core.ErrNotFound
 	}
 	delete(s.notes, id)
 	return nil

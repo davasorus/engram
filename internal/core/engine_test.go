@@ -86,6 +86,9 @@ func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
 func (m *memStore) Delete(_ context.Context, id string) error {
 	m.lock()
 	defer m.unlock()
+	if _, ok := m.notes[id]; !ok {
+		return core.ErrNotFound
+	}
 	delete(m.notes, id)
 	return nil
 }
@@ -905,9 +908,10 @@ func TestDelete(t *testing.T) {
 		t.Fatalf("unexpected error reading deleted note: %v", err)
 	}
 
-	// Delete a non-existent note should not error.
-	if err := e.Delete(ctx, "no-such-note"); err != nil {
-		t.Fatalf("unexpected error deleting non-existent note: %v", err)
+	// The store contract reports ErrNotFound for a missing note, which REST
+	// maps to 404 and the CLI surfaces instead of printing "deleted".
+	if err := e.Delete(ctx, "no-such-note"); !core.IsNotFound(err) {
+		t.Fatalf("expected NotFound for non-existent note, got %v", err)
 	}
 
 	// Invalid ID should error.

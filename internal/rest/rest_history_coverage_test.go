@@ -283,7 +283,7 @@ func TestPurgeRevisionsEndpoint(t *testing.T) {
 		{"valid", `{"before":"2026-01-01T00:00:00Z"}`, http.StatusOK},
 		{"bad json", `{`, http.StatusBadRequest},
 		{"bad timestamp", `{"before":"yesterday"}`, http.StatusBadRequest},
-		{"dry run", `{"before":"2026-01-01T00:00:00Z","dry_run":true}`, http.StatusBadRequest},
+		{"dry run", `{"before":"2026-01-01T00:00:00Z","dry_run":true}`, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()

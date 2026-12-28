@@ -83,15 +83,33 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	kind := r.URL.Query().Get("kind")
-	filter, err := core.FilterFromQuery(r.URL.Query())
+	values := r.URL.Query()
+	kind := values.Get("kind")
+	filter, err := core.FilterFromQuery(values)
 	if err != nil {
 		writeEngErr(w, r, err)
+		return
+	}
+	includeBody := true
+	if values.Has("include_body") {
+		includeBody, err = parseBoolQuery(values, "include_body")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	excerptChars, err := parseNonNegativeQuery(values, "excerpt_chars")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	hits, err := a.eng.SearchFiltered(r.Context(), filter, q, limit, kind)
 	if err != nil {
 		writeEngErr(w, r, err)
+		return
+	}
+	if values.Has("include_body") && !includeBody {
+		writeJSON(w, http.StatusOK, shapeSearchSummaries(hits, excerptChars))
 		return
 	}
 	writeJSON(w, http.StatusOK, hits)
@@ -129,6 +147,23 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		writeEngErr(w, r, err)
 		return
 	}
+	// include_body defaults to true for compatibility with the original REST
+	// contract. Callers that want a compact response (the CLI) pass
+	// include_body=false and receive an excerpt without a body field.
+	includeBody := true
+	if values.Has("include_body") {
+		includeBody, err = parseBoolQuery(values, "include_body")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	excerptChars, err := parseNonNegativeQuery(values, "excerpt_chars")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	summary := values.Has("include_body") && !includeBody
 	// Passing cursor (even an empty first-page value) opts into keyset
 	// pagination and returns a {notes,next_cursor} envelope. Without the
 	// parameter the legacy array response remains unchanged.
@@ -145,6 +180,13 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 			writeEngErr(w, r, err)
 			return
 		}
+		if summary {
+			writeJSON(w, http.StatusOK, notePageSummary{
+				Notes:      shapeNoteSummaries(page.Notes, excerptChars),
+				NextCursor: page.NextCursor,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, page)
 		return
 	}
@@ -155,7 +197,104 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		writeEngErr(w, r, err)
 		return
 	}
+	if summary {
+		writeJSON(w, http.StatusOK, shapeNoteSummaries(ns, excerptChars))
+		return
+	}
 	writeJSON(w, http.StatusOK, ns)
+}
+
+// parseBoolQuery accepts 1/true/0/false; an absent parameter is false.
+func parseBoolQuery(values url.Values, key string) (bool, error) {
+	if !values.Has(key) {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(values.Get(key))) {
+	case "1", "true":
+		return true, nil
+	case "0", "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false", key)
+	}
+}
+
+// noteSummary is the compact list/search shape. Body is deliberately absent:
+// an empty string here still costs bytes and encourages callers to treat the
+// excerpt as note content. Use include_body=true when the real body is needed.
+type noteSummary struct {
+	ID          string         `json:"id"`
+	Project     string         `json:"project,omitempty"`
+	Title       string         `json:"title"`
+	Excerpt     string         `json:"excerpt,omitempty"`
+	Frontmatter map[string]any `json:"frontmatter,omitempty"`
+	Links       []string       `json:"links,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	ContentHash string         `json:"content_hash,omitempty"`
+	Created     time.Time      `json:"created"`
+	Updated     time.Time      `json:"updated"`
+	Warnings    []string       `json:"warnings,omitempty"`
+}
+
+type notePageSummary struct {
+	Notes      []noteSummary `json:"notes"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+}
+
+type searchHitSummary struct {
+	Note  noteSummary `json:"note"`
+	Score float64     `json:"score"`
+	Kind  string      `json:"kind"`
+}
+
+// shapeNoteSummaries keeps list responses small by replacing bodies with a
+// short excerpt. This is the REST equivalent of MCP's mem_list summary mode
+// (API-1/CLI-4).
+func shapeNoteSummaries(notes []core.Note, excerptChars int) []noteSummary {
+	limit := excerptChars
+	if limit <= 0 {
+		limit = 200
+	}
+	out := make([]noteSummary, len(notes))
+	for i, n := range notes {
+		out[i] = noteSummary{
+			ID: n.ID, Project: n.Project, Title: n.Title,
+			Excerpt:     excerptText(n.Body, limit),
+			Frontmatter: n.Frontmatter, Links: n.Links, Tags: n.Tags,
+			ContentHash: n.ContentHash, Created: n.Created, Updated: n.Updated,
+			Warnings: n.Warnings,
+		}
+	}
+	return out
+}
+
+func shapeSearchSummaries(hits []core.SearchHit, excerptChars int) []searchHitSummary {
+	notes := make([]core.Note, len(hits))
+	for i, h := range hits {
+		notes[i] = h.Note
+	}
+	shaped := shapeNoteSummaries(notes, excerptChars)
+	out := make([]searchHitSummary, len(hits))
+	for i, h := range hits {
+		out[i] = searchHitSummary{Note: shaped[i], Score: h.Score, Kind: h.Kind}
+	}
+	return out
+}
+
+// excerptText cuts at a rune boundary and appends an ellipsis when content
+// was removed. It mirrors the MCP excerpt behavior.
+func excerptText(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	if limit == 1 {
+		return "…"
+	}
+	return string(r[:limit-1]) + "…"
 }
 
 type writeBody struct {
@@ -773,10 +912,12 @@ func (a *API) purgeRevisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.DryRun {
-		// Dry-run is intentionally not implemented for deletion: counting
-		// requires the same query, so callers should use a conservative
-		// cutoff and the retention guidance in docs.
-		writeErr(w, http.StatusBadRequest, "dry_run is not supported for purge")
+		n, err := a.eng.CountPurgeHistory(r.Context(), before)
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"purged": n, "dry_run": true})
 		return
 	}
 	n, err := a.eng.PurgeHistory(r.Context(), before)

@@ -33,6 +33,9 @@ type Note struct {
 	// ETag is response-only validator metadata. It changes whenever the
 	// persisted content changes and may be supplied back via If-Match.
 	ETag string `json:"etag,omitempty"`
+	// Excerpt is response-only summary text used when a caller requests
+	// summaries instead of full bodies. It is never persisted.
+	Excerpt string `json:"excerpt,omitempty"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
 	// EmbeddingModel and EmbeddingGeneration identify the vector generation
@@ -250,7 +253,8 @@ type Store interface {
 	// Get returns a note by ID, or (nil, nil) if not found.
 	Get(ctx context.Context, id string) (*Note, error)
 
-	// Delete removes a note by ID. Missing is not an error.
+	// Delete removes a note by ID. A missing note returns an error matching
+	// ErrNotFound so adapters can report 404 instead of a false success.
 	Delete(ctx context.Context, id string) error
 
 	// List returns notes ordered by Updated desc, paginated. If project is
@@ -347,6 +351,14 @@ type RevisionPager interface {
 	// ListRevisionsAfter returns revisions in ascending order, strictly
 	// greater than afterRevision. afterRevision <= 0 starts at the first.
 	ListRevisionsAfter(ctx context.Context, noteID string, afterRevision int64, limit int) ([]Revision, error)
+}
+
+// RevisionPurgeCounter is an optional extension used by purge dry-runs.
+// Implementations must apply the same retention rules as PurgeRevisions.
+type RevisionPurgeCounter interface {
+	// CountPurgeRevisions returns how many rows PurgeRevisions would remove
+	// for the same cutoff, without mutating history.
+	CountPurgeRevisions(ctx context.Context, before time.Time) (int, error)
 }
 
 // TombstonePager is an optional extension for reading deleted-note state
