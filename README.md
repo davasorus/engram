@@ -107,12 +107,17 @@ for summary requests.
 `mem_search` accepts optional context controls so agents can bound retrieval
 responses before calling `mem_read`:
 
-- `excerpt_chars`: return at most this many characters per note body.
-- `include_body`: set `false` to omit bodies entirely.
+- `excerpt_chars`: maximum characters per excerpt (or body when
+  `include_body=true`). Defaults to 200.
+- `include_body`: set `true` to return full note bodies. By default results
+  carry a short `excerpt` instead, which keeps large vaults out of the
+  model's context.
 - `include_links`: set `false` to omit outgoing wikilinks.
-- `max_chars`: cap the total characters returned across all result bodies.
+- `max_chars`: cap the total characters returned across all result bodies
+  when `include_body=true`.
 
-Defaults preserve the existing full-body, full-link response shape.
+`mem_list` accepts the same `excerpt_chars` and `include_body` controls and
+also returns summaries by default.
 
 `mem_search` and `mem_list` accept structured filters: `project`,
 `tags` (all required), RFC3339 `created_after`/`created_before` and

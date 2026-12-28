@@ -3,6 +3,7 @@ package portability
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -1294,5 +1295,29 @@ func TestTagsFromValueForms(t *testing.T) {
 	}
 	if _, ok := tagsFromValue(42); ok {
 		t.Fatal("integer should not parse")
+	}
+}
+
+// TestPolicyFailWritesNothingOnLateConflict verifies API-6: a fail-policy
+// import must not leave earlier records behind when a later ID conflicts.
+func TestPolicyFailWritesNothingOnLateConflict(t *testing.T) {
+	eng := core.NewEngine(newMem(), fakeEmbedder{})
+	imp := NewImporter(eng)
+	existing := Record{Version: FormatVersion, ID: "taken", Title: "Taken", Body: "old"}
+	if _, err := imp.Import(context.Background(), []Record{existing}, ImportOptions{Policy: PolicySkip}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := Record{Version: FormatVersion, ID: "fresh", Title: "Fresh", Body: "new"}
+	conflict := Record{Version: FormatVersion, ID: "taken", Title: "Taken", Body: "new"}
+	res, err := imp.Import(context.Background(), []Record{fresh, conflict}, ImportOptions{Policy: PolicyFail})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict; result = %+v", err, res)
+	}
+	if n, _ := eng.Read(context.Background(), "fresh"); n != nil {
+		t.Fatalf("fresh record was written despite conflict: %+v", n)
+	}
+	got, _ := eng.Read(context.Background(), "taken")
+	if got == nil || got.Body != "old" {
+		t.Fatalf("existing note changed: %+v", got)
 	}
 }

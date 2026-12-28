@@ -98,7 +98,8 @@ argument. Body `tags` wins over the first-class `tags` argument, which in turn
 wins over explicit frontmatter tags. Invalid body YAML returns a `warnings`
 entry but does not fail the write. To avoid overwriting a concurrent edit,
 pass `if_hash` with the `content_hash` returned by `mem_read`; a stale hash
-returns a conflict.
+returns a conflict. On update, omitting `tags` or `frontmatter` preserves the
+stored value; pass an empty value to clear it.
 
 `mem_patch`, `mem_list`, `mem_links`, `mem_delete`, `mem_suggest_links`,
 `mem_summarize`, `mem_stats`, `mem_history`, `mem_restore`, and
