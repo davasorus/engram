@@ -309,7 +309,7 @@ func TestPostgresRestoreRecreatesContentAndRevision(t *testing.T) {
 // TestPostgresReembedDoesNotCreateRevisions verifies vector-only maintenance
 // leaves the content history untouched.
 func TestPostgresReembedDoesNotCreateRevisions(t *testing.T) {
-	st, done := startPG(t)
+	st, dsn, done := startPGWithDSN(t)
 	defer done()
 	ctx := context.Background()
 	eng := core.NewEngine(st, roundTripEmbedder{})
@@ -319,7 +319,7 @@ func TestPostgresReembedDoesNotCreateRevisions(t *testing.T) {
 		t.Fatalf("initial history = %d, want 1", len(got))
 	}
 
-	// Full re-embed path (UpsertTx with SkipRevision).
+	// Full re-embed path (UpdateVector with SkipRevision).
 	count, err := eng.Reembed(ctx, true)
 	if err != nil {
 		t.Fatalf("full reembed: %v", err)
@@ -331,19 +331,11 @@ func TestPostgresReembedDoesNotCreateRevisions(t *testing.T) {
 		t.Fatalf("full reembed added revisions: %+v", got)
 	}
 
-	// Missing-vector path (Upsert with SkipRevision). Clear the vector and
-	// mark it stale so reembedMissing selects it.
-	tx, err := st.BeginTx(ctx)
-	if err != nil {
-		t.Fatalf("begin tx: %v", err)
-	}
-	if err := tx.Exec(ctx, `UPDATE notes SET embedding = NULL, embedding_generation = 0 WHERE id = $1`, n.ID); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("clear vector: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit clear vector: %v", err)
-	}
+	// Missing-vector path (UpdateVector). Clear the vector and mark it stale
+	// so reembedMissing selects it. Setup uses direct SQL because the store
+	// intentionally owns its write transactions.
+	integrationExec(t, ctx, dsn,
+		`UPDATE notes SET embedding = NULL, embedding_generation = 0 WHERE id = $1`, n.ID)
 
 	count, err = eng.Reembed(ctx, false)
 	if err != nil {
@@ -491,7 +483,7 @@ func TestPostgresReplaceHistoryRoundTripAndPaging(t *testing.T) {
 // rule: old revisions go away, while each note's latest revision and the
 // revision referenced by a tombstone survive.
 func TestPostgresPurgeRevisionsRetainsLatestAndTombstoned(t *testing.T) {
-	st, done := startPG(t)
+	st, dsn, done := startPGWithDSN(t)
 	defer done()
 	ctx := context.Background()
 	eng := core.NewEngine(st, roundTripEmbedder{})
@@ -508,17 +500,7 @@ func TestPostgresPurgeRevisionsRetainsLatestAndTombstoned(t *testing.T) {
 	// Backdate all revisions so they are eligible for the cutoff. Purge uses
 	// recorded_at, which is server-assigned at write time.
 	old := time.Now().UTC().Add(-48 * time.Hour)
-	tx, err := st.BeginTx(ctx)
-	if err != nil {
-		t.Fatalf("begin tx: %v", err)
-	}
-	if err := tx.Exec(ctx, `UPDATE note_revisions SET recorded_at = $1`, old); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("backdate revisions: %v", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit backdate: %v", err)
-	}
+	integrationExec(t, ctx, dsn, `UPDATE note_revisions SET recorded_at = $1`, old)
 
 	// The dry-run count must match what the purge then removes, and must
 	// not delete anything itself.

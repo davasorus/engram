@@ -220,40 +220,8 @@ func (p *Postgres) Upsert(ctx context.Context, n core.Note) error {
 	return tx.Commit(ctx)
 }
 
-// UpsertTx applies an upsert using the caller's transaction. The caller owns
-// the transaction lifecycle: UpsertTx must not commit or roll it back.
-func (p *Postgres) UpsertTx(ctx context.Context, tx core.Tx, n core.Note) error {
-	if tx == nil {
-		return fmt.Errorf("UpsertTx requires a non-nil transaction")
-	}
-	pgxTx, ok := tx.(*pgTx)
-	if !ok {
-		return fmt.Errorf("unsupported transaction type %T", tx)
-	}
-	return p.upsert(ctx, pgxTx.Tx, n)
-}
-
-func (p *Postgres) BeginTx(ctx context.Context) (core.Tx, error) {
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &pgTx{Tx: tx}, nil
-}
-
-// pgTx wraps pgx.Tx so it satisfies core.Tx (the Exec signature differs).
-type pgTx struct {
-	pgx.Tx
-}
-
-func (t *pgTx) Exec(ctx context.Context, sql string, args ...any) error {
-	_, err := t.Tx.Exec(ctx, sql, args...)
-	return err
-}
-
 // upsert runs the shared transactional upsert logic. Callers are responsible
-// for committing (or rolling back) the transaction, which lets UpsertTx batch
-// many writes into one atomic commit.
+// for committing (or rolling back) the transaction.
 func (p *Postgres) upsert(ctx context.Context, tx pgx.Tx, n core.Note) error {
 	now := time.Now().UTC()
 	if n.Created.IsZero() {
@@ -1135,45 +1103,7 @@ func (p *Postgres) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.N
 	return notes, nil
 }
 
-// ExportSnapshot returns all notes matching q from one REPEATABLE READ
-// snapshot, ordered by ID so concurrent updates cannot move a row to a page
-// the export has already passed.
-func (p *Postgres) ExportSnapshot(ctx context.Context, q core.ListQuery) ([]core.Note, error) {
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	where, args, next := filterSQL(q.Filter, 1)
-	var sb strings.Builder
-	sb.WriteString(`SELECT ` + noteColumns + ` FROM notes`)
-	sb.WriteString(where)
-	// ID ordering is stable for the lifetime of the snapshot: concurrent
-	// updates cannot move a row to a page the export has already passed.
-	sb.WriteString(` ORDER BY id ASC`)
-	if q.Limit > 0 {
-		limitPh := fmt.Sprintf("$%d", next)
-		args = append(args, q.Limit)
-		next++
-		sb.WriteString(` LIMIT ` + limitPh)
-	}
-	if q.Offset > 0 {
-		offPh := fmt.Sprintf("$%d", next)
-		args = append(args, q.Offset)
-		sb.WriteString(` OFFSET ` + offPh)
-	}
-	notes, err := p.scanManyTx(ctx, tx, sb.String(), args...)
-	if err != nil {
-		return nil, err
-	}
-	if err := hydrateLinksQuery(ctx, tx, notes); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return notes, nil
-}
+// ExportSnapshot is implemented in export_snapshot.go.
 
 // ListAfter returns up to `limit` notes whose ID is lexicographically greater
 // than `afterID`, ordered by ID asc. It is used for cursor-based pagination

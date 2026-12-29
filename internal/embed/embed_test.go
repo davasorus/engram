@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/davasorus/engram/internal/httpx"
 )
 
 // TestEmbed_RequestShape is a regression test for the "/v1" duplication bug
@@ -15,6 +17,13 @@ import (
 // and the client silently called ".../v1/v1/embeddings" — a real 404 that
 // looked like a network problem rather than a URL-format mistake. This
 // pins down the exact path New() builds and the request body shape.
+// maxResponseBytes and maxErrorBytes mirror the httpx bounds so the package
+// tests continue to pin the same wire limits.
+const (
+	maxResponseBytes = httpx.MaxResponseBytes
+	maxErrorBytes    = httpx.MaxErrorBytes
+)
+
 func TestEmbed_RequestShape(t *testing.T) {
 	var gotPath string
 	var gotBody map[string]any

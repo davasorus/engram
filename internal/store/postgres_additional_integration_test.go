@@ -103,9 +103,6 @@ func TestPostgresErrorPaths(t *testing.T) {
 	if err := st.Upsert(ctx, note); err == nil {
 		t.Fatal("expected Upsert error on closed pool")
 	}
-	if _, err := st.BeginTx(ctx); err == nil {
-		t.Fatal("expected BeginTx error on closed pool")
-	}
 	if _, err := st.Get(ctx, "x"); err == nil {
 		t.Fatal("expected Get error on closed pool")
 	}
@@ -138,7 +135,7 @@ func TestPostgresErrorPaths(t *testing.T) {
 	}
 }
 
-func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
+func TestPostgresMalformedJSON(t *testing.T) {
 	ctx := context.Background()
 	dsn, done := startRawPG(t)
 	defer done()
@@ -148,13 +145,6 @@ func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-
-	if err := st.UpsertTx(ctx, nil, core.Note{ID: "nil-tx"}); err == nil {
-		t.Fatal("expected nil transaction to be rejected")
-	}
-	if err := st.UpsertTx(ctx, fakeTx{}, core.Note{ID: "bad-tx"}); err == nil {
-		t.Fatal("expected unsupported transaction type to be rejected")
-	}
 
 	// Insert syntactically valid JSON with the wrong shapes so the scan paths
 	// exercise their unmarshal error branches.
@@ -190,18 +180,15 @@ func TestPostgresMalformedJSONAndTransactions(t *testing.T) {
 		t.Fatal("expected ListAfter to report malformed JSON")
 	}
 
-	tx, err := st.BeginTx(ctx)
+	conn, err = pgx.Connect(ctx, dsn)
 	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
+		t.Fatal(err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := tx.Exec(ctx, "this is not valid sql"); err == nil {
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, `UPDATE notes SET title = 'still valid' WHERE id = 'bad-tags'`); err != nil {
+		t.Fatalf("valid SQL through direct connection: %v", err)
+	}
+	if _, err := conn.Exec(ctx, "this is not valid sql"); err == nil {
 		t.Fatal("expected invalid SQL to return an error")
 	}
 }
-
-type fakeTx struct{}
-
-func (fakeTx) Exec(context.Context, string, ...any) error { return nil }
-func (fakeTx) Commit(context.Context) error               { return nil }
-func (fakeTx) Rollback(context.Context) error             { return nil }

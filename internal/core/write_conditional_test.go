@@ -62,8 +62,7 @@ func hashOf(t *testing.T, body string) string {
 	return n.ContentHash
 }
 
-// noVectorUpdaterStore records writes made by stores without the optional
-// VectorUpdater capability.
+// noVectorUpdaterStore retained to verify ordinary writes still use Upsert.
 type noVectorUpdaterStore struct{ memStore }
 
 func (s *noVectorUpdaterStore) Upsert(_ context.Context, n core.Note) error {
@@ -90,8 +89,8 @@ func TestWriteIdenticalWithoutVectorUpdater(t *testing.T) {
 
 type failingFallbackUpsertStore struct{ memStore }
 
-func (s *failingFallbackUpsertStore) Upsert(context.Context, core.Note) error {
-	return fmt.Errorf("upsert failed")
+func (s *failingFallbackUpsertStore) UpdateVector(context.Context, core.Note) (bool, error) {
+	return false, fmt.Errorf("update vector failed")
 }
 
 func TestWriteIdenticalVectorRepairErrors(t *testing.T) {
@@ -100,7 +99,7 @@ func TestWriteIdenticalVectorRepairErrors(t *testing.T) {
 	e := core.NewEngine(m, fakeEmbedder{})
 	m.notes["n"] = core.Note{ID: "n", Title: "N", Body: "body", ContentHash: hashOf(t, "body")}
 	if _, err := e.Write(ctx, core.WriteInput{ID: "n", Title: "N", Body: "body"}); err == nil {
-		t.Fatal("expected fallback upsert error")
+		t.Fatal("expected vector updater error")
 	}
 }
 

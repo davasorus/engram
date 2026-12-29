@@ -529,10 +529,7 @@ func historyRecords(id string, recs []Record) ([]core.Revision, *core.Tombstone,
 	return ordered, tombstone, nil
 }
 
-// importHistory restores an exact revision stream. An import without the
-// optional HistoryImporter falls back to replaying live-note revisions
-// through ordinary writes; deleted streams are rejected rather than
-// resurrecting content in a store that cannot represent tombstones.
+// importHistory restores an exact revision stream.
 func (im *Importer) importHistory(ctx context.Context, id string, recs []Record, policy ConflictPolicy, dryRun bool, res *Result) {
 	revisions, tombstone, err := historyRecords(id, recs)
 	if err != nil {
@@ -568,29 +565,12 @@ func (im *Importer) importHistory(ctx context.Context, id string, recs []Record,
 		}
 		return
 	}
-	store, ok := im.eng.Store().(core.HistoryImporter)
-	if !ok {
-		if tombstone != nil {
-			res.Failed++
-			res.Errors = append(res.Errors, RecordError{ID: id, Err: "deleted history requires a history-capable store"})
-			return
-		}
-		// Legacy/fallback store: preserve live content via ordinary writes.
-		// Each revision gets appended, so callers should use a history-capable
-		// store for exact restoration.
-		for _, rev := range revisions {
-			im.importOne(ctx, RevisionRecord(rev), PolicyOverwrite, false, res)
-		}
-		return
-	}
+	store := im.eng.Store()
 	if err := store.ReplaceHistory(ctx, id, revisions, tombstone); err != nil {
 		res.Failed++
 		res.Errors = append(res.Errors, RecordError{ID: id, Err: err.Error()})
 		return
 	}
-	// Rebuild the derived vector after the exact content is in place. This
-	// does not append a revision because it is index maintenance, not a
-	// content mutation.
 	if tombstone == nil {
 		if err := im.eng.Reindex(ctx, id); err != nil {
 			res.Failed++

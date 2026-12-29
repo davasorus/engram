@@ -276,6 +276,15 @@ stream, plus tombstones and their recoverable history. A note can be
 exported alone with `id`; `revision` selects one historical snapshot and
 is mutually exclusive with full-export filters.
 
+Exports stream through `internal/portability` from one `ExportSnapshot`
+call. The Postgres store opens one read-only `REPEATABLE READ` transaction
+for the whole export, so live notes, revision rows, and tombstones all come
+from the same point in time even when another writer deletes or updates a
+note while the response is being written. The REST handler writes JSONL
+records as they arrive rather than collecting the whole vault in memory;
+the Markdown format still collects a bundle because its JSON shape requires
+a manifest and file map.
+
 Import accepts note, revision, and tombstone records. A plain note export
 replays as normal writes and creates a new revision in the destination.
 A history export restores the recorded revision numbers, operations,

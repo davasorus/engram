@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"iter"
 	"math"
 	"sort"
 	"strings"
@@ -67,13 +68,6 @@ func (m *memStore) Upsert(_ context.Context, n core.Note) error {
 	m.notes[n.ID] = n
 	return nil
 }
-func (m *memStore) UpsertTx(_ context.Context, _ core.Tx, n core.Note) error {
-	m.lock()
-	defer m.unlock()
-	m.notes[n.ID] = n
-	return nil
-}
-func (m *memStore) BeginTx(_ context.Context) (core.Tx, error) { return nil, nil }
 func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
 	m.rlock()
 	defer m.runlock()
@@ -322,6 +316,148 @@ func (m *memStore) Stats(_ context.Context) (core.Stats, error) {
 	return st, nil
 }
 func (m *memStore) Close() error { return nil }
+
+func (m *memStore) SearchTitles(_ context.Context, prefix, project string, limit int) ([]core.TitleEntry, error) {
+	m.rlock()
+	defer m.runlock()
+	needle := strings.ToLower(prefix)
+	out := make([]core.TitleEntry, 0, limit)
+	for _, n := range m.notes {
+		if project != "" && n.Project != project {
+			continue
+		}
+		if needle != "" && !strings.HasPrefix(strings.ToLower(n.Title), needle) {
+			continue
+		}
+		out = append(out, core.TitleEntry{ID: n.ID, Project: n.Project, Title: n.Title})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Title != out[j].Title {
+			return out[i].Title < out[j].Title
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memStore) Ping(context.Context) error { return nil }
+
+func (m *memStore) ExportSnapshot(ctx context.Context, req core.ExportRequest) iter.Seq2[core.ExportBatch, error] {
+	return func(yield func(core.ExportBatch, error) bool) {
+		m.rlock()
+		out := make([]core.Note, 0, len(m.notes))
+		for _, n := range m.notes {
+			if noteMatchesFilter(n, req.Filter) {
+				out = append(out, n)
+			}
+		}
+		m.runlock()
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		if len(req.IDs) > 0 {
+			want := make(map[string]bool, len(req.IDs))
+			for _, id := range req.IDs {
+				want[id] = true
+			}
+			filtered := out[:0]
+			for _, n := range out {
+				if want[n.ID] {
+					filtered = append(filtered, n)
+				}
+			}
+			out = filtered
+		}
+		if req.Limit > 0 && len(out) > req.Limit {
+			out = out[:req.Limit]
+		}
+		yield(core.ExportBatch{Notes: out}, nil)
+	}
+}
+
+func (m *memStore) CheckVersion(_ context.Context, id string, v core.NoteVersion) error {
+	m.rlock()
+	defer m.runlock()
+	n, ok := m.notes[id]
+	if !ok || n.ContentHash != v.ContentHash {
+		return core.ErrConflict
+	}
+	if !v.Updated.IsZero() && !n.Updated.UTC().Truncate(time.Microsecond).Equal(v.Updated.UTC().Truncate(time.Microsecond)) {
+		return core.ErrConflict
+	}
+	return nil
+}
+
+func (m *memStore) UpdateVector(_ context.Context, n core.Note) (bool, error) {
+	m.lock()
+	defer m.unlock()
+	cur, ok := m.notes[n.ID]
+	if !ok || cur.Title != n.Title || cur.Body != n.Body {
+		return false, nil
+	}
+	if n.Expect != nil {
+		if cur.ContentHash != n.Expect.ContentHash {
+			return false, core.ErrConflict
+		}
+		if !n.Expect.Updated.IsZero() && !cur.Updated.UTC().Truncate(time.Microsecond).Equal(n.Expect.Updated.UTC().Truncate(time.Microsecond)) {
+			return false, core.ErrConflict
+		}
+	}
+	cur.Vector = append([]float32(nil), n.Vector...)
+	cur.EmbeddingModel = n.EmbeddingModel
+	cur.EmbeddingGeneration = n.EmbeddingGeneration
+	cur.Links = append([]string(nil), n.Links...)
+	m.notes[n.ID] = cur
+	return true, nil
+}
+
+func (m *memStore) ResolveEmbeddingState(_ context.Context, model string) (core.EmbeddingState, error) {
+	m.lock()
+	defer m.unlock()
+	state := m.state
+	// A zero generation is uninitialized, not a prior generation to
+	// advance past.
+	if state.Generation <= 0 {
+		state.Generation = 1
+	} else if state.Model != model && state.Model != "" {
+		state.Generation++
+	}
+	state.Model = model
+	m.state = state
+	return state, nil
+}
+
+func (m *memStore) ListRevisions(context.Context, string, int) ([]core.Revision, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) ListRevisionsBefore(context.Context, string, int64, int) ([]core.Revision, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) ListRevisionsAfter(context.Context, string, int64, int) ([]core.Revision, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) GetRevision(context.Context, string, int64) (*core.Revision, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) ListTombstones(context.Context, int) ([]core.Tombstone, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) ListTombstonesAfter(context.Context, string, int) ([]core.Tombstone, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) GetTombstone(context.Context, string) (*core.Tombstone, error) {
+	return nil, core.ErrNotConfigured
+}
+func (m *memStore) PurgeRevisions(context.Context, time.Time) (int, error) {
+	return 0, core.ErrNotConfigured
+}
+func (m *memStore) CountPurgeRevisions(context.Context, time.Time) (int, error) {
+	return 0, core.ErrNotConfigured
+}
+func (m *memStore) ReplaceHistory(context.Context, string, []core.Revision, *core.Tombstone) error {
+	return core.ErrNotConfigured
+}
 
 func cosine(a, b []float32) float64 {
 	if len(a) != len(b) || len(a) == 0 {
@@ -684,13 +820,43 @@ func TestValidateID(t *testing.T) {
 	}
 
 	// Valid IDs must not error.
-	for _, good := range []string{"hello", "hello-world", "hello.world", "a/b", "a/b/c", "a1_b2-c3"} {
+	for _, good := range []string{
+		"hello", "hello-world", "hello.world", "a/b", "a/b/c", "a1_b2-c3",
+		"café", "日本語", "p/日本語のメモ", "ελληνικά",
+	} {
 		_, err := e.Read(ctx, good)
 		if err == nil {
 			continue // note not found is fine — validation passed
 		}
 		if core.IsInvalidInput(err) {
 			t.Fatalf("validateID rejected valid id %q", good)
+		}
+	}
+}
+
+func TestDerivedIDUnicode(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		title, project, want string
+	}{
+		{"Café déjà vu", "", "café-déjà-vu"},
+		{"日本語のメモ", "", "日本語のメモ"},
+		{"Ελληνικά", "p", "p/ελληνικά"},
+	} {
+		n, err := e.Write(ctx, core.WriteInput{Title: tc.title, Project: tc.project})
+		if err != nil {
+			t.Fatalf("write %q: %v", tc.title, err)
+		}
+		if n.ID != tc.want {
+			t.Errorf("derived ID = %q, want %q", n.ID, tc.want)
+		}
+		again, err := e.Write(ctx, core.WriteInput{Title: tc.title, Project: tc.project, Body: "updated"})
+		if err != nil {
+			t.Fatalf("rewrite %q: %v", tc.title, err)
+		}
+		if again.ID != tc.want {
+			t.Fatalf("rewritten derived ID = %q, want %q", again.ID, tc.want)
 		}
 	}
 }
@@ -1474,45 +1640,11 @@ func (m *memStoreFailGet) Get(context.Context, string) (*core.Note, error) {
 	return nil, fmt.Errorf("get failed")
 }
 
-// txMemStore records transaction lifecycle calls. UpsertTx must not commit.
-type txMemStore struct {
-	memStore
-	tx *recordingTx
-}
-
-type recordingTx struct {
-	commits   int
-	rollbacks int
-}
-
-func (t *recordingTx) Exec(context.Context, string, ...any) error { return nil }
-func (t *recordingTx) Commit(context.Context) error               { t.commits++; return nil }
-func (t *recordingTx) Rollback(context.Context) error             { t.rollbacks++; return nil }
-
-func (m *txMemStore) BeginTx(context.Context) (core.Tx, error) {
-	m.tx = &recordingTx{}
-	return m.tx, nil
-}
-
 func TestWriteDoesNotSwallowStoreGetError(t *testing.T) {
 	e := core.NewEngine(&memStoreFailGet{memStore{notes: map[string]core.Note{}}}, fakeEmbedder{})
 	_, err := e.Write(context.Background(), core.WriteInput{Title: "Test", Body: "body"})
 	if err == nil || !strings.Contains(err.Error(), "get failed") {
 		t.Fatalf("expected store Get error, got %v", err)
-	}
-}
-
-func TestReembedFullDoesNotCommitPerNote(t *testing.T) {
-	m := &txMemStore{memStore: memStore{notes: map[string]core.Note{
-		"a": {ID: "a", Title: "A", Body: "a"},
-		"b": {ID: "b", Title: "B", Body: "b"},
-	}}}
-	e := core.NewEngine(m, fakeEmbedder{})
-	if _, err := e.Reembed(context.Background(), true); err != nil {
-		t.Fatal(err)
-	}
-	if m.tx.commits != 1 {
-		t.Fatalf("outer transaction commits = %d, want 1", m.tx.commits)
 	}
 }
 
@@ -1723,9 +1855,6 @@ func (unconfiguredSummarizer) Complete(context.Context, string) (string, error) 
 
 type failingReembedStore struct{ memStore }
 
-func (m *failingReembedStore) BeginTx(context.Context) (core.Tx, error) {
-	return nil, fmt.Errorf("begin failed")
-}
 func (m *failingReembedStore) ListAfter(context.Context, string, int) ([]core.Note, error) {
 	return nil, fmt.Errorf("list failed")
 }
@@ -1948,8 +2077,8 @@ func TestSummarizeFailurePaths(t *testing.T) {
 func TestReembedFailurePaths(t *testing.T) {
 	ctx := context.Background()
 	e := core.NewEngine(&failingReembedStore{memStore: *newMem()}, fakeEmbedder{})
-	if _, err := e.Reembed(ctx, true); err == nil || !strings.Contains(err.Error(), "begin failed") {
-		t.Fatalf("BeginTx failure = %v", err)
+	if _, err := e.Reembed(ctx, true); err == nil || !strings.Contains(err.Error(), "list failed") {
+		t.Fatalf("ListAfter failure = %v", err)
 	}
 	if _, err := e.Reembed(ctx, false); err == nil || !strings.Contains(err.Error(), "list failed") {
 		t.Fatalf("MissingVectorIDs failure = %v", err)

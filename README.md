@@ -284,8 +284,12 @@ preserves IDs, timestamps, revision metadata, and tombstone metadata. A file
 whose body already starts with YAML frontmatter is exported verbatim and is not
 wrapped a second time.
 
-Exports can contain sensitive historical content, including note versions that
-are no longer live. Treat them with the same care as a database backup.
+Exports stream through the same `ExportSnapshot` store contract used by the
+REST, MCP, and CLI surfaces. Postgres reads all pages from one read-only
+snapshot transaction; JSONL is written incrementally instead of collecting
+the complete vault in memory. Exports can contain sensitive historical
+content, including note versions that are no longer live. Treat them with
+the same care as a database backup.
 
 ### Frontmatter and structured metadata
 

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"log"
 	"regexp"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/davasorus/engram/internal/markdown"
 )
@@ -37,9 +40,8 @@ func NewEngine(s Store, e Embedder) *Engine {
 	return &Engine{store: s, embedder: e}
 }
 
-// Store exposes the persistence backend for optional capability checks by
-// adapters such as exact history import. Callers should prefer Engine
-// methods; this exists for narrow optional interfaces.
+// Store exposes the persistence backend for direct store-level operations
+// such as exact history import. Callers should prefer Engine methods.
 func (e *Engine) Store() Store { return e.store }
 
 // Reindex rebuilds one note's derived vector without appending a content
@@ -76,11 +78,8 @@ func (e *Engine) Reindex(ctx context.Context, id string) error {
 	n.ContentHash = hashBody(n.Body)
 	n.SkipRevision = true
 	n.ExpectedEmbeddingModel = model
-	if vu, ok := e.store.(VectorUpdater); ok {
-		_, err := vu.UpdateVector(ctx, *n)
-		return err
-	}
-	return e.store.Upsert(ctx, *n)
+	_, err = e.store.UpdateVector(ctx, *n)
+	return err
 }
 
 // WithSummarizer attaches an optional Summarizer (a completion client) to
@@ -91,7 +90,7 @@ func (e *Engine) WithSummarizer(sm Summarizer) *Engine {
 	return e
 }
 
-var slugRe = regexp.MustCompile(`[^a-z0-9]+`)
+var slugRe = regexp.MustCompile(`[^\p{L}\p{N}\p{M}]+`)
 
 // WriteInput is what callers supply to create/update a note. The engine derives
 // links, hash, and vector.
@@ -229,31 +228,24 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		existing.SkipRevision = true
 		existing.Expect = in.Expect
 		existing.ExpectedEmbeddingModel = embedModel
-		if vu, ok := e.store.(VectorUpdater); ok {
-			updated, err := vu.UpdateVector(ctx, *existing)
+		updated, err := e.store.UpdateVector(ctx, *existing)
+		if err != nil {
+			return nil, err
+		}
+		if !updated {
+			fresh, err := e.store.Get(ctx, id)
 			if err != nil {
 				return nil, err
 			}
-			if !updated {
-				fresh, err := e.store.Get(ctx, id)
-				if err != nil {
-					return nil, err
-				}
-				if fresh != nil {
-					if in.Expect != nil {
-						if err := e.checkVersion(ctx, id, *in.Expect); err != nil {
-							return nil, err
-						}
+			if fresh != nil {
+				if in.Expect != nil {
+					if err := e.checkVersion(ctx, id, *in.Expect); err != nil {
+						return nil, err
 					}
-					fresh.Warnings = warnings
-					return fresh, nil
 				}
+				fresh.Warnings = warnings
+				return fresh, nil
 			}
-			existing.Warnings = warnings
-			return existing, nil
-		}
-		if err := e.store.Upsert(ctx, *existing); err != nil {
-			return nil, err
 		}
 		existing.Warnings = warnings
 		return existing, nil
@@ -352,20 +344,7 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 // call Upsert. Postgres checks under the same advisory lock used by writes;
 // simple stores fall back to the pre-write comparison above.
 func (e *Engine) checkVersion(ctx context.Context, id string, version NoteVersion) error {
-	if checker, ok := e.store.(VersionChecker); ok {
-		return checker.CheckVersion(ctx, id, version)
-	}
-	n, err := e.store.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if n == nil || n.ContentHash != version.ContentHash ||
-		(!version.Updated.IsZero() &&
-			!n.Updated.UTC().Truncate(time.Microsecond).Equal(
-				version.Updated.UTC().Truncate(time.Microsecond))) {
-		return ErrConflict
-	}
-	return nil
+	return e.store.CheckVersion(ctx, id, version)
 }
 
 func (e *Engine) Patch(ctx context.Context, id, oldStr, newStr string) (*Note, error) {
@@ -471,10 +450,7 @@ func (e *Engine) History(ctx context.Context, id string, limit int) ([]Revision,
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
-	store, ok := e.store.(RevisionStore)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	if limit <= 0 {
 		limit = 50
 	}
@@ -493,10 +469,7 @@ func (e *Engine) HistoryPage(ctx context.Context, id string, before int64, limit
 	if before < 0 {
 		return nil, invalidf("before revision must not be negative")
 	}
-	store, ok := e.store.(RevisionPager)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	if limit <= 0 {
 		limit = 50
 	}
@@ -515,10 +488,7 @@ func (e *Engine) ExportRevisions(ctx context.Context, noteID string, afterRevisi
 	if afterRevision < 0 {
 		return nil, invalidf("after revision must not be negative")
 	}
-	store, ok := e.store.(RevisionPager)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	if limit <= 0 {
 		limit = MaxListLimit
 	}
@@ -535,10 +505,7 @@ func (e *Engine) ExportRevisions(ctx context.Context, noteID string, afterRevisi
 // ExportTombstones returns tombstones in stable note-id order for portable
 // exports.
 func (e *Engine) ExportTombstones(ctx context.Context, after string, limit int) ([]Tombstone, error) {
-	store, ok := e.store.(TombstonePager)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	if limit <= 0 {
 		limit = MaxListLimit
 	}
@@ -553,10 +520,7 @@ func (e *Engine) ExportTombstone(ctx context.Context, noteID string) (*Tombstone
 	if err := validateID(noteID); err != nil {
 		return nil, err
 	}
-	store, ok := e.store.(TombstonePager)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	return store.GetTombstone(ctx, noteID)
 }
 
@@ -566,19 +530,13 @@ func (e *Engine) Revision(ctx context.Context, id string, revision int64) (*Revi
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
-	store, ok := e.store.(RevisionStore)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	return store.GetRevision(ctx, id, revision)
 }
 
 // Tombstones lists deleted notes, most recently deleted first.
 func (e *Engine) Tombstones(ctx context.Context, limit int) ([]Tombstone, error) {
-	store, ok := e.store.(RevisionStore)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	if limit <= 0 {
 		limit = 50
 	}
@@ -599,10 +557,7 @@ func (e *Engine) Restore(ctx context.Context, id string, revision int64) (*Note,
 	if revision < 0 {
 		return nil, invalidf("revision must not be negative")
 	}
-	store, ok := e.store.(RevisionStore)
-	if !ok {
-		return nil, ErrNotConfigured
-	}
+	store := e.store
 	rev, err := store.GetRevision(ctx, id, revision)
 	if err != nil {
 		return nil, err
@@ -632,10 +587,7 @@ func (e *Engine) PurgeHistory(ctx context.Context, before time.Time) (int, error
 	if before.IsZero() {
 		return 0, invalidf("purge cutoff is required")
 	}
-	store, ok := e.store.(RevisionStore)
-	if !ok {
-		return 0, ErrNotConfigured
-	}
+	store := e.store
 	return store.PurgeRevisions(ctx, before)
 }
 
@@ -643,10 +595,7 @@ func (e *Engine) CountPurgeHistory(ctx context.Context, before time.Time) (int, 
 	if before.IsZero() {
 		return 0, invalidf("purge cutoff is required")
 	}
-	store, ok := e.store.(RevisionPurgeCounter)
-	if !ok {
-		return 0, ErrNotConfigured
-	}
+	store := e.store
 	return store.CountPurgeRevisions(ctx, before)
 }
 
@@ -684,8 +633,7 @@ func (e *Engine) ListFiltered(ctx context.Context, q ListQuery) ([]Note, error) 
 }
 
 // TitleEntries returns lightweight title-prefix matches for autocomplete and
-// other type-ahead surfaces. Stores with a TitleSearcher avoid reading full
-// bodies; other stores fall back to a bounded ordinary list.
+// other type-ahead surfaces. SearchTitles avoids reading full bodies.
 func (e *Engine) TitleEntries(ctx context.Context, prefix, project string, limit int) ([]TitleEntry, error) {
 	prefix = strings.TrimSpace(prefix)
 	if project != "" {
@@ -697,35 +645,14 @@ func (e *Engine) TitleEntries(ctx context.Context, prefix, project string, limit
 		}
 	}
 	limit = clampLimit(limit, 10, 25)
-	if ts, ok := e.store.(TitleSearcher); ok {
-		entries, err := ts.SearchTitles(ctx, prefix, project, limit)
-		if err != nil {
-			return nil, err
-		}
-		if entries == nil {
-			entries = []TitleEntry{}
-		}
-		return entries, nil
-	}
-	notes, err := e.store.List(ctx, project, MaxListLimit, 0)
+	entries, err := e.store.SearchTitles(ctx, prefix, project, limit)
 	if err != nil {
 		return nil, err
 	}
-	needle := strings.ToLower(prefix)
-	out := make([]TitleEntry, 0, limit)
-	for _, n := range notes {
-		if project != "" && n.Project != project {
-			continue
-		}
-		if needle != "" && !strings.Contains(strings.ToLower(n.Title), needle) {
-			continue
-		}
-		out = append(out, TitleEntry{ID: n.ID, Project: n.Project, Title: n.Title})
-		if len(out) >= limit {
-			break
-		}
+	if entries == nil {
+		entries = []TitleEntry{}
 	}
-	return out, nil
+	return entries, nil
 }
 
 // ListPage is the cursor-pagination counterpart to List. It fetches one
@@ -765,47 +692,27 @@ func onlyProjectFilter(f NoteFilter) bool {
 		len(f.Metadata) == 0
 }
 
-// ExportNotes is the consistent bulk-export path. Stores that implement
-// SnapshotExporter read every matching note from one REPEATABLE READ
-// snapshot, so concurrent edits cannot move rows between pages. Other stores
-// use the same keyset-paged ListPage path as the rest of the read API, which
-// preserves its filtering, scoping, and error behavior.
+// ExportNotes reads every matching note from one REPEATABLE READ snapshot,
+// ordered by id so concurrent edits cannot move rows between pages.
 func (e *Engine) ExportNotes(ctx context.Context, q ListQuery) ([]Note, error) {
 	if err := validateFilter(q.Filter); err != nil {
 		return nil, err
 	}
-	q.After = nil
-	q.Offset = 0
-	if se, ok := e.store.(SnapshotExporter); ok {
-		return se.ExportSnapshot(ctx, q)
-	}
-	// Keep the caller's limit: an export with limit=N must not read the
-	// entire vault first.
-	limit := q.Limit
-	if limit <= 0 {
-		q.Limit = MaxListLimit
-	} else {
-		q.Limit = min(limit, MaxListLimit)
-	}
 	var out []Note
-	for {
-		page, err := e.ListPage(ctx, q)
+	for batch, err := range e.store.ExportSnapshot(ctx, ExportRequest{
+		Filter: q.Filter, Limit: q.Limit,
+	}) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, page.Notes...)
-		if limit > 0 && len(out) >= limit {
-			return out[:limit], nil
-		}
-		if page.NextCursor == "" {
-			return out, nil
-		}
-		cursor, err := DecodeCursor(page.NextCursor)
-		if err != nil {
-			return nil, err
-		}
-		q.After = cursor
+		out = append(out, batch.Notes...)
 	}
+	return out, nil
+}
+
+// ExportSnapshot streams batches from one consistent store snapshot.
+func (e *Engine) ExportSnapshot(ctx context.Context, req ExportRequest) iter.Seq2[ExportBatch, error] {
+	return e.store.ExportSnapshot(ctx, req)
 }
 
 func (e *Engine) Count(ctx context.Context) (int, error) {
@@ -855,15 +762,7 @@ func (e *Engine) Health(ctx context.Context, probe bool) (Health, error) {
 
 // HealthLive is the DB-7 liveness path: one cheap query, no aggregates.
 func (e *Engine) HealthLive(ctx context.Context) (Health, error) {
-	if p, ok := e.store.(Pinger); ok {
-		if err := p.Ping(ctx); err != nil {
-			return Health{}, err
-		}
-		return Health{}, nil
-	}
-	// Stores without an explicit ping still need a bounded, non-aggregate
-	// probe. List(..., 1, 0) is the closest equivalent to SELECT 1.
-	if _, err := e.store.List(ctx, "", 1, 0); err != nil {
+	if err := e.store.Ping(ctx); err != nil {
 		return Health{}, err
 	}
 	return Health{}, nil
@@ -1151,60 +1050,13 @@ func (e *Engine) reembedAll(ctx context.Context) (int, error) {
 	if _, _, err := e.embeddingState(ctx); err != nil {
 		return 0, fmt.Errorf("resolve embedding state: %w", err)
 	}
-	var n int
-	var afterID string
-
-	if vu, ok := e.store.(VectorUpdater); ok {
-		return e.reembedAllVectors(ctx, vu)
-	}
-
-	// Use an outer transaction so all upserts share a single DB commit,
-	// avoiding per-note transaction overhead. Stores that don't support
-	// transactions (e.g. the in-memory test store) return nil, in which
-	// case we fall through to the unbatched path.
-	tx, err := e.store.BeginTx(ctx)
-	if err != nil {
-		return n, err
-	}
-
-	if tx != nil {
-		defer func() {
-			_ = tx.Rollback(ctx)
-		}()
-	}
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return n, err
-		}
-		batch, err := e.store.ListAfter(ctx, afterID, 100)
-		if err != nil {
-			return n, err
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, note := range batch {
-			if err := e.reembedOneTx(ctx, tx, note); err != nil {
-				return n, err
-			}
-			n++
-		}
-		afterID = batch[len(batch)-1].ID
-	}
-
-	if tx != nil {
-		if err := tx.Commit(ctx); err != nil {
-			return n, err
-		}
-	}
-	return n, nil
+	return e.reembedAllVectors(ctx)
 }
 
 // reembedAllVectors commits each vector on its own. Progress therefore
 // survives a timeout or provider failure, and no transaction stays open while
 // the embedding provider is working.
-func (e *Engine) reembedAllVectors(ctx context.Context, vu VectorUpdater) (int, error) {
+func (e *Engine) reembedAllVectors(ctx context.Context) (int, error) {
 	if _, _, err := e.embeddingState(ctx); err != nil {
 		return 0, fmt.Errorf("resolve embedding state: %w", err)
 	}
@@ -1222,7 +1074,7 @@ func (e *Engine) reembedAllVectors(ctx context.Context, vu VectorUpdater) (int, 
 			if err := ctx.Err(); err != nil {
 				return n, err
 			}
-			ok, err := e.reembedVector(ctx, vu, note)
+			ok, err := e.reembedVector(ctx, note)
 			if err != nil {
 				return n, err
 			}
@@ -1236,7 +1088,7 @@ func (e *Engine) reembedAllVectors(ctx context.Context, vu VectorUpdater) (int, 
 
 // reembedVector rebuilds one vector. It reports false when the note was
 // edited or deleted while the provider was working; an edit embeds itself.
-func (e *Engine) reembedVector(ctx context.Context, vu VectorUpdater, note Note) (bool, error) {
+func (e *Engine) reembedVector(ctx context.Context, note Note) (bool, error) {
 	v, err := e.embedder.Embed(ctx, embedText(note.Title, note.Body))
 	if err != nil {
 		return false, fmt.Errorf("reembed %q: %w", note.ID, err)
@@ -1246,7 +1098,7 @@ func (e *Engine) reembedVector(ctx context.Context, vu VectorUpdater, note Note)
 	note.EmbeddingGeneration = e.embedGen
 	note.ExpectedEmbeddingModel = e.embedModel
 	note.Links = parseLinks(note.Body, note.Project)
-	return vu.UpdateVector(ctx, note)
+	return e.store.UpdateVector(ctx, note)
 }
 
 func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
@@ -1261,15 +1113,13 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	// Semaphore to bound concurrency (capped to avoid resource exhaustion on
-	// large batches). Each goroutine acquires before starting, releases after
-	// completing the note.
-	sem := make(chan struct{}, 10)
+	// Bound the number of concurrent provider calls. errgroup stops
+	// scheduling new work after the first error and waits for in-flight
+	// work, so no goroutine outlives the call.
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(reembedConcurrency)
 	var mu sync.Mutex
-	var n int
-	var firstErr error
-	var wg sync.WaitGroup
-
+	n := 0
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return n, err
@@ -1281,75 +1131,26 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 		if note == nil {
 			continue
 		}
-		wg.Add(1)
-		go func(note Note) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			if err := ctx.Err(); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
-			}
-			updated := true
-			var err error
-			if vu, ok := e.store.(VectorUpdater); ok {
-				updated, err = e.reembedVector(ctx, vu, note)
-			} else {
-				err = e.reembedOne(ctx, note)
-			}
+		group.Go(func() error {
+			updated, err := e.reembedVector(groupCtx, *note)
 			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
+				return err
 			}
 			if updated {
 				mu.Lock()
 				n++
 				mu.Unlock()
 			}
-		}(*note)
+			return nil
+		})
 	}
-	wg.Wait()
-
-	if firstErr != nil {
-		return n, firstErr
+	if err := group.Wait(); err != nil {
+		return n, err
 	}
 	return n, nil
 }
 
-func (e *Engine) reembedOne(ctx context.Context, note Note) error {
-	return e.reembedOneTx(ctx, nil, note)
-}
-
-// reembedOneTx is the shared re-embedding logic. When tx is non-nil, the
-// upsert uses it (batching commits); when nil, Upsert creates its own.
-func (e *Engine) reembedOneTx(ctx context.Context, tx Tx, note Note) error {
-	v, err := e.embedder.Embed(ctx, embedText(note.Title, note.Body))
-	if err != nil {
-		return fmt.Errorf("reembed %q: %w", note.ID, err)
-	}
-	note.Vector = v
-	note.EmbeddingModel = e.embedModel
-	note.EmbeddingGeneration = e.embedGen
-	note.ExpectedEmbeddingModel = e.embedModel
-	note.Links = parseLinks(note.Body, note.Project)
-	note.ContentHash = hashBody(note.Body)
-	// Re-embedding changes only derived index state; it must not append a
-	// content revision.
-	note.SkipRevision = true
-	if tx != nil {
-		return e.store.UpsertTx(ctx, tx, note)
-	}
-	return e.store.Upsert(ctx, note)
-}
+const reembedConcurrency = 10
 
 // embeddingState resolves and caches the configured model identity and
 // its generation. The first call records a generation-1 entry; subsequent
@@ -1363,35 +1164,12 @@ func (e *Engine) embeddingState(ctx context.Context) (string, int64, error) {
 		return e.embedModel, e.embedGen, nil
 	}
 	model := strings.TrimSpace(e.embedder.Model())
-	if resolver, ok := e.store.(EmbeddingStateResolver); ok {
-		state, err := resolver.ResolveEmbeddingState(ctx, model)
-		if err != nil {
-			return "", 0, err
-		}
-		e.embedModel, e.embedGen, e.embedReady = state.Model, state.Generation, true
-		return e.embedModel, e.embedGen, nil
-	}
-	state, err := e.store.EmbeddingState(ctx)
+	state, err := e.store.ResolveEmbeddingState(ctx, model)
 	if err != nil {
 		return "", 0, err
 	}
-	gen := state.Generation
-	if gen <= 0 {
-		gen = 1
-	}
-	if state.Model != model {
-		if state.Model != "" {
-			gen = state.Generation + 1
-			if gen <= 0 {
-				gen = 1
-			}
-		}
-		if err := e.store.SetEmbeddingState(ctx, model, gen); err != nil {
-			return "", 0, err
-		}
-	}
-	e.embedModel, e.embedGen, e.embedReady = model, gen, true
-	return model, gen, nil
+	e.embedModel, e.embedGen, e.embedReady = state.Model, state.Generation, true
+	return e.embedModel, e.embedGen, nil
 }
 
 // EmbeddingStatus reports the configured model and the generation recorded

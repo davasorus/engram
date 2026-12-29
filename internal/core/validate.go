@@ -101,9 +101,12 @@ const (
 	MaxListLimit       = 500
 )
 
-// idRe allows slug-like IDs, optionally namespaced by a project segment
-// ("project/slug"). It rejects path-traversal segments and empty segments.
-var idRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+// idRe allows Unicode slug-like IDs, optionally namespaced by a project
+// segment ("project/slug"). It rejects path-traversal segments and empty
+// segments. Letters, numbers, and combining marks are accepted so a title in
+// any script derives a stable, readable ID; punctuation stays ASCII-only to
+// avoid ambiguous path/route characters.
+var idRe = regexp.MustCompile(`^[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}._-]*(/[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}._-]*)*$`)
 
 // ValidateID exposes the shared ID validation for packages that must reject
 // malformed identifiers before they reach storage (for example, portable
@@ -120,7 +123,7 @@ func validateID(id string) error {
 		return invalidf("id must not contain \"..\"")
 	}
 	if !idRe.MatchString(id) {
-		return invalidf("id must contain only letters, digits, '.', '_', '-', and '/' as a segment separator")
+		return invalidf("id must contain only Unicode letters, digits, marks, '.', '_', '-', and '/' as a segment separator")
 	}
 	return nil
 }

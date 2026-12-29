@@ -611,70 +611,52 @@ func (a *API) export(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	limit := 0
 	if values.Has("limit") {
-		limit, err := strconv.Atoi(values.Get("limit"))
-		if err != nil || limit < 0 {
+		n, err := strconv.Atoi(values.Get("limit"))
+		if err != nil || n < 0 {
 			writeErr(w, http.StatusBadRequest, "limit must be a non-negative integer")
 			return
 		}
+		limit = n
 	}
 
-	var records []portability.Record
+	// A single revision is a point lookup, not a streaming export.
+	if id := values.Get("id"); id != "" && values.Has("revision") {
+		if values.Has("project") || values.Has("tags") || values.Has("limit") {
+			writeErr(w, http.StatusBadRequest, "project, tags, and limit cannot be combined with id")
+			return
+		}
+		revision, err := strconv.ParseInt(values.Get("revision"), 10, 64)
+		if err != nil || revision <= 0 {
+			writeErr(w, http.StatusBadRequest, "revision must be a positive integer")
+			return
+		}
+		rev, err := a.eng.Revision(r.Context(), id, revision)
+		if err != nil {
+			writeEngErr(w, r, err)
+			return
+		}
+		if rev == nil {
+			writeErr(w, http.StatusNotFound, "revision not found")
+			return
+		}
+		writeExport(w, format, []portability.Record{portability.RevisionRecord(*rev)})
+		return
+	}
+
+	req := portability.ExportRequest{IncludeHistory: include == "history", Limit: limit}
+	single := false
 	if id := values.Get("id"); id != "" {
 		if values.Has("project") || values.Has("tags") || values.Has("limit") {
 			writeErr(w, http.StatusBadRequest, "project, tags, and limit cannot be combined with id")
 			return
 		}
-		if values.Has("revision") {
-			revision, err := strconv.ParseInt(values.Get("revision"), 10, 64)
-			if err != nil || revision <= 0 {
-				writeErr(w, http.StatusBadRequest, "revision must be a positive integer")
-				return
-			}
-			rev, err := a.eng.Revision(r.Context(), id, revision)
-			if err != nil {
-				writeEngErr(w, r, err)
-				return
-			}
-			if rev == nil {
-				writeErr(w, http.StatusNotFound, "revision not found")
-				return
-			}
-			records = append(records, portability.RevisionRecord(*rev))
-			writeExport(w, format, records)
-			return
-		}
-		if include == "history" {
-			recs, found, err := a.exportOneHistory(r, id)
-			if err != nil {
-				writeEngErr(w, r, err)
-				return
-			}
-			if !found {
-				writeErr(w, http.StatusNotFound, "note not found")
-				return
-			}
-			writeExport(w, format, recs)
-			return
-		}
-		n, err := a.eng.Read(r.Context(), id)
-		if err != nil {
-			writeEngErr(w, r, err)
-			return
-		}
-		if n == nil {
-			writeErr(w, http.StatusNotFound, "note not found")
-			return
-		}
-		records = append(records, portability.NoteRecord(*n))
+		req.IDs = []string{id}
+		single = true
 	} else {
 		if values.Has("revision") {
 			writeErr(w, http.StatusBadRequest, "revision requires id")
-			return
-		}
-		limit, err := parseNonNegativeQuery(values, "limit")
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		filter, err := core.FilterFromQuery(values)
@@ -682,37 +664,54 @@ func (a *API) export(w http.ResponseWriter, r *http.Request) {
 			writeEngErr(w, r, err)
 			return
 		}
-		notes, err := a.eng.ExportNotes(r.Context(), core.ListQuery{Filter: filter, Limit: limit})
+		req.Filter = filter
+	}
+
+	seq := portability.Export(r.Context(), a.eng, req)
+	if format == "markdown" {
+		records, err := portability.Collect(seq)
 		if err != nil {
 			writeEngErr(w, r, err)
 			return
 		}
-		for _, n := range notes {
-			if include == "history" {
-				recs, found, err := a.exportOneHistory(r, n.ID)
-				if err != nil {
-					writeEngErr(w, r, err)
-					return
-				}
-				if found {
-					records = append(records, recs...)
-				} else {
-					records = append(records, portability.NoteRecord(n))
-				}
-			} else {
-				records = append(records, portability.NoteRecord(n))
-			}
+		if single && len(records) == 0 {
+			writeErr(w, http.StatusNotFound, "note not found")
+			return
 		}
-		if include == "history" {
-			strecs, err := a.exportTombstoneHistory(r, filter.Project)
-			if err != nil {
+		writeExport(w, format, records)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Disposition", `attachment; filename="engram-export.jsonl"`)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	wrote := false
+	for rec, err := range seq {
+		if err != nil {
+			if !wrote {
 				writeEngErr(w, r, err)
-				return
 			}
-			records = append(records, strecs...)
+			// Once a record is written the status is committed; stop the
+			// stream rather than appending an error payload.
+			return
+		}
+		if !wrote {
+			w.WriteHeader(http.StatusOK)
+			wrote = true
+		}
+		if rec.Version == 0 {
+			rec.Version = portability.FormatVersion
+		}
+		if err := enc.Encode(rec); err != nil {
+			return
 		}
 	}
-	writeExport(w, format, records)
+	// Empty full exports are valid 200 responses. For an ID export, no
+	// records means the note (or its history) did not exist.
+	if !wrote && single {
+		writeErr(w, http.StatusNotFound, "note not found")
+	}
 }
 
 func writeExport(w http.ResponseWriter, format string, records []portability.Record) {
@@ -725,121 +724,6 @@ func writeExport(w http.ResponseWriter, format string, records []portability.Rec
 	w.WriteHeader(http.StatusOK)
 	_ = portability.WriteJSONL(w, records)
 }
-
-// exportOneHistory returns a note's full revision stream. A live note with
-// no recorded revisions is exported as a normal note record so pre-history
-// vaults remain portable. Deleted notes are found through their revision
-// stream and tombstone.
-func (a *API) exportOneHistory(r *http.Request, id string) ([]portability.Record, bool, error) {
-	var out []portability.Record
-	after := int64(0)
-	for {
-		revs, err := a.eng.ExportRevisions(r.Context(), id, after, core.MaxListLimit)
-		if err != nil {
-			if core.IsNotConfigured(err) {
-				n, readErr := a.eng.Read(r.Context(), id)
-				if readErr != nil {
-					return nil, false, readErr
-				}
-				if n == nil {
-					return nil, false, nil
-				}
-				return []portability.Record{portability.NoteRecord(*n)}, true, nil
-			}
-			return nil, false, err
-		}
-		if len(revs) == 0 {
-			break
-		}
-		for _, rev := range revs {
-			out = append(out, portability.RevisionRecord(rev))
-		}
-		after = revs[len(revs)-1].Revision
-		if len(revs) < core.MaxListLimit {
-			break
-		}
-	}
-	stone, err := a.eng.ExportTombstone(r.Context(), id)
-	if err != nil {
-		if core.IsNotConfigured(err) {
-			if len(out) == 0 {
-				n, readErr := a.eng.Read(r.Context(), id)
-				if readErr != nil {
-					return nil, false, readErr
-				}
-				if n == nil {
-					return nil, false, nil
-				}
-				out = append(out, portability.NoteRecord(*n))
-			}
-			return out, true, nil
-		}
-		return nil, false, err
-	}
-	if stone != nil {
-		out = append(out, portability.TombstoneRecord(*stone))
-	}
-	if len(out) == 0 {
-		n, err := a.eng.Read(r.Context(), id)
-		if err != nil {
-			return nil, false, err
-		}
-		if n == nil {
-			return nil, false, nil
-		}
-		out = append(out, portability.NoteRecord(*n))
-	}
-	return out, true, nil
-}
-
-// exportTombstoneHistory streams all deleted-note states, including the
-// revision streams that hold their recoverable content.
-func (a *API) exportTombstoneHistory(r *http.Request, project string) ([]portability.Record, error) {
-	var out []portability.Record
-	after := ""
-	for {
-		stones, err := a.eng.ExportTombstones(r.Context(), after, core.MaxListLimit)
-		if err != nil {
-			if core.IsNotConfigured(err) {
-				return nil, nil
-			}
-			return nil, err
-		}
-		if len(stones) == 0 {
-			break
-		}
-		for _, stone := range stones {
-			if project != "" && stone.Project != project {
-				continue
-			}
-			revs, err := a.eng.ExportRevisions(r.Context(), stone.NoteID, 0, core.MaxListLimit)
-			if err != nil {
-				return nil, err
-			}
-			// A very long history needs paging by the caller's store; the
-			// revision pager is also used for live notes above.
-			for _, rev := range revs {
-				out = append(out, portability.RevisionRecord(rev))
-			}
-			for len(revs) == core.MaxListLimit {
-				revs, err = a.eng.ExportRevisions(r.Context(), stone.NoteID, revs[len(revs)-1].Revision, core.MaxListLimit)
-				if err != nil {
-					return nil, err
-				}
-				for _, rev := range revs {
-					out = append(out, portability.RevisionRecord(rev))
-				}
-			}
-			out = append(out, portability.TombstoneRecord(stone))
-		}
-		after = stones[len(stones)-1].NoteID
-		if len(stones) < core.MaxListLimit {
-			break
-		}
-	}
-	return out, nil
-}
-
 func (a *API) importNotes(w http.ResponseWriter, r *http.Request) {
 	values := r.URL.Query()
 	policy, err := portability.ParsePolicy(values.Get("policy"))

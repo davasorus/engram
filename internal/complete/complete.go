@@ -6,14 +6,10 @@
 package complete
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/davasorus/engram/internal/httpx"
@@ -25,53 +21,20 @@ import (
 // secondary completion provider can stand in when the primary is
 // unreachable.
 type Client struct {
-	baseURLs []string
+	provider *httpx.Provider
 	model    string
 	apiKey   string
-	apiKeys  []string // positional per baseURLs entry; empty falls back to apiKey
-	http     *http.Client
-
-	mu       sync.Mutex
-	lastGood int
+	apiKeys  []string
 }
 
 // Option configures optional client behavior.
 type Option func(*Client)
 
-const (
-	// maxResponseBytes bounds successful provider responses.
-	maxResponseBytes = 4 << 20 // 4 MiB
-	// maxErrorBytes caps provider error text carried into logs/API errors.
-	maxErrorBytes = 512
-)
-
-// readBounded reads at most maxResponseBytes from a provider response.
-func readBounded(r io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxResponseBytes {
-		return nil, fmt.Errorf("provider response exceeds %d bytes", maxResponseBytes)
-	}
-	return raw, nil
-}
-
-// errorSnippet bounds untrusted provider error text before it reaches logs or
-// API error responses.
-func errorSnippet(raw []byte) string {
-	s := strings.TrimSpace(string(raw))
-	if len(s) > maxErrorBytes {
-		s = s[:maxErrorBytes] + "…"
-	}
-	return s
-}
-
 // WithAPIKey sets a Bearer token for providers that require authentication.
 // An empty token leaves requests unauthenticated.
 func WithAPIKey(apiKey string) Option {
 	return func(c *Client) {
-		c.apiKey = strings.TrimSpace(apiKey)
+		c.apiKey = apiKey
 	}
 }
 
@@ -86,23 +49,11 @@ func New(baseURL, model string, opts ...Option) *Client {
 // value. A nil/empty list is valid; Complete then always reports an error,
 // since a Client instance without any endpoint carries no capability.
 func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
-	cleaned := make([]string, 0, len(baseURLs))
-	for _, u := range baseURLs {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		cleaned = append(cleaned, httpx.NormalizeBaseURL(u))
-	}
-	c := &Client{
-		baseURLs: cleaned,
-		model:    model,
-		http:     httpx.NewProviderClient(120 * time.Second),
-	}
+	c := &Client{model: model}
 	for _, opt := range opts {
 		opt(c)
 	}
-	c.apiKeys = alignKeys(cleaned, baseURLs, c.apiKeys)
+	c.provider = httpx.NewProvider(baseURLs, 120*time.Second, c.apiKey, c.apiKeys)
 	return c
 }
 
@@ -116,38 +67,11 @@ func WithAPIKeys(apiKeys []string) Option {
 	}
 }
 
-// alignKeys maps raw positional keys to the cleaned endpoint list. Empty URL
-// entries are skipped and do not consume a key.
-func alignKeys(cleaned, rawURLs, keys []string) []string {
-	if len(keys) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(cleaned))
-	for i, raw := range rawURLs {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		key := ""
-		if i < len(keys) {
-			key = strings.TrimSpace(keys[i])
-		}
-		out = append(out, key)
-	}
-	return out
-}
-
-func (c *Client) keyFor(idx int) string {
-	if idx >= 0 && idx < len(c.apiKeys) && c.apiKeys[idx] != "" {
-		return c.apiKeys[idx]
-	}
-	return c.apiKey
-}
-
 func (c *Client) Model() string { return c.model }
 
 // Configured reports whether at least one endpoint is set up. Callers use
 // this to decide whether to offer completion-backed features at all.
-func (c *Client) Configured() bool { return c != nil && len(c.baseURLs) > 0 }
+func (c *Client) Configured() bool { return c != nil && c.provider.Len() > 0 }
 
 type chatMessage struct {
 	Role    string `json:"role"`
@@ -173,64 +97,25 @@ type chatResp struct {
 // recently succeeded, and falls back to the next one when a call fails. It
 // reports the last error only if every endpoint fails.
 func (c *Client) Complete(ctx context.Context, prompt string) (string, error) {
-	if len(c.baseURLs) == 0 {
-		return "", fmt.Errorf("completion: no base URL configured")
-	}
-
-	c.mu.Lock()
-	start := c.lastGood
-	c.mu.Unlock()
-
-	var errs []string
-	for i := 0; i < len(c.baseURLs); i++ {
-		idx := (start + i) % len(c.baseURLs)
-		v, err := c.completeOne(ctx, c.baseURLs[idx], c.keyFor(idx), prompt)
-		if err == nil {
-			c.mu.Lock()
-			c.lastGood = idx
-			c.mu.Unlock()
-			return v, nil
-		}
-		errs = append(errs, fmt.Sprintf("%s: %v", c.baseURLs[idx], err))
-	}
-	return "", fmt.Errorf("completion: all endpoints failed: %s", strings.Join(errs, "; "))
-}
-
-func (c *Client) completeOne(ctx context.Context, baseURL, apiKey, prompt string) (string, error) {
-	body, _ := json.Marshal(chatReq{
-		Model:    c.model,
-		Messages: []chatMessage{{Role: "user", Content: prompt}},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	var answer string
+	err := c.provider.Do(ctx, "/v1/chat/completions", "completion",
+		chatReq{Model: c.model, Messages: []chatMessage{{Role: "user", Content: prompt}}},
+		func(raw []byte) error {
+			var resp chatResp
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				return fmt.Errorf("decode completion: %w", err)
+			}
+			if resp.Error != nil {
+				return fmt.Errorf("completion error: %s", resp.Error.Message)
+			}
+			if len(resp.Choices) == 0 || strings.TrimSpace(resp.Choices[0].Message.Content) == "" {
+				return fmt.Errorf("completion: empty response")
+			}
+			answer = strings.TrimSpace(resp.Choices[0].Message.Content)
+			return nil
+		})
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("completion request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := readBounded(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("read completion response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("completion HTTP %d: %s", resp.StatusCode, errorSnippet(raw))
-	}
-	var cr chatResp
-	if err := json.Unmarshal(raw, &cr); err != nil {
-		return "", fmt.Errorf("decode completion: %w", err)
-	}
-	if cr.Error != nil {
-		return "", fmt.Errorf("completion error: %s", cr.Error.Message)
-	}
-	if len(cr.Choices) == 0 || strings.TrimSpace(cr.Choices[0].Message.Content) == "" {
-		return "", fmt.Errorf("completion: empty response")
-	}
-	return strings.TrimSpace(cr.Choices[0].Message.Content), nil
+	return answer, nil
 }
