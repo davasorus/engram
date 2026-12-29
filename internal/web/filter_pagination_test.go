@@ -21,6 +21,7 @@ import (
 // and search filters, and counts legacy (unfiltered) calls so tests can prove
 // the web layer uses the keyset/filtered paths.
 type filterStore struct {
+	fullStoreDefaults
 	notes []core.Note
 
 	legacyListCalls      int
@@ -46,9 +47,7 @@ func newFilterStore(n int) *filterStore {
 	return &filterStore{notes: notes}
 }
 
-func (s *filterStore) Upsert(context.Context, core.Note) error            { return nil }
-func (s *filterStore) UpsertTx(context.Context, core.Tx, core.Note) error { return nil }
-func (s *filterStore) BeginTx(context.Context) (core.Tx, error)           { return nil, nil }
+func (s *filterStore) Upsert(context.Context, core.Note) error { return nil }
 func (s *filterStore) Get(_ context.Context, id string) (*core.Note, error) {
 	for i := range s.notes {
 		if s.notes[i].ID == id {

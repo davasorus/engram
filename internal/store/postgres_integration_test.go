@@ -52,8 +52,15 @@ func mustUpsert(t *testing.T, ctx context.Context, st *store.Postgres, n core.No
 	}
 }
 
-// startPG launches a pgvector container and returns a connected store.
+// startPG launches a pgvector container and returns a connected store. Tests
+// that also need direct SQL access use startPGWithDSN.
 func startPG(t *testing.T) (*store.Postgres, func()) {
+	t.Helper()
+	st, _, done := startPGWithDSN(t)
+	return st, done
+}
+
+func startPGWithDSN(t *testing.T) (*store.Postgres, string, func()) {
 	t.Helper()
 	ctx := context.Background()
 	ctr, err := postgres.Run(ctx,
@@ -84,7 +91,7 @@ func startPG(t *testing.T) (*store.Postgres, func()) {
 		_ = ctr.Terminate(ctx)
 		_ = st.Close()
 	}
-	return st, cleanup
+	return st, dsn, cleanup
 }
 
 func TestPostgresSearchTitles(t *testing.T) {
@@ -646,42 +653,21 @@ func TestPostgresKeywordSearchProjectScoping(t *testing.T) {
 	}
 }
 
-func TestPostgresBeginTxAndUpsertTx(t *testing.T) {
+func TestPostgresUpsertPersistsAndReadsBack(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
 	ctx := context.Background()
 
-	// Begin a transaction
-	tx, err := st.BeginTx(ctx)
-	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
-	}
-	if tx == nil {
-		t.Fatal("expected non-nil transaction")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Upsert via the transaction. The caller owns the transaction lifecycle,
-	// so nothing is visible outside it until Commit.
 	n := core.Note{
-		ID: "tx-note", Title: "Tx Note", Body: "created via transaction",
+		ID: "tx-note", Title: "Tx Note", Body: "created via store",
 		Vector: []float32{1, 0, 0, 0},
 	}
-	if err := st.UpsertTx(ctx, tx, n); err != nil {
-		t.Fatalf("UpsertTx: %v", err)
-	}
-	if got, err := st.Get(ctx, "tx-note"); err != nil {
-		t.Fatalf("Get before commit: %v", err)
-	} else if got != nil {
-		t.Fatal("uncommitted note visible outside transaction")
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit: %v", err)
+	if err := st.Upsert(ctx, n); err != nil {
+		t.Fatalf("Upsert: %v", err)
 	}
 	got, err := st.Get(ctx, "tx-note")
 	if err != nil {
-		t.Fatalf("Get after commit: %v", err)
+		t.Fatalf("Get: %v", err)
 	}
 	if got == nil || got.Title != "Tx Note" {
 		t.Fatalf("expected 'Tx Note', got %+v", got)
@@ -759,66 +745,28 @@ func TestPostgresOpenWithPool(t *testing.T) {
 	_ = count // pool is working
 }
 
-// TestPostgresExecViaTx exercises pgTx.Exec directly through the core.Tx
-// interface.  pgTx wraps pgx.Tx and implements core.Tx.Exec which returns
-// only an error (unlike pgx.Tx.Exec which returns (*Result, error)). This
-// wrapper is the only path that exercises pgTx.Exec.
-func TestPostgresExecViaTx(t *testing.T) {
+// TestPostgresUpsertDeduplicatesLinks exercises the normal upsert path,
+// including link replacement and duplicate suppression.
+func TestPostgresUpsertDeduplicatesLinks(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
 	ctx := context.Background()
 
-	tx, err := st.BeginTx(ctx)
-	if err != nil {
-		t.Fatalf("BeginTx: %v", err)
-	}
-	if tx == nil {
-		t.Fatal("expected non-nil transaction")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Exercise core.Tx.Exec directly: insert a note via raw SQL through the
-	// pgTx.Exec wrapper (which returns only error, unlike pgx.Tx.Exec).
-	err = tx.Exec(ctx, `
-INSERT INTO notes (id,title,body,frontmatter,tags,content_hash,embedding,created,updated)
-VALUES ($1,$2,$3,'{}','[]','raw-sql',NULL,now(),now())
-ON CONFLICT DO NOTHING`, "raw-sql-note", "Raw Sql Note", "raw body")
-	if err != nil {
-		t.Fatalf("tx.Exec: %v", err)
-	}
-
-	// Also exercise UpsertTx which internally calls pgx.Tx.Exec (the wrapped
-	// path) to confirm the full transaction round-trip.
-	n2 := core.Note{
+	n := core.Note{
 		ID: "exec-inner-note", Title: "Exec Inner Note",
-		Body:   "exec called inside upsertTx",
-		Links:  []string{"raw-sql-note", "raw-sql-note"}, // duplicates to exercise dedup
+		Body:   "upsert deduplicates links",
+		Links:  []string{"raw-sql-note", "raw-sql-note"},
 		Vector: []float32{0, 1, 0, 0},
 	}
-	if err := st.UpsertTx(ctx, tx, n2); err != nil {
-		t.Fatalf("UpsertTx (inner Exec): %v", err)
+	if err := st.Upsert(ctx, n); err != nil {
+		t.Fatalf("Upsert: %v", err)
 	}
-
-	// Commit the caller-owned transaction before reading through the pool.
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-
-	// Verify both notes exist.
-	got2, err := st.Get(ctx, "raw-sql-note")
-	if err != nil || got2 == nil {
-		t.Fatalf("Get raw-sql-note: %v", err)
-	}
-	if got2.Title != "Raw Sql Note" {
-		t.Fatalf("expected 'Raw Sql Note', got %q", got2.Title)
-	}
-
-	got3, err := st.Get(ctx, "exec-inner-note")
-	if err != nil || got3 == nil {
+	got, err := st.Get(ctx, "exec-inner-note")
+	if err != nil || got == nil {
 		t.Fatalf("Get exec-inner-note: %v", err)
 	}
-	if got3.Title != "Exec Inner Note" {
-		t.Fatalf("expected 'Exec Inner Note', got %q", got3.Title)
+	if len(got.Links) != 1 || got.Links[0] != "raw-sql-note" {
+		t.Fatalf("links = %v, want one deduplicated link", got.Links)
 	}
 }
 
@@ -895,42 +843,6 @@ func TestPostgresStatsCoveredPaths(t *testing.T) {
 	}
 }
 
-func TestPostgresUpsertTxRollbackAndIsolation(t *testing.T) {
-	st, done := startPG(t)
-	defer done()
-	ctx := context.Background()
-
-	tx, err := st.BeginTx(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	n := core.Note{ID: "tx-rollback", Title: "Tx Rollback", Body: "body", Vector: []float32{1, 0, 0, 0}}
-	if err := st.UpsertTx(ctx, tx, n); err != nil {
-		t.Fatalf("UpsertTx: %v", err)
-	}
-	// The caller owns the transaction: UpsertTx must not make the row visible
-	// before commit.
-	if got, _ := st.Get(ctx, n.ID); got != nil {
-		t.Fatal("uncommitted row visible outside transaction")
-	}
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatalf("rollback: %v", err)
-	}
-	if got, _ := st.Get(ctx, n.ID); got != nil {
-		t.Fatal("rolled-back row still present")
-	}
-}
-
-func TestPostgresUpsertTxRejectsNilTransaction(t *testing.T) {
-	st, done := startPG(t)
-	defer done()
-	ctx := context.Background()
-	if err := st.UpsertTx(ctx, nil, core.Note{ID: "bad-tx", Title: "Bad"}); err == nil {
-		t.Fatal("expected nil transaction to be rejected")
-	}
-}
-
 func TestPostgresUpsertClearsEmbeddingWhenOmitted(t *testing.T) {
 	st, done := startPG(t)
 	defer done()
@@ -999,19 +911,25 @@ func TestPostgresBacklinksTitleHintAndNoDuplicates(t *testing.T) {
 }
 
 // integrationNoteTimes pins created/updated so structured time filters and
-// keyset cursors can be exercised independently of wall-clock timing.
-func integrationNoteTimes(t *testing.T, ctx context.Context, st *store.Postgres, id string, created, updated time.Time) {
+// keyset cursors can be exercised independently of wall-clock timing. The
+// store intentionally owns its write transactions, so tests update fixture
+// timestamps through a direct connection instead of a public store transaction.
+func integrationNoteTimes(t *testing.T, ctx context.Context, dsn, id string, created, updated time.Time) {
 	t.Helper()
-	tx, err := st.BeginTx(ctx)
+	integrationExec(t, ctx, dsn, `UPDATE notes SET created = $2, updated = $3 WHERE id = $1`, id, created, updated)
+}
+
+// integrationExec runs setup SQL through a direct test connection. The store
+// deliberately exposes no caller-owned transaction API.
+func integrationExec(t *testing.T, ctx context.Context, dsn, sql string, args ...any) {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		t.Fatalf("begin time-update tx: %v", err)
+		t.Fatalf("connect for setup SQL: %v", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := tx.Exec(ctx, `UPDATE notes SET created = $2, updated = $3 WHERE id = $1`, id, created, updated); err != nil {
-		t.Fatalf("set times for %s: %v", id, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit times for %s: %v", id, err)
+	defer func() { _ = conn.Close(ctx) }()
+	if _, err := conn.Exec(ctx, sql, args...); err != nil {
+		t.Fatalf("setup SQL: %v", err)
 	}
 }
 
@@ -1064,7 +982,7 @@ func integrationRequireIDSet(t *testing.T, got []string, want ...string) {
 // rejected note differs from the target in exactly one filter dimension. That
 // makes each part of the combined filter load-bearing for both list and search.
 func TestPostgresStructuredFiltersAndFilteredSearch(t *testing.T) {
-	st, done := startPG(t)
+	st, dsn, done := startPGWithDSN(t)
 	defer done()
 	ctx := context.Background()
 
@@ -1124,7 +1042,7 @@ func TestPostgresStructuredFiltersAndFilteredSearch(t *testing.T) {
 		// Upsert stamps Updated when the caller left it zero; otherwise it
 		// preserves the explicit timestamp. Pin both timestamps anyway so the
 		// fixture's intended filter placement is exact.
-		integrationNoteTimes(t, ctx, st, n.ID, n.Created, n.Updated)
+		integrationNoteTimes(t, ctx, dsn, n.ID, n.Created, n.Updated)
 	}
 
 	createdAfter := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -1199,7 +1117,7 @@ func TestPostgresStructuredFiltersAndFilteredSearch(t *testing.T) {
 // identical timestamps. Offset paging can skip or duplicate rows here; the
 // (updated DESC, id DESC) cursor must visit every note exactly once.
 func TestPostgresKeysetPaginationTiedTimestamps(t *testing.T) {
-	st, done := startPG(t)
+	st, dsn, done := startPGWithDSN(t)
 	defer done()
 	ctx := context.Background()
 
@@ -1224,7 +1142,7 @@ func TestPostgresKeysetPaginationTiedTimestamps(t *testing.T) {
 		if err := st.Upsert(ctx, n); err != nil {
 			t.Fatalf("upsert %s: %v", f.id, err)
 		}
-		integrationNoteTimes(t, ctx, st, f.id, f.updated, f.updated)
+		integrationNoteTimes(t, ctx, dsn, f.id, f.updated, f.updated)
 	}
 
 	want := []string{"ks-new", "ks-e", "ks-d", "ks-c", "ks-b", "ks-a", "ks-old"}

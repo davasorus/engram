@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"fmt"
+	"iter"
 	"testing"
 	"time"
 
@@ -25,9 +26,11 @@ func (s *capabilityStore) CheckVersion(_ context.Context, _ string, v core.NoteV
 	return s.checkErr
 }
 
-func (s *capabilityStore) ExportSnapshot(context.Context, core.ListQuery) ([]core.Note, error) {
+func (s *capabilityStore) ExportSnapshot(context.Context, core.ExportRequest) iter.Seq2[core.ExportBatch, error] {
 	s.snapshot = true
-	return []core.Note{{ID: "snapshot"}}, nil
+	return func(yield func(core.ExportBatch, error) bool) {
+		yield(core.ExportBatch{Notes: []core.Note{{ID: "snapshot"}}}, nil)
+	}
 }
 
 func (s *capabilityStore) Ping(context.Context) error {

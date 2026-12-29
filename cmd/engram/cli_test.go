@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/davasorus/engram/internal/core"
 	"github.com/davasorus/engram/internal/rest"
@@ -18,16 +21,14 @@ import (
 // memStore/fakeEmbedder mirror internal/rest's test doubles: a minimal
 // in-memory core.Store and core.Embedder, just enough to run a real
 // rest.API (and therefore a real CLI round-trip) without Postgres.
-type memStore struct{ notes map[string]core.Note }
+type memStore struct {
+	fullStoreDefaults
+	notes map[string]core.Note
+}
 
 func newMem() *memStore { return &memStore{notes: map[string]core.Note{}} }
 
 func (m *memStore) Upsert(_ context.Context, n core.Note) error { m.notes[n.ID] = n; return nil }
-func (m *memStore) UpsertTx(_ context.Context, _ core.Tx, n core.Note) error {
-	m.notes[n.ID] = n
-	return nil
-}
-func (m *memStore) BeginTx(_ context.Context) (core.Tx, error) { return nil, nil }
 func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
 	n, ok := m.notes[id]
 	if !ok {
@@ -114,6 +115,71 @@ func (m *memStore) Backlinks(_ context.Context, _ string, _ string) ([]core.Back
 	return nil, nil
 }
 func (m *memStore) Close() error { return nil }
+
+func (m *memStore) ExportSnapshot(_ context.Context, req core.ExportRequest) iter.Seq2[core.ExportBatch, error] {
+	return func(yield func(core.ExportBatch, error) bool) {
+		out := make([]core.Note, 0, len(m.notes))
+		for _, n := range m.notes {
+			if req.Filter.Project != "" && n.Project != req.Filter.Project {
+				continue
+			}
+			out = append(out, n)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		if req.Limit > 0 && len(out) > req.Limit {
+			out = out[:req.Limit]
+		}
+		yield(core.ExportBatch{Notes: out}, nil)
+	}
+}
+
+func (m *memStore) SearchTitles(_ context.Context, prefix, project string, limit int) ([]core.TitleEntry, error) {
+	needle := strings.ToLower(prefix)
+	out := make([]core.TitleEntry, 0, limit)
+	for _, n := range m.notes {
+		if project != "" && n.Project != project {
+			continue
+		}
+		if needle != "" && !strings.HasPrefix(strings.ToLower(n.Title), needle) {
+			continue
+		}
+		out = append(out, core.TitleEntry{ID: n.ID, Project: n.Project, Title: n.Title})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Title != out[j].Title {
+			return out[i].Title < out[j].Title
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *memStore) ResolveEmbeddingState(_ context.Context, model string) (core.EmbeddingState, error) {
+	return core.EmbeddingState{Model: model, Generation: 1}, nil
+}
+
+func (m *memStore) UpdateVector(_ context.Context, n core.Note) (bool, error) {
+	current, ok := m.notes[n.ID]
+	if !ok || current.Title != n.Title || current.Body != n.Body {
+		return false, nil
+	}
+	m.notes[n.ID] = n
+	return true, nil
+}
+
+func (m *memStore) CheckVersion(_ context.Context, id string, v core.NoteVersion) error {
+	n, ok := m.notes[id]
+	if !ok || n.ContentHash != v.ContentHash {
+		return core.ErrConflict
+	}
+	if !v.Updated.IsZero() && !n.Updated.UTC().Truncate(time.Microsecond).Equal(v.Updated.UTC().Truncate(time.Microsecond)) {
+		return core.ErrConflict
+	}
+	return nil
+}
 
 type fakeEmbedder struct{}
 

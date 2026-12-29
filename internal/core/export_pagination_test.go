@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"fmt"
+	"iter"
 	"testing"
 	"time"
 
@@ -43,6 +44,8 @@ func TestExportNotesStopsOnStoreError(t *testing.T) {
 
 type exportFailStore struct{ memStore }
 
-func (s *exportFailStore) ListFiltered(context.Context, core.ListQuery) ([]core.Note, error) {
-	return nil, fmt.Errorf("list failed")
+func (s *exportFailStore) ExportSnapshot(context.Context, core.ExportRequest) iter.Seq2[core.ExportBatch, error] {
+	return func(yield func(core.ExportBatch, error) bool) {
+		yield(core.ExportBatch{}, fmt.Errorf("export failed"))
+	}
 }

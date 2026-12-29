@@ -99,17 +99,13 @@ func (fakeEmbedder) Embed(context.Context, string) ([]float32, error) {
 }
 
 type memStore struct {
+	fullStoreDefaults
 	notes map[string]core.Note
 }
 
 func newMem() *memStore { return &memStore{notes: map[string]core.Note{}} }
 
 func (m *memStore) Upsert(_ context.Context, n core.Note) error { m.notes[n.ID] = n; return nil }
-func (m *memStore) UpsertTx(_ context.Context, _ core.Tx, n core.Note) error {
-	m.notes[n.ID] = n
-	return nil
-}
-func (m *memStore) BeginTx(context.Context) (core.Tx, error) { return nil, nil }
 func (m *memStore) Get(_ context.Context, id string) (*core.Note, error) {
 	n, ok := m.notes[id]
 	if !ok {
@@ -506,9 +502,9 @@ func TestImporterRejectsMixedNoteAndHistoryRecords(t *testing.T) {
 	}
 }
 
-func TestImporterFallbackRejectsDeletedHistory(t *testing.T) {
-	// memStore has no history support. A deleted stream must not be replayed
-	// as live content there.
+func TestImporterStoreWithoutHistorySupportFails(t *testing.T) {
+	// A store without revision history reports its own error; the importer
+	// must not replay a deleted stream as live content.
 	eng := core.NewEngine(newMem(), fakeEmbedder{})
 	deleted := time.Now().UTC()
 	res, err := NewImporter(eng).Import(context.Background(), []Record{
@@ -524,11 +520,11 @@ func TestImporterFallbackRejectsDeletedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if res.Failed != 1 || !strings.Contains(res.Errors[0].Err, "history-capable store") {
+	if res.Failed != 1 || !strings.Contains(res.Errors[0].Err, "not configured") {
 		t.Fatalf("result = %+v, want history capability error", res)
 	}
 	if n, _ := eng.Read(context.Background(), "gone"); n != nil {
-		t.Fatalf("fallback resurrected deleted note: %+v", n)
+		t.Fatalf("failed import resurrected deleted note: %+v", n)
 	}
 }
 
@@ -609,8 +605,8 @@ func (s *replaceErrorStore) ReplaceHistory(context.Context, string, []core.Revis
 
 type reindexErrorStore struct{ *historyMem }
 
-func (s *reindexErrorStore) Upsert(context.Context, core.Note) error {
-	return fmt.Errorf("reindex upsert failed")
+func (s *reindexErrorStore) UpdateVector(context.Context, core.Note) (bool, error) {
+	return false, fmt.Errorf("reindex upsert failed")
 }
 
 func TestRecordConstructors(t *testing.T) {
@@ -987,7 +983,7 @@ func TestImportHistoryBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("fallback replay", func(t *testing.T) {
+	t.Run("replace history without fallback replay", func(t *testing.T) {
 		eng := core.NewEngine(newMem(), fakeEmbedder{})
 		second := ts.Add(time.Hour)
 		res, err := NewImporter(eng).Import(ctx, []Record{
@@ -997,12 +993,12 @@ func TestImportHistoryBranches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("import: %v", err)
 		}
-		if res.Imported != 2 || res.Failed != 0 {
+		if res.Imported != 0 || res.Failed != 1 || !strings.Contains(res.Errors[0].Err, "not configured") {
 			t.Fatalf("result = %+v", res)
 		}
 		n, _ := eng.Read(ctx, "legacy")
-		if n == nil || n.Body != "two" {
-			t.Fatalf("fallback note = %+v", n)
+		if n != nil {
+			t.Fatalf("history import should not fall back to live writes: %+v", n)
 		}
 	})
 

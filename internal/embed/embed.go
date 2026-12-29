@@ -4,14 +4,9 @@
 package embed
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/davasorus/engram/internal/httpx"
@@ -23,55 +18,21 @@ import (
 // stand in when the primary is unreachable (for example, LM Studio
 // restarting). All configured endpoints must serve the same model.
 type Client struct {
-	baseURLs   []string
+	provider   *httpx.Provider
 	model      string
 	apiKey     string
-	apiKeys    []string // positional per baseURLs entry; empty falls back to apiKey
+	apiKeys    []string
 	dimensions int
-	http       *http.Client
-
-	mu       sync.Mutex
-	lastGood int // index into baseURLs most recently used with success
 }
 
 // Option configures optional client behavior.
 type Option func(*Client)
 
-const (
-	// maxResponseBytes bounds successful provider responses; an unbounded
-	// ReadAll on a compromised/misconfigured endpoint can OOM the service.
-	maxResponseBytes = 4 << 20 // 4 MiB
-	// maxErrorBytes caps provider error text carried into logs/API errors.
-	maxErrorBytes = 512
-)
-
-// readBounded reads at most maxResponseBytes from a provider response.
-func readBounded(r io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxResponseBytes {
-		return nil, fmt.Errorf("provider response exceeds %d bytes", maxResponseBytes)
-	}
-	return raw, nil
-}
-
-// errorSnippet bounds untrusted provider error text before it reaches logs or
-// API error responses (it may contain echoed credentials or huge payloads).
-func errorSnippet(raw []byte) string {
-	s := strings.TrimSpace(string(raw))
-	if len(s) > maxErrorBytes {
-		s = s[:maxErrorBytes] + "…"
-	}
-	return s
-}
-
 // WithAPIKey sets a Bearer token for providers that require authentication.
 // An empty token leaves requests unauthenticated.
 func WithAPIKey(apiKey string) Option {
 	return func(c *Client) {
-		c.apiKey = strings.TrimSpace(apiKey)
+		c.apiKey = apiKey
 	}
 }
 
@@ -86,6 +47,22 @@ func WithDimensions(dimensions int) Option {
 	}
 }
 
+// WithAPIKeys sets positional Bearer tokens for multiple endpoints. Keys are
+// aligned to the non-empty URLs passed to NewWithFallback; an empty key means
+// "use the shared WithAPIKey value". If fewer keys than URLs are supplied,
+// the remaining endpoints use the shared key.
+func WithAPIKeys(apiKeys []string) Option {
+	return func(c *Client) {
+		c.apiKeys = append([]string(nil), apiKeys...)
+	}
+}
+
+// apiKey and apiKeys are retained on Client so options can be applied before
+// the shared provider is built.
+func (c *Client) providerConfig(baseURLs []string) {
+	c.provider = httpx.NewProvider(baseURLs, 60*time.Second, c.apiKey, c.apiKeys)
+}
+
 // New builds an embeddings client for a single endpoint. baseURL is e.g.
 // "http://172.22.208.1:1235" (LM Studio); the /v1/embeddings path is appended.
 func New(baseURL, model string, opts ...Option) *Client {
@@ -98,61 +75,12 @@ func New(baseURL, model string, opts ...Option) *Client {
 // Empty entries are ignored, so callers can pass a raw split of a
 // comma-separated config value.
 func NewWithFallback(baseURLs []string, model string, opts ...Option) *Client {
-	cleaned := make([]string, 0, len(baseURLs))
-	for _, u := range baseURLs {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		cleaned = append(cleaned, httpx.NormalizeBaseURL(u))
-	}
-	c := &Client{
-		baseURLs: cleaned,
-		model:    model,
-		http:     httpx.NewProviderClient(60 * time.Second),
-	}
+	c := &Client{model: model}
 	for _, opt := range opts {
 		opt(c)
 	}
-	c.apiKeys = alignKeys(cleaned, baseURLs, c.apiKeys)
+	c.providerConfig(baseURLs)
 	return c
-}
-
-// WithAPIKeys sets positional Bearer tokens for multiple endpoints. Keys are
-// aligned to the non-empty URLs passed to NewWithFallback; an empty key means
-// "use the shared WithAPIKey value". If fewer keys than URLs are supplied,
-// the remaining endpoints use the shared key.
-func WithAPIKeys(apiKeys []string) Option {
-	return func(c *Client) {
-		c.apiKeys = append([]string(nil), apiKeys...)
-	}
-}
-
-// alignKeys maps raw positional keys to the cleaned endpoint list. Empty URL
-// entries are skipped and do not consume a key.
-func alignKeys(cleaned, rawURLs, keys []string) []string {
-	if len(keys) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(cleaned))
-	for i, raw := range rawURLs {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		key := ""
-		if i < len(keys) {
-			key = strings.TrimSpace(keys[i])
-		}
-		out = append(out, key)
-	}
-	return out
-}
-
-func (c *Client) keyFor(idx int) string {
-	if idx >= 0 && idx < len(c.apiKeys) && c.apiKeys[idx] != "" {
-		return c.apiKeys[idx]
-	}
-	return c.apiKey
 }
 
 func (c *Client) Model() string { return c.model }
@@ -179,61 +107,25 @@ type embedResp struct {
 // primary provider does not block writes or search as long as a fallback
 // answers.
 func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
-	if len(c.baseURLs) == 0 {
-		return nil, fmt.Errorf("embeddings: no base URL configured")
-	}
-
-	c.mu.Lock()
-	start := c.lastGood
-	c.mu.Unlock()
-
-	var errs []string
-	for i := 0; i < len(c.baseURLs); i++ {
-		idx := (start + i) % len(c.baseURLs)
-		v, err := c.embedOne(ctx, c.baseURLs[idx], c.keyFor(idx), text)
-		if err == nil {
-			c.mu.Lock()
-			c.lastGood = idx
-			c.mu.Unlock()
-			return v, nil
-		}
-		errs = append(errs, fmt.Sprintf("%s: %v", c.baseURLs[idx], err))
-	}
-	return nil, fmt.Errorf("embeddings: all endpoints failed: %s", strings.Join(errs, "; "))
-}
-
-func (c *Client) embedOne(ctx context.Context, baseURL, apiKey, text string) ([]float32, error) {
-	body, _ := json.Marshal(embedReq{Model: c.model, Input: text, Dimensions: c.dimensions})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/embeddings", bytes.NewReader(body))
+	var vector []float32
+	err := c.provider.Do(ctx, "/v1/embeddings", "embeddings",
+		embedReq{Model: c.model, Input: text, Dimensions: c.dimensions},
+		func(raw []byte) error {
+			var resp embedResp
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				return fmt.Errorf("decode embeddings: %w", err)
+			}
+			if resp.Error != nil {
+				return fmt.Errorf("embeddings error: %s", resp.Error.Message)
+			}
+			if len(resp.Data) == 0 || len(resp.Data[0].Embedding) == 0 {
+				return fmt.Errorf("embeddings: empty response")
+			}
+			vector = resp.Data[0].Embedding
+			return nil
+		})
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("embeddings request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := readBounded(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read embeddings response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("embeddings HTTP %d: %s", resp.StatusCode, errorSnippet(raw))
-	}
-	var er embedResp
-	if err := json.Unmarshal(raw, &er); err != nil {
-		return nil, fmt.Errorf("decode embeddings: %w", err)
-	}
-	if er.Error != nil {
-		return nil, fmt.Errorf("embeddings error: %s", er.Error.Message)
-	}
-	if len(er.Data) == 0 || len(er.Data[0].Embedding) == 0 {
-		return nil, fmt.Errorf("embeddings: empty response")
-	}
-	return er.Data[0].Embedding, nil
+	return vector, nil
 }

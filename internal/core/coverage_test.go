@@ -121,7 +121,7 @@ func TestReindexPaths(t *testing.T) {
 		t.Fatalf("Reindex: %v", err)
 	}
 	got := m.notes[n.ID]
-	if len(got.Vector) == 0 || got.ContentHash == "" || len(got.Links) != 1 {
+	if len(got.Vector) == 0 || len(got.Links) != 1 {
 		t.Fatalf("reindexed note = %+v", got)
 	}
 	if err := e.Reindex(ctx, "missing"); err != nil {

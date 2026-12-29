@@ -7,6 +7,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/davasorus/engram/internal/httpx"
+)
+
+// maxResponseBytes and maxErrorBytes mirror the httpx bounds so the package
+// tests continue to pin the same wire limits.
+const (
+	maxResponseBytes = httpx.MaxResponseBytes
+	maxErrorBytes    = httpx.MaxErrorBytes
 )
 
 func TestComplete_RequestShapeAndResponse(t *testing.T) {

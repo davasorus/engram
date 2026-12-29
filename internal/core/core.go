@@ -1,13 +1,13 @@
 // Package core holds engram's domain model and the interfaces the rest of the
-// system depends on. Storage (SQLite today, maybe Postgres later) and
-// embeddings (LM Studio today, anything OpenAI-compatible) are both behind
-// interfaces so the engine, MCP, REST, and web layers never depend on a
-// concrete backend.
+// system depends on. Storage (Postgres + pgvector) and embeddings (an
+// OpenAI-compatible provider) are behind interfaces so the engine, MCP, REST,
+// and web layers never depend on a concrete backend.
 package core
 
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strconv"
 	"strings"
 	"time"
@@ -169,6 +169,28 @@ type NotePage struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 
+// ExportRequest describes one consistent export. Limit caps live-note
+// iteration only; history and tombstone records for the selected notes are
+// complete. IDs is an optional exact-note selection used by single-note
+// exports. IncludeHistory requests revision and tombstone rows from the
+// same snapshot.
+type ExportRequest struct {
+	Filter         NoteFilter
+	IDs            []string
+	Limit          int
+	IncludeHistory bool
+}
+
+// ExportBatch is one chunk of a consistent export. Revisions belong to the
+// Notes and Tombstones in the same batch (or, for tombstone-only batches,
+// to the Tombstones). A store must not split one note's revision stream
+// across batches.
+type ExportBatch struct {
+	Notes      []Note
+	Revisions  []Revision
+	Tombstones []Tombstone
+}
+
 // EmbeddingState identifies the vector generation currently used for new
 // writes and semantic retrieval. Generation changes when the configured
 // embedding model changes, including same-dimension swaps.
@@ -192,12 +214,6 @@ type TitleEntry struct {
 	Title   string `json:"title"`
 }
 
-// TitleSearcher is implemented by stores that can return title-prefix
-// matches without reading full note bodies or vectors.
-type TitleSearcher interface {
-	SearchTitles(ctx context.Context, prefix, project string, limit int) ([]TitleEntry, error)
-}
-
 // Backlink is a note that links TO the note being inspected.
 type Backlink struct {
 	ID    string `json:"id"`
@@ -216,12 +232,6 @@ type Stats struct {
 	UpdatedLast7Days   int            `json:"updated_last_7_days"`
 }
 
-// Pinger is an optional cheap liveness capability. Stores that cannot ping
-// still support the ordinary API; health falls back to a real query.
-type Pinger interface {
-	Ping(ctx context.Context) error
-}
-
 // Health summarizes store reachability and vector backlog. The optional
 // probe reports whether embeddings are currently available.
 type Health struct {
@@ -230,25 +240,17 @@ type Health struct {
 	Embedder      string `json:"embedder,omitempty"` // "ok", "down", or omitted without probe
 }
 
-// Store is the persistence contract. The SQLite implementation lives in
-// internal/store; a Postgres one could be added without changing callers.
+// Store is the complete persistence contract. The Postgres implementation
+// lives in internal/store; the in-memory implementation used by tests lives
+// in internal/storetest. All capabilities are part of one interface so
+// callers never discover them through type assertions.
 //
-// Implementations must be safe for concurrent reads. engram is single-writer
-// by design (the service owns its state), so writes need not be internally
-// serialized beyond what the backend already guarantees.
+// Implementations must be safe for concurrent reads and writes.
 type Store interface {
 	// Upsert creates or replaces a note (by ID). The caller supplies a fully
 	// populated Note including Vector, Links, ContentHash. An empty Vector
 	// must be persisted as NULL, not treated as "leave the old vector alone".
 	Upsert(ctx context.Context, n Note) error
-
-	// UpsertTx is like Upsert but uses an existing transaction so callers
-	// can batch multiple upserts (e.g. reembedAll) into a single DB commit.
-	UpsertTx(ctx context.Context, tx Tx, n Note) error
-
-	// BeginTx starts a new transaction that can be passed to UpsertTx.
-	// Returns nil for stores that do not support transactions (e.g. memStore).
-	BeginTx(ctx context.Context) (Tx, error)
 
 	// Get returns a note by ID, or (nil, nil) if not found.
 	Get(ctx context.Context, id string) (*Note, error)
@@ -266,10 +268,10 @@ type Store interface {
 	// used. Implementations should honor Limit for both modes.
 	ListFiltered(ctx context.Context, q ListQuery) ([]Note, error)
 
-	// ListAfter returns up to `limit` notes whose ID is lexicographically
-	// greater than `afterID`, ordered by ID asc. It is used for cursor-based
-	// pagination in bulk operations (e.g. reembedAll) so that concurrent
-	// writes cannot cause records to be skipped or double-processed.
+	// ListAfter returns up to limit notes whose ID is lexicographically
+	// greater than afterID, ordered by ID asc. It is used for cursor-based
+	// pagination in bulk operations so that concurrent writes cannot cause
+	// records to be skipped or double-processed.
 	ListAfter(ctx context.Context, afterID string, limit int) ([]Note, error)
 
 	// Count returns the total number of notes.
@@ -277,23 +279,19 @@ type Store interface {
 
 	// MissingVectorIDs returns the IDs of notes with no embedding yet (e.g.
 	// written while the embedder was down), plus notes whose vector belongs
-	// to an older embedding-model generation. Reembed's default, cheap mode
-	// backfills these instead of re-embedding every note.
+	// to an older embedding-model generation.
 	MissingVectorIDs(ctx context.Context) ([]string, error)
 
 	// SearchSemantic runs vector KNN in the database and returns ranked hits.
-	// The backend does the ranking (e.g. pgvector HNSW), so this scales
-	// without pulling all vectors into the app. If project is non-empty,
-	// results are restricted to that project. Vectors from older embedding
-	// generations are excluded once model state has been initialized.
+	// Vectors from older embedding generations are excluded once model state
+	// has been initialized.
 	SearchSemantic(ctx context.Context, project string, query []float32, limit int) ([]SearchHit, error)
 
 	// SearchSemanticFiltered is SearchSemantic with composable structured
 	// filters (tags, time ranges, metadata containment, project).
 	SearchSemanticFiltered(ctx context.Context, f NoteFilter, query []float32, limit int) ([]SearchHit, error)
 
-	// KeywordSearch does a full-text/substring match over title+body. If
-	// project is non-empty, results are restricted to that project.
+	// KeywordSearch does a full-text/substring match over title+body.
 	KeywordSearch(ctx context.Context, project, q string, limit int) ([]Note, error)
 
 	// KeywordSearchFiltered is KeywordSearch with composable structured
@@ -301,17 +299,13 @@ type Store interface {
 	KeywordSearchFiltered(ctx context.Context, f NoteFilter, q string, limit int) ([]Note, error)
 
 	// Backlinks returns notes whose Links contain the given id/title.
-	// When title is non-empty, it is used as an additional search hint for
-	// disambiguation (e.g. when multiple notes share the same slug).
 	Backlinks(ctx context.Context, idOrTitle, title string) ([]Backlink, error)
 
-	// Stats returns summary counts over the whole store: notes, projects,
-	// links, notes missing a vector, and recent-activity volume.
+	// Stats returns summary counts over the whole store.
 	Stats(ctx context.Context) (Stats, error)
 
 	// EmbeddingState returns the model identity and generation currently
-	// associated with stored vectors. Missing state is reported as zero
-	// values rather than an error.
+	// associated with stored vectors. Missing state is zero values.
 	EmbeddingState(ctx context.Context) (EmbeddingState, error)
 
 	// SetEmbeddingState records the model identity and generation that
@@ -320,98 +314,61 @@ type Store interface {
 
 	// Close releases resources.
 	Close() error
-}
 
-// RevisionStore is the optional history/tombstone capability. Stores that do
-// not retain revision history (for example, small test doubles) omit it; the
-// engine reports history as unavailable rather than failing ordinary writes.
-type RevisionStore interface {
+	// SearchTitles returns lightweight title-prefix matches.
+	SearchTitles(ctx context.Context, prefix, project string, limit int) ([]TitleEntry, error)
+
+	// Ping is a cheap liveness probe.
+	Ping(ctx context.Context) error
+
 	// ListRevisions returns a note's content history, newest revision first.
-	// limit is bounded by the implementation.
 	ListRevisions(ctx context.Context, noteID string, limit int) ([]Revision, error)
-
 	// GetRevision returns one revision. A revision number <= 0 selects the
 	// latest revision, including for a deleted note.
 	GetRevision(ctx context.Context, noteID string, revision int64) (*Revision, error)
-
-	// ListTombstones returns deleted notes ordered by most recent deletion.
-	ListTombstones(ctx context.Context, limit int) ([]Tombstone, error)
-
-	// PurgeRevisions deletes history older than before while preserving the
-	// latest revision of every note and revisions referenced by tombstones.
-	// It returns the number of revision rows removed.
-	PurgeRevisions(ctx context.Context, before time.Time) (int, error)
-}
-
-// RevisionPager is an optional extension for paging a long per-note history
-// backwards. It is separate from RevisionStore so existing stores remain
-// compatible.
-type RevisionPager interface {
+	// ListRevisionsBefore returns revisions strictly below before, newest
+	// first; before <= 0 starts at the latest revision.
 	ListRevisionsBefore(ctx context.Context, noteID string, before int64, limit int) ([]Revision, error)
 	// ListRevisionsAfter returns revisions in ascending order, strictly
 	// greater than afterRevision. afterRevision <= 0 starts at the first.
 	ListRevisionsAfter(ctx context.Context, noteID string, afterRevision int64, limit int) ([]Revision, error)
-}
-
-// RevisionPurgeCounter is an optional extension used by purge dry-runs.
-// Implementations must apply the same retention rules as PurgeRevisions.
-type RevisionPurgeCounter interface {
-	// CountPurgeRevisions returns how many rows PurgeRevisions would remove
-	// for the same cutoff, without mutating history.
-	CountPurgeRevisions(ctx context.Context, before time.Time) (int, error)
-}
-
-// TombstonePager is an optional extension for reading deleted-note state
-// beyond the bounded "most recent tombstones" list.
-type TombstonePager interface {
+	// ListTombstones returns deleted notes ordered by most recent deletion.
+	ListTombstones(ctx context.Context, limit int) ([]Tombstone, error)
 	// ListTombstonesAfter returns tombstones ordered by note ID, strictly
 	// greater than afterNoteID.
 	ListTombstonesAfter(ctx context.Context, afterNoteID string, limit int) ([]Tombstone, error)
 	// GetTombstone returns the current tombstone for one note, if any.
 	GetTombstone(ctx context.Context, noteID string) (*Tombstone, error)
-}
-
-// HistoryImporter is an optional extension for exact portability imports.
-// Ordinary writes append history; this operation atomically replaces one
-// note's complete revision stream and tombstone state.
-type HistoryImporter interface {
+	// PurgeRevisions deletes history older than before while preserving the
+	// latest revision of every note and revisions referenced by tombstones.
+	PurgeRevisions(ctx context.Context, before time.Time) (int, error)
+	// CountPurgeRevisions returns how many rows PurgeRevisions would remove
+	// for the same cutoff, without mutating history.
+	CountPurgeRevisions(ctx context.Context, before time.Time) (int, error)
+	// ReplaceHistory atomically replaces one note's complete revision stream
+	// and tombstone state. It is the exact portability import operation.
 	ReplaceHistory(ctx context.Context, noteID string, revisions []Revision, tombstone *Tombstone) error
-}
 
-// EmbeddingStateResolver atomically records the configured model and returns
-// the generation that writes must use. Implementations should serialize this
-// with other resolvers so two processes cannot both advance the generation.
-type EmbeddingStateResolver interface {
+	// ResolveEmbeddingState atomically records the configured model and
+	// returns the generation writes must use.
 	ResolveEmbeddingState(ctx context.Context, model string) (EmbeddingState, error)
-}
 
-// only derived index columns, and only if the note still holds the content the
-// vector was computed from. It reports false when the note was edited or
-// deleted in the meantime, so slow embedding calls can never overwrite a
-// concurrent edit or bring back a deleted note.
-type VectorUpdater interface {
+	// UpdateVector updates derived vector state only when the note content
+	// still matches; it never recreates a deleted note.
 	UpdateVector(ctx context.Context, n Note) (bool, error)
-}
 
-// SnapshotExporter is an optional capability for a consistent point-in-time
-// export. Implementations must hold one transaction/snapshot for all pages so
-// concurrent edits cannot move a note out of the result set.
-type SnapshotExporter interface {
-	ExportSnapshot(ctx context.Context, q ListQuery) ([]Note, error)
-}
+	// ExportSnapshot reads a consistent point-in-time export. The returned
+	// sequence keeps one read-only transaction open for the whole iteration.
+	ExportSnapshot(ctx context.Context, req ExportRequest) iter.Seq2[ExportBatch, error]
 
-// VersionChecker verifies a caller-supplied note version while holding the
-// same lock used for writes. Stores that support conditional writes should
-// implement it so a no-op response cannot hide a concurrent content change.
-type VersionChecker interface {
+	// CheckVersion verifies a note version under the write lock.
 	CheckVersion(ctx context.Context, id string, version NoteVersion) error
 }
 
-// pgx transactions and the in-memory test store (which returns nil).
-type Tx interface {
-	Exec(ctx context.Context, sql string, args ...any) error
-	Commit(ctx context.Context) error
-	Rollback(ctx context.Context) error
+// SnapshotExporter provides a consistent point-in-time export. The
+// returned sequence holds one transaction/snapshot for all pages.
+type SnapshotExporter interface {
+	ExportSnapshot(ctx context.Context, req ExportRequest) iter.Seq2[ExportBatch, error]
 }
 
 // Embedder turns text into a vector. The default implementation calls an
