@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/davasorus/engram/internal/cliclient"
 )
 
 // runOnTerminal runs a subcommand as if a person were at a terminal, typing
@@ -79,6 +81,24 @@ func TestCLI_SearchTable(t *testing.T) {
 	out, errOut, code := runOnTerminal(t, "", "search", "-server", srv.URL, "query")
 	if code != 0 || !strings.Contains(out, "SCORE") || !strings.Contains(out, "0.500") {
 		t.Fatalf("search: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestCLI_WriteBodyFileStdin(t *testing.T) {
+	server, _ := newTestServer(t)
+	var out, errOut bytes.Buffer
+	w := cliWriters{out: &out, errOut: &errOut, in: strings.NewReader("body from stdin")}
+	code := cliCommands["write"](context.Background(), w,
+		[]string{"-server", server, "-title", "From stdin", "-body-file", "-"})
+	if code != 0 {
+		t.Fatalf("write: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	n, err := cliclient.New(server).Get(context.Background(), "from-stdin")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if n == nil || n.Body != "body from stdin" {
+		t.Fatalf("note=%+v", n)
 	}
 }
 

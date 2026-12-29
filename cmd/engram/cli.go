@@ -575,7 +575,7 @@ func cliWrite(ctx context.Context, w cliWriters, args []string) int {
 	switch *bodyFile {
 	case "":
 	case "-":
-		body, err = readCLIBody(os.Stdin)
+		body, err = readCLIBody(w.input())
 	default:
 		var f *os.File
 		f, err = os.Open(*bodyFile)
@@ -838,7 +838,6 @@ func cliImport(ctx context.Context, w cliWriters, args []string) int {
 }
 
 func cliTombstones(ctx context.Context, w cliWriters, args []string) int {
-	out := w.out
 	fs := flag.NewFlagSet("tombstones", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	limit := fs.Int("limit", 100, "max tombstones to return")
@@ -855,7 +854,7 @@ func cliTombstones(ctx context.Context, w cliWriters, args []string) int {
 	if err != nil {
 		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, stones)
+	return w.printJSON(stones)
 }
 
 func cliPurgeHistory(ctx context.Context, w cliWriters, args []string) int {
@@ -881,7 +880,7 @@ func cliPurgeHistory(ctx context.Context, w cliWriters, args []string) int {
 		if err != nil {
 			return cliFail(w.err(), err)
 		}
-		return cliPrintJSON(out, map[string]any{"purged": n, "dry_run": true})
+		return w.printJSON(map[string]any{"purged": n, "dry_run": true})
 	}
 	if cliNeedsConfirm(w, *yes) {
 		n, err := client.PurgeHistoryWithOptions(ctx, before, true)
@@ -900,11 +899,10 @@ func cliPurgeHistory(ctx context.Context, w cliWriters, args []string) int {
 	if err != nil {
 		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, map[string]int{"purged": n})
+	return w.printJSON(map[string]int{"purged": n})
 }
 
 func cliLinks(ctx context.Context, w cliWriters, args []string) int {
-	out := w.out
 	fs := flag.NewFlagSet("links", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	if err := parseCLIFlags(fs, w.err(), args); err != nil {
@@ -921,11 +919,10 @@ func cliLinks(ctx context.Context, w cliWriters, args []string) int {
 	if err != nil {
 		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, bl)
+	return w.printJSON(bl)
 }
 
 func cliSuggest(ctx context.Context, w cliWriters, args []string) int {
-	out := w.out
 	fs := flag.NewFlagSet("suggest", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	limit := fs.Int("limit", 0, "max results (0 = server default)")
@@ -943,7 +940,7 @@ func cliSuggest(ctx context.Context, w cliWriters, args []string) int {
 	if err != nil {
 		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, hits)
+	return w.printJSON(hits)
 }
 
 func cliSummary(ctx context.Context, w cliWriters, args []string) int {
@@ -991,7 +988,6 @@ func cliReembed(ctx context.Context, w cliWriters, args []string) int {
 }
 
 func cliStats(ctx context.Context, w cliWriters, args []string) int {
-	out := w.out
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	server := cliServerFlag(fs)
 	if err := parseCLIFlags(fs, w.err(), args); err != nil {
@@ -1004,7 +1000,7 @@ func cliStats(ctx context.Context, w cliWriters, args []string) int {
 	if err != nil {
 		return cliFail(w.err(), err)
 	}
-	return cliPrintJSON(out, st)
+	return w.printJSON(st)
 }
 
 const cliHelpText = `engram: memory service for AI agents

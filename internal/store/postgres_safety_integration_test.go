@@ -184,13 +184,16 @@ func TestFilteredSemanticSearchFindsDistantMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close(ctx) }()
-	// 3000 notes near the query belong to "big"; 300 far ones to "small".
+	// 30,000 notes near the query belong to "big"; 300 far ones to "small".
+	// The corpus is larger than the HNSW scan budget, so a vector-index scan
+	// for the small project must keep scanning past 30,000 closer non-matches.
+	// Vectors are deterministic so the regression is reproducible.
 	if _, err := conn.Exec(ctx, `
 INSERT INTO notes(id,title,body,project,embedding,embedding_model,embedding_generation)
-SELECT 'n'||i, 'n', repeat('text ',200), CASE WHEN i%11=0 THEN 'small' ELSE 'big' END,
-  CASE WHEN i%11=0 THEN ARRAY[0.01*random(),1,random(),0]::real[]::vector
-       ELSE ARRAY[1,0.01*random(),0.01*random(),0.01*random()]::real[]::vector END, 'm', 1
-FROM generate_series(1,3300) i`); err != nil {
+SELECT 'n'||i, 'n', repeat('text ',200), CASE WHEN i%101=0 THEN 'small' ELSE 'big' END,
+  CASE WHEN i%101=0 THEN ARRAY[((i%7)::real)/100,1,((i%13)::real)/100,0]::real[]::vector
+       ELSE ARRAY[1,((i%7)::real)/100,((i%13)::real)/100,0.01]::real[]::vector END, 'm', 1
+FROM generate_series(1,30300) i`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(ctx, `UPDATE embedding_meta SET model='m', generation=1`); err != nil {
