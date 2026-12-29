@@ -74,7 +74,10 @@ func TestMemoryExportSnapshotFiltersIDsAndHistory(t *testing.T) {
 	}
 
 	// Early termination from yield must stop the sequence.
-	for range m.ExportSnapshot(ctx, core.ExportRequest{}) {
+	for _, err := range m.ExportSnapshot(ctx, core.ExportRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
 		break
 	}
 }
