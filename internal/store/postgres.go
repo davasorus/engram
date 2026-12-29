@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -115,7 +116,7 @@ func tuneVectorSearch(ctx context.Context, conn *pgx.Conn) error {
 	if _, err := conn.Exec(ctx, fmt.Sprintf("SET hnsw.ef_search = %d", core.MaxSearchLimit)); err != nil {
 		return fmt.Errorf("set hnsw.ef_search: %w", err)
 	}
-	if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = strict_order"); err != nil {
+	if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = relaxed_order"); err != nil {
 		log.Printf("store: iterative vector scans unavailable (needs pgvector 0.8+): %v", err)
 	}
 	return nil
@@ -1427,30 +1428,75 @@ func (p *Postgres) SearchSemanticFiltered(ctx context.Context, f core.NoteFilter
 		limit = 10
 	}
 	// The vector literal is $1; structured filters follow it, then LIMIT.
-	where, args, next := filterSQL(f, 2)
-	args = append([]any{pgvector.NewVector(query)}, args...)
-	limitPh := fmt.Sprintf("$%d", next)
-	args = append(args, limit)
-	if where == "" {
-		where = ` WHERE embedding IS NOT NULL
+	filterWhere, filterArgs, next := filterSQL(f, 2)
+	hasFilters := len(filterArgs) > 0
+	generation := `embedding IS NOT NULL
    AND (
      NOT EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '')
      OR embedding_generation = (SELECT generation FROM embedding_meta WHERE id = TRUE)
    )`
+	if filterWhere == "" {
+		filterWhere = " WHERE " + generation
 	} else {
-		where += ` AND embedding IS NOT NULL
-   AND (
-     NOT EXISTS (SELECT 1 FROM embedding_meta WHERE id = TRUE AND model <> '')
-     OR embedding_generation = (SELECT generation FROM embedding_meta WHERE id = TRUE)
-   )`
+		filterWhere += " AND " + generation
 	}
+	limitPh := fmt.Sprintf("$%d", next)
+	args := append([]any{pgvector.NewVector(query)}, filterArgs...)
+	args = append(args, limit)
 	q := `
 SELECT id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,
        COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0),
        1 - (embedding <=> $1) AS score
-FROM notes` + where + `
+FROM notes` + filterWhere + `
 ORDER BY embedding <=> $1
 LIMIT ` + limitPh
+	hits, err := p.querySemantic(ctx, q, args)
+	if err != nil {
+		return nil, err
+	}
+	// HNSW applies structured filters after the approximate index scan. When
+	// a selective filter matches fewer rows than the requested limit, the
+	// index can exhaust its scan budget on non-matching rows and return an
+	// underfilled or empty page. Retry that case as an exact filtered scan so
+	// the result count and ordering do not depend on the index's candidate
+	// budget. Unfiltered searches keep the direct index path.
+	if hasFilters && len(hits) < limit {
+		exact := `
+WITH filtered AS MATERIALIZED (
+  SELECT id, embedding FROM notes` + filterWhere + `
+)
+SELECT n.id,COALESCE(n.project,'') AS project,n.title,n.body,n.frontmatter,n.tags,
+       n.content_hash,n.created,n.updated,
+       COALESCE(n.embedding_model,'unknown'),COALESCE(n.embedding_generation,0),
+       1 - (n.embedding <=> $1) AS score
+FROM notes n JOIN filtered f ON f.id = n.id
+ORDER BY n.embedding <=> $1
+LIMIT ` + limitPh
+		exactHits, exactErr := p.querySemantic(ctx, exact, args)
+		if exactErr != nil {
+			return nil, exactErr
+		}
+		hits = exactHits
+	}
+	notes := make([]core.Note, len(hits))
+	for i := range hits {
+		notes[i] = hits[i].Note
+	}
+	if err := p.hydrateLinks(ctx, notes); err != nil {
+		return nil, err
+	}
+	for i := range hits {
+		hits[i].Note.Links = notes[i].Links
+	}
+	// relaxed_order lets pgvector keep scanning past filtered-out HNSW
+	// candidates until it finds enough matches. It may return those matches
+	// slightly out of distance order, so restore the ranking contract here.
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+	return hits, nil
+}
+
+// querySemantic executes one semantic query and decodes its note rows.
+func (p *Postgres) querySemantic(ctx context.Context, q string, args []any) ([]core.SearchHit, error) {
 	rows, err := p.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -1472,16 +1518,6 @@ LIMIT ` + limitPh
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	notes := make([]core.Note, len(hits))
-	for i := range hits {
-		notes[i] = hits[i].Note
-	}
-	if err := p.hydrateLinks(ctx, notes); err != nil {
-		return nil, err
-	}
-	for i := range hits {
-		hits[i].Note.Links = notes[i].Links
 	}
 	return hits, nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -227,6 +228,17 @@ func TestCLI_Suggest_Error(t *testing.T) {
 	}
 	if !strings.Contains(out, "error:") {
 		t.Fatalf("expected an error message, got: %s", out)
+	}
+}
+
+func TestCLIWritersPrintJSONUsesConfiguredStderr(t *testing.T) {
+	var out, errOut bytes.Buffer
+	w := cliWriters{out: &out, errOut: &errOut}
+	if code := w.printJSON(make(chan int)); code != 1 {
+		t.Fatalf("code=%d, want 1", code)
+	}
+	if out.Len() != 0 || !strings.Contains(errOut.String(), "error:") {
+		t.Fatalf("stdout=%q stderr=%q", out.String(), errOut.String())
 	}
 }
 
