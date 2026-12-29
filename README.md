@@ -168,7 +168,7 @@ normalizes the base and appends `/v1/embeddings` or
   Project-scoped note IDs contain a slash (`project/slug`), so URL-encode the
   ID in the path (e.g. `GET /api/notes/my-project%2Fmy-note`). The CLI and web
   UI do this automatically; direct REST callers must escape the full ID.
-`/api/search` and `/api/notes` accept structured filters: `project`,
+  `/api/search` and `/api/notes` accept structured filters: `project`,
   comma-separated `tags` (all required), RFC3339 `created_after`,
   `created_before`, `updated_after`, and `updated_before`, and `metadata`
   as a URL-encoded JSON object. List endpoints keep the legacy array
@@ -197,7 +197,7 @@ normalizes the base and appends `/v1/embeddings` or
   engram get meeting-notes
   engram list -project engram -paginate -limit 25
   engram list -project engram -paginate -cursor OPAQUE_NEXT_CURSOR
-  engram patch meeting-notes -title "Updated title"
+  engram patch meeting-notes -old "draft" -new "final"
   engram summary meeting-notes
   engram reembed
   engram links meeting-notes
