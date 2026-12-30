@@ -1,0 +1,63 @@
+name: refresh vendored assets
+
+# Dependabot's npm bumps update package.json/package-lock.json, but the
+# browser files in internal/web/static are tracked separately for go:embed.
+# Regenerate them on Dependabot PRs so the drift check and the actual UI stay
+# in sync without a manual follow-up commit.
+on:
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-assets-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    # Never execute dependency PR code with a write token. Dependabot's own
+    # branches are trusted here; forks and human edits are checked by CI's
+    # normal drift check instead.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          # A PAT is required so the resulting push triggers the normal
+          # pull_request CI run for the new head commit. GITHUB_TOKEN pushes
+          # deliberately do not create another workflow run.
+          token: ${{ secrets.RELEASE_PAT }}
+          persist-credentials: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Refresh vendored assets
+        run: |
+          npm ci
+          npm run assets
+
+      - name: Commit refreshed assets
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run:
+          |
+          if git diff --quiet -- internal/web/static; then
+            echo "Vendored assets already current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add internal/web/static
+          git commit -m "chore(web): refresh vendored assets"
+          git push origin "HEAD:${HEAD_REF}"

@@ -8,7 +8,7 @@
 #   - GitHub Actions (workflow `uses:`)
 #   - Dockerfile base images (digest + tag updates — FROMs are digest-pinned)
 #   - compose/compose.yml service images (pgvector)
-#   - npm manifest for vendored web assets (htmx, alpine)
+#   - npm manifest for vendored web assets (htmx, alpine, mermaid, katex)
 #
 # NOT covered by dependabot (no ecosystem for raw k8s manifests):
 #   - kube/engram.yaml — its pgvector image must be kept in sync with
@@ -93,10 +93,10 @@ updates:
       include: "scope"
     labels: ["deps", "ci"]
 
-  # Vendored web assets (htmx, alpine) — package.json is the version
-  # manifest; internal/web/static holds the actual embedded files. After a
-  # bump PR: `npm ci && npm run assets`, commit the refreshed static files
-  # (CI's drift check enforces this).
+# Vendored web assets (htmx, alpine, mermaid, katex) — package.json is
+  # the version manifest; internal/web/static holds the actual embedded files.
+  # refresh-vendored-assets.yml commits refreshed files back to Dependabot
+  # PRs automatically; CI's drift check enforces this for other changes.
   - package-ecosystem: npm
     directory: /
     schedule:
