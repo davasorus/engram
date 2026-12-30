@@ -75,12 +75,16 @@ runs:
       env:
         ENGRAM_AUTH_TOKEN: ${{ inputs.token }}
       run: |
-        hurl --test --no-color \
+        # The container image avoids depending on the runner's system libraries.
+        docker run --rm --network host \
+          -v "$GITHUB_WORKSPACE/tests:/tests:ro" \
+          ghcr.io/orange-opensource/hurl:8.1.0 \
+          --test --no-color \
           --connect-timeout 2 --max-time 10 \
           --retry 30 --retry-interval 1000 \
           --variable base=http://127.0.0.1:8088 \
           --variable token="${ENGRAM_AUTH_TOKEN}" \
-          "$GITHUB_WORKSPACE/tests/smoke.hurl"
+          /tests/smoke.hurl
 
     - name: Show logs on failure
       if: failure()

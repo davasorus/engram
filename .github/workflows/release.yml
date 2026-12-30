@@ -144,12 +144,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: install Hurl
-        uses: gacts/install-hurl@v1.3.4
-        with:
-          version: 8.1.0
-          github-token: ${{ github.token }}
-
       - name: smoke test the published image pair
         uses: ./.github/actions/smoke
         with:

@@ -195,11 +195,6 @@ jobs:
           cache-from: type=gha,scope=engram-migrate
           cache-to: type=gha,mode=max,scope=engram-migrate
 
-      - name: install Hurl
-        uses: gacts/install-hurl@v1.3.4
-        with:
-          version: 8.1.0
-
       - name: smoke test compose deployment
         uses: ./.github/actions/smoke
         with:
