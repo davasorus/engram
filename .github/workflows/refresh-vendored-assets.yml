@@ -5,7 +5,12 @@ name: refresh vendored assets
 # Regenerate them on Dependabot PRs so the drift check and the actual UI stay
 # in sync without a manual follow-up commit.
 on:
-  pull_request:
+  # pull_request_target (rather than pull_request) because Dependabot PRs run
+  # with a read-only GITHUB_TOKEN and no repository secrets. The job-level
+  # guard below limits write access to Dependabot's own branches in this repo;
+  # PR code is only ever executed with lifecycle scripts disabled and no
+  # token in the environment.
+  pull_request_target:
     paths:
       - package.json
       - package-lock.json
@@ -19,45 +24,39 @@ concurrency:
 
 jobs:
   refresh:
-    # Never execute dependency PR code with a write token. Dependabot's own
-    # branches are trusted here; forks and human edits are checked by CI's
-    # normal drift check instead.
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.ref }}
-          # A PAT is required so the resulting push triggers the normal
-          # pull_request CI run for the new head commit. GITHUB_TOKEN pushes
-          # deliberately do not create another workflow run.
-          token: ${{ secrets.RELEASE_PAT }}
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
 
+      # No token is available to these steps: npm lifecycle scripts are
+      # disabled, and the vendoring script only copies from node_modules.
       - name: Refresh vendored assets
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run assets
 
+      # A PAT (not GITHUB_TOKEN) so the push starts a fresh CI run on the new
+      # head commit; GITHUB_TOKEN-created pushes do not trigger workflows.
       - name: Commit refreshed assets
+        uses: stefanzweifel/git-auto-commit-action@v7.3.1
+        with:
+          commit_message: "chore(web): refresh vendored assets"
+          file_pattern: internal/web/static
+          branch: ${{ github.event.pull_request.head.ref }}
+          commit_user_name: github-actions[bot]
+          commit_user_email: 41898282+github-actions[bot]@users.noreply.github.com
+          commit_author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
         env:
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run:
-          |
-          if git diff --quiet -- internal/web/static; then
-            echo "Vendored assets already current"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add internal/web/static
-          git commit -m "chore(web): refresh vendored assets"
-          git push origin "HEAD:${HEAD_REF}"
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PAT }}

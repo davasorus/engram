@@ -95,8 +95,7 @@ updates:
 
 # Vendored web assets (htmx, alpine, mermaid, katex) — package.json is
   # the version manifest; internal/web/static holds the actual embedded files.
-  # refresh-vendored-assets.yml commits refreshed files back to Dependabot
-  # PRs automatically; CI's drift check enforces this for other changes.
+# refresh-vendored-assets.yml commits refreshed files back to Dependabot
   - package-ecosystem: npm
     directory: /
     schedule:
