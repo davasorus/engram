@@ -1,0 +1,104 @@
+name: Smoke test compose deployment
+description: >-
+  Start the real compose stack against a local, deterministic embedding
+  server and run the Hurl end-to-end test. The caller builds or pulls the
+  engram and engram-migrate images tagged with `version` before calling.
+inputs:
+  version:
+    description: ENGRAM_VERSION tag shared by the engram and engram-migrate images.
+    required: true
+  pull:
+    description: Pull the versioned images before starting (false uses local images).
+    required: false
+    default: "false"
+  token:
+    description: Optional ENGRAM_AUTH_TOKEN. Empty allows unauthenticated access.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Start deterministic embedding server
+      shell: bash
+      run: |
+        python3 "$GITHUB_WORKSPACE/scripts/fake-embedder.py" &
+        echo "ENGRAM_SMOKE_EMBED_PID=$!" >> "$GITHUB_ENV"
+        for _ in $(seq 30); do
+          if curl -sf -X POST http://127.0.0.1:12345/v1/embeddings \
+            -H 'Content-Type: application/json' \
+            -d '{"input":"ready"}' >/dev/null; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "fake embedder did not become ready" >&2
+        exit 1
+
+    - name: Pull release images
+      if: inputs.pull == 'true'
+      shell: bash
+      env:
+        ENGRAM_VERSION: ${{ inputs.version }}
+        ENGRAM_EMBED_URL: http://127.0.0.1:12345
+        ENGRAM_DIMS: "768"
+        ENGRAM_EMBED_DIMENSIONS: ""
+        POSTGRES_PASSWORD: smoke-test-only
+      run: docker compose -f "$GITHUB_WORKSPACE/compose/compose.yml" pull
+
+    - name: Run database migrations
+      shell: bash
+      env:
+        ENGRAM_VERSION: ${{ inputs.version }}
+        ENGRAM_EMBED_URL: http://127.0.0.1:12345
+        ENGRAM_DIMS: "768"
+        ENGRAM_EMBED_DIMENSIONS: ""
+        POSTGRES_PASSWORD: smoke-test-only
+      run: |
+        docker compose -f "$GITHUB_WORKSPACE/compose/compose.yml" \
+          up --abort-on-container-exit --exit-code-from migrate migrate
+
+    - name: Start engram and wait
+      shell: bash
+      env:
+        ENGRAM_VERSION: ${{ inputs.version }}
+        ENGRAM_EMBED_URL: http://127.0.0.1:12345
+        ENGRAM_DIMS: "768"
+        ENGRAM_EMBED_DIMENSIONS: ""
+        ENGRAM_AUTH_TOKEN: ${{ inputs.token }}
+        ENGRAM_ALLOW_UNAUTHENTICATED: ${{ inputs.token == '' && '1' || '' }}
+        ENGRAM_BIND: 127.0.0.1
+        POSTGRES_PASSWORD: smoke-test-only
+      run: docker compose -f "$GITHUB_WORKSPACE/compose/compose.yml" up -d --wait db engram
+
+    - name: Run Hurl smoke test
+      shell: bash
+      env:
+        ENGRAM_AUTH_TOKEN: ${{ inputs.token }}
+      run: |
+        hurl --test --no-color \
+          --connect-timeout 2 --max-time 10 \
+          --retry 30 --retry-interval 1000 \
+          --variable base=http://127.0.0.1:8088 \
+          --variable token="${ENGRAM_AUTH_TOKEN}" \
+          "$GITHUB_WORKSPACE/tests/smoke.hurl"
+
+    - name: Show logs on failure
+      if: failure()
+      shell: bash
+      env:
+        ENGRAM_VERSION: ${{ inputs.version }}
+        POSTGRES_PASSWORD: smoke-test-only
+      run: docker compose -f "$GITHUB_WORKSPACE/compose/compose.yml" logs
+
+    - name: Clean up
+      if: always()
+      shell: bash
+      env:
+        ENGRAM_VERSION: ${{ inputs.version }}
+        POSTGRES_PASSWORD: smoke-test-only
+      run: |
+        docker compose -f "$GITHUB_WORKSPACE/compose/compose.yml" \
+          down -v --remove-orphans >/dev/null 2>&1 || true
+        if [[ -n "${ENGRAM_SMOKE_EMBED_PID:-}" ]]; then
+          kill "$ENGRAM_SMOKE_EMBED_PID" >/dev/null 2>&1 || true
+        fi

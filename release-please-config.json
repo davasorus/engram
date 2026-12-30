@@ -1,0 +1,37 @@
+{
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "package-name": "engram",
+      "include-component-in-tag": false,
+      "include-v-in-tag": true,
+      "changelog-path": "CHANGELOG.md",
+      "draft": true,
+      "force-tag-creation": true,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "compose/.env.example"
+        },
+        {
+          "type": "generic",
+          "path": "kube/engram.yaml"
+        }
+      ],
+      "changelog-sections": [
+        { "type": "feat", "section": "Features" },
+        { "type": "fix", "section": "Bug fixes" },
+        { "type": "perf", "section": "Performance" },
+        { "type": "refactor", "section": "Refactors" },
+        { "type": "docs", "section": "Documentation" },
+        { "type": "test", "section": "Tests" },
+        { "type": "build", "section": "Build / CI / deps" },
+        { "type": "ci", "section": "Build / CI / deps" },
+        { "type": "chore", "section": "Build / CI / deps" },
+        { "type": "schema", "section": "Schema / migrations" },
+        { "type": "db", "section": "Schema / migrations" }
+      ]
+    }
+  },
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json"
+}

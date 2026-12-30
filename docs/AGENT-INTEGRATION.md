@@ -42,7 +42,8 @@ This is the reduced tool surface intended for the agent.
 ## 2. Run the smoke test (before the agent uses engram)
 
 ```bash
-ENGRAM_URL=http://localhost:8088 ./scripts/smoke.sh
+ENGRAM_URL=http://localhost:8088 \
+  hurl --test --variable token="$ENGRAM_AUTH_TOKEN" tests/smoke.hurl
 ```
 
 All steps must report PASS, including `embedder reachable`. Then check

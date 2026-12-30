@@ -382,38 +382,42 @@ golangci-lint run                               # lint (version pinned in tools/
 gofmt -l .                                      # format check
 ```
 
-`tools/go.mod` holds the CI/release tool binaries (golangci-lint and
-kubeconform) as Go 1.24+ `tool` directives, so Dependabot's `gomod` ecosystem
-bumps them like any other dependency. Run them with `go tool -modfile=tools/go.mod
-<tool>`, e.g. `go tool -modfile=tools/go.mod golangci-lint run ./...`
-(or `make lint`).
+`tools/go.mod` holds the CI/release tool binaries (golangci-lint,
+actionlint, kubeconform, govulncheck, gotestsum, and go-test-coverage) as Go
+1.24+ `tool` directives, so Dependabot's `gomod` ecosystem bumps them like
+any other dependency. Run them with `go tool -modfile=tools/go.mod <tool>`,
+e.g. `go tool -modfile=tools/go.mod golangci-lint run ./...`
+(or `make lint`). `make coverage` runs the same test and coverage gates as
+CI; `make smoke` runs the Hurl end-to-end test against a running instance.
 
-The CI workflow (`.github/workflows/ci.yml`) runs the build, vet,
-golangci-lint, the gofmt check, unit tests, and the pgvector integration
-tests on every push and pull request.
+The CI workflow (`.github/workflows/ci.yml`) runs on every push and pull
+request. It uses reusable steps and tools for linting, vulnerability checks,
+asset drift, compose/Kubernetes validation, tests, coverage, and a real
+compose deployment smoke test.
 
 ## Releases
 
-Releases are automatic. Write commits on `live` with the [Conventional
+Releases use [release-please](https://github.com/googleapis/release-please).
+Write commits on `live` with the [Conventional
 Commits](https://www.conventionalcommits.org/) format (`feat:`, `fix:`,
-`feat!:`, and so on).
+`feat!:`, and so on). A push to `live` updates a release PR with the next
+version and changelog. Merging that PR is the release approval.
 
-A push to `live` triggers `.github/workflows/prepare-release.yml`. It runs
-`scripts/release-plan.sh analyze`, which picks the next version from
-Conventional Commits since the last tag: `feat` bumps minor, `fix` bumps
-patch, and a `!` or `BREAKING CHANGE` bumps major. A push with no
-release-worthy commits is skipped.
+Squash-merge commits are what release-please reads, so PR titles must be
+Conventional Commits; `.github/workflows/pr-title.yml` enforces this. For a
+forced version, add a `Release-As: X.Y.Z` footer to a commit on `live`.
 
-The analyzer reads commits through the GitHub API as well as git history, so
-original commits from squash-merged PRs are not lost. The proposed version,
-its bump reason, and the exact triggering commit/PR are written to the
-workflow run summary for review before the release is approved.
+Merging the release PR creates a draft GitHub release and a `vX.Y.Z` tag.
+The tag triggers `.github/workflows/release.yml`, which:
 
-The pushed tag triggers `.github/workflows/release.yml`. This workflow builds
-and publishes multi-arch binaries and a GitHub release through GoReleaser.
-The same analyzer renders the changelog, so the released notes match the
-commits that selected the version. It also builds and publishes two multi-arch
-container images to GHCR, tagged `X.Y.Z` (no leading `v`) and `latest`:
+1. Runs the same CI workflow against the tagged commit.
+2. Builds and attests both multi-arch images.
+3. Smoke-tests the exact versioned image pair.
+4. Promotes those tested images to `latest`.
+5. Runs GoReleaser to attach binaries, checksums, SBOMs, and deploy artifacts
+   to the existing draft, then publishes it.
+
+The images are:
 
 - `ghcr.io/davasorus/engram` — the service.
 - `ghcr.io/davasorus/engram-migrate` — Liquibase and the schema changelog.
@@ -424,9 +428,6 @@ container images to GHCR, tagged `X.Y.Z` (no leading `v`) and `latest`:
 podman pull ghcr.io/davasorus/engram:0.4.0
 podman pull ghcr.io/davasorus/engram-migrate:0.4.0
 ```
-
-To force a specific version, run `prepare-release` manually from the
-Actions tab and set the `version` input.
 
 To upgrade a running deployment to a new release, see
 [docs/UPGRADING.md](docs/UPGRADING.md).
