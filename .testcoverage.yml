@@ -1,0 +1,9 @@
+profile: cover.out
+threshold:
+  total: 85
+  package: 85
+exclude:
+  paths:
+    # main is exercised by cmd/engram tests and the release smoke test;
+    # the package-level threshold remains useful for all other packages.
+    - (^|/)cmd/engram/main\.go$

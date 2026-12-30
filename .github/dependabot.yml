@@ -1,7 +1,8 @@
 # Dependabot coverage for engram's full dependency surface:
 #   - Go modules (go.mod)
 #   - Go tool dependencies (tools/go.mod `tool` directives: golangci-lint,
-#     kubeconform) — covered by the gomod ecosystem once the directory
+#     actionlint, kubeconform, govulncheck, gotestsum, go-test-coverage) —
+#     covered by the gomod ecosystem once the directory
 #     is listed; this replaces the untrackable `with: version:` action pins
 #     and `@latest` installs that used to drift independently of go.mod.
 #   - GitHub Actions (workflow `uses:`)

@@ -1,15 +1,27 @@
 # Engram build targets.
 # Usage: make <target>
 
-.PHONY: build test lint fmt vet assets
+.PHONY: build test coverage smoke integration lint fmt vet assets drift
 
-VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o engram ./cmd/engram
 
 test:
 	go test -race -cover ./...
+
+coverage:
+	go tool -modfile=tools/go.mod gotest.tools/gotestsum \
+		--format testdox \
+		-- -race -timeout=8m -covermode=atomic \
+			-tags=integration -coverprofile=cover.out ./...
+	go tool -modfile=tools/go.mod github.com/vladopajic/go-test-coverage/v2 \
+		--config .testcoverage.yml
+
+smoke:
+	hurl --test --variable base=$${ENGRAM_URL:-http://localhost:8088} \
+		--variable token=$${ENGRAM_AUTH_TOKEN:-} tests/smoke.hurl
 
 integration:
 	go test -tags=integration -race ./internal/store/...
@@ -28,4 +40,5 @@ assets:
 	npm ci && npm run assets
 
 drift:
-	sh scripts/check-asset-drift.sh
+	npm ci && npm run assets
+	git diff --exit-code -- internal/web/static

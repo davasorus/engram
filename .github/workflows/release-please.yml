@@ -1,0 +1,56 @@
+name: release-please
+
+# Conventional Commits on live open a release PR. Merging that PR is the
+# release approval: release-please tags the merge commit, creates the draft
+# GitHub release, and updates the version-pinned deploy files. The tag push
+# then triggers release.yml, which builds, smoke-tests, and publishes the
+# images before GoReleaser attaches binaries to the existing draft.
+on:
+  push:
+    branches: [live]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          # A PAT is required for the tag push to trigger release.yml;
+          # GITHUB_TOKEN-created tag pushes do not start another workflow.
+          # It also needs pull-request and issue write access for the
+          # release PR and its labels.
+          token: ${{ secrets.RELEASE_PAT }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          target-branch: live
+          # The action creates one draft release when the release PR is
+          # merged. release.yml publishes it after images pass smoke tests.
+          # Force a version by putting `Release-As: X.Y.Z` in the body of a
+          # commit on live.
+
+      - name: Summarize
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        env:
+          TAG: ${{ steps.release.outputs.tag_name }}
+          URL: ${{ steps.release.outputs.html_url }}
+        run: |
+          {
+            echo "## Draft release created"
+            echo
+            echo "**Tag:** $TAG"
+            echo "**Release:** $URL"
+            echo
+            echo "The tag push starts the release workflow, which publishes images and attaches binaries."
+          } >> "$GITHUB_STEP_SUMMARY"
