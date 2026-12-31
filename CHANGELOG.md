@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.0.2](https://github.com/davasorus/engram/compare/v7.0.1...v7.0.2) (2026-12-31)
+
+
+### Build / CI / deps
+
+* **deps:** bump golang.org/x/sync ([#77](https://github.com/davasorus/engram/issues/77)) ([67bf33a](https://github.com/davasorus/engram/commit/67bf33a957b4f7ae7f9deff1de0a23697e9f98c3))
+
 ## [7.0.1](https://github.com/davasorus/engram/compare/v7.0.0...v7.0.1) (2026-12-31)
 
 
