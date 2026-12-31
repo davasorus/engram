@@ -2,13 +2,13 @@
 {{define "content"}}
 <h1>Memory <span class="dim">({{.Count}} notes)</span>{{if .Project}} <span class="project-badge" title="project scope">{{.Project}}</span>{{end}}</h1>
 <form class="listfilters" method="get" action="/">
-  <input type="text" name="project" placeholder="project" value="{{.Project}}">
-  <input type="text" name="tags" placeholder="all tags (comma-separated)" value="{{.Tags}}">
-  <input type="text" name="metadata" placeholder='metadata JSON, e.g. {"type":"decision"}' value="{{.Metadata}}">
-  <input type="text" name="created_after" placeholder="created after (RFC3339)" value="{{.CreatedAfter}}">
-  <input type="text" name="created_before" placeholder="created before (RFC3339)" value="{{.CreatedBefore}}">
-  <input type="text" name="updated_after" placeholder="updated after (RFC3339)" value="{{.UpdatedAfter}}">
-  <input type="text" name="updated_before" placeholder="updated before (RFC3339)" value="{{.UpdatedBefore}}">
+  <label>project <input type="text" name="project" value="{{.Project}}"></label>
+  <label>tags <input type="text" name="tags" placeholder="all tags (comma-separated)" value="{{.Tags}}"></label>
+  <label>metadata <input type="text" name="metadata" placeholder='metadata JSON, e.g. {"type":"decision"}' value="{{.Metadata}}"></label>
+  <label>created after (UTC) <input type="datetime-local" name="created_after" step="1" value="{{dtlocal .CreatedAfter}}"></label>
+  <label>created before (UTC) <input type="datetime-local" name="created_before" step="1" value="{{dtlocal .CreatedBefore}}"></label>
+  <label>updated after (UTC) <input type="datetime-local" name="updated_after" step="1" value="{{dtlocal .UpdatedAfter}}"></label>
+  <label>updated before (UTC) <input type="datetime-local" name="updated_before" step="1" value="{{dtlocal .UpdatedBefore}}"></label>
   <button type="submit">filter</button>
   <a class="dim" href="/">clear</a>
 </form>

@@ -51,6 +51,7 @@ func New(eng *core.Engine) (*Server, error) {
 		"notepath": func(target, project string) string {
 			return linkURLPath(target, project)
 		},
+		"dtlocal": datetimeLocalValue,
 	}
 
 	// Each page template defines {{"content"}} and {{"title"}}. Because those
@@ -60,7 +61,7 @@ func New(eng *core.Engine) (*Server, error) {
 	// base.html + shared partials + that ONE page. This isolates the content
 	// block so every page renders its own.
 	shared := []string{"templates/base.html", "templates/search_results.html", "templates/search_dropdown.html"}
-	pageFiles := []string{"list.html", "view.html", "history.html", "search.html", "edit.html", "stats.html"}
+	pageFiles := []string{"list.html", "view.html", "history.html", "revision.html", "deleted.html", "search.html", "edit.html", "stats.html"}
 
 	pages := map[string]*template.Template{}
 	for _, p := range pageFiles {
@@ -88,6 +89,8 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /note/{id...}", s.view)
 	mux.HandleFunc("GET /history/{id...}", s.history)
+	mux.HandleFunc("GET /revision/{id...}", s.revision)
+	mux.HandleFunc("GET /deleted/{id...}", s.deleted)
 	mux.HandleFunc("GET /search", s.search)
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /frag/search", s.searchFragment)
@@ -118,7 +121,7 @@ type listPageData struct {
 
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	values := r.URL.Query()
-	filter, err := core.FilterFromQuery(values)
+	filter, normalized, err := webFilterFromQuery(values)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -156,8 +159,8 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	data := listPageData{
 		Notes: page.Notes, Count: count, Project: filter.Project,
 		Tags: strings.Join(filter.Tags, ","), Metadata: values.Get("metadata"),
-		CreatedAfter: values.Get("created_after"), CreatedBefore: values.Get("created_before"),
-		UpdatedAfter: values.Get("updated_after"), UpdatedBefore: values.Get("updated_before"),
+		CreatedAfter: normalized.Get("created_after"), CreatedBefore: normalized.Get("created_before"),
+		UpdatedAfter: normalized.Get("updated_after"), UpdatedBefore: normalized.Get("updated_before"),
 		NextCursor: page.NextCursor, NextURL: nextURL,
 		HasPrev: hasCursor, PrevURL: pageURL(values, ""),
 		Paginated: true,
@@ -218,11 +221,35 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 
 type historyPageData struct {
 	Note        *core.Note
+	Tombstone   *core.Tombstone
 	Revisions   []core.Revision
 	Unavailable bool
 	Project     string
 	Query       string
 	Kind        string
+}
+
+// revisionPageData carries one immutable revision and a bounded line diff
+// against the preceding revision, when it is still retained.
+type revisionPageData struct {
+	Note         *core.Note
+	Revision     *core.Revision
+	Previous     *core.Revision
+	Diff         []diffLine
+	DiffTooLarge bool
+	DiffChanged  bool
+	Project      string
+	Query        string
+	Kind         string
+}
+
+// deletedPageData is the recoverable view of a note whose live row is gone.
+type deletedPageData struct {
+	Tombstone *core.Tombstone
+	Revision  *core.Revision
+	Project   string
+	Query     string
+	Kind      string
 }
 
 // history renders a note's immutable revision snapshots. Restore is performed
@@ -241,7 +268,30 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n == nil {
-		http.NotFound(w, r)
+		stone, stoneErr := s.eng.ExportTombstone(r.Context(), id)
+		if stoneErr != nil && !core.IsNotConfigured(stoneErr) && !core.IsInvalidInput(stoneErr) {
+			log.Printf("web: history tombstone: %v", stoneErr)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		if stone == nil {
+			http.NotFound(w, r)
+			return
+		}
+		revs, revErr := s.eng.History(r.Context(), id, webHistoryLimit)
+		data := historyPageData{Tombstone: stone, Project: stone.Project}
+		if revErr != nil {
+			if core.IsNotConfigured(revErr) {
+				data.Unavailable = true
+				s.render(w, "history.html", data)
+				return
+			}
+			log.Printf("web: deleted history: %v", revErr)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		data.Revisions = revs
+		s.render(w, "history.html", data)
 		return
 	}
 	revs, err := s.eng.History(r.Context(), id, webHistoryLimit)
@@ -260,10 +310,145 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "history.html", data)
 }
 
+// revision renders one immutable snapshot. The optional ?revision=N compares
+// it with the previous retained revision using a bounded line diff.
+func (s *Server) revision(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	revision, err := revisionParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rev, err := s.eng.Revision(r.Context(), id, revision)
+	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.Printf("web: revision: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if rev == nil {
+		http.NotFound(w, r)
+		return
+	}
+	live, err := s.eng.Read(r.Context(), id)
+	if err != nil {
+		log.Printf("web: revision note: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	data := revisionPageData{
+		Note: live, Revision: rev, Project: rev.Project, Kind: "",
+	}
+	previous, err := s.eng.HistoryPage(r.Context(), id, rev.Revision, 1)
+	if err == nil && len(previous) == 0 && rev.Revision > 1 {
+		// Defensive fallback for store implementations whose cursor semantics
+		// differ from the interface contract.
+		history, histErr := s.eng.History(r.Context(), id, webHistoryLimit)
+		if histErr == nil {
+			for _, candidate := range history {
+				if candidate.Revision < rev.Revision {
+					previous = []core.Revision{candidate}
+					break
+				}
+			}
+		}
+	}
+	if err != nil && !core.IsNotConfigured(err) {
+		log.Printf("web: revision previous: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if len(previous) > 0 {
+		data.Previous = &previous[0]
+		diff, ok := lineDiff(previous[0].Body, rev.Body)
+		data.Diff = diff
+		data.DiffTooLarge = !ok
+		data.DiffChanged = diffHasChanges(diff)
+	}
+	s.render(w, "revision.html", data)
+}
+
+// deleted renders a recoverable deleted note. The full revision stream stays
+// available through history, which no longer 404s for deleted notes.
+func (s *Server) deleted(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	n, err := s.eng.Read(r.Context(), id)
+	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.Printf("web: deleted note: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if n != nil {
+		http.Redirect(w, r, "/note/"+id, http.StatusSeeOther)
+		return
+	}
+	stone, err := s.eng.ExportTombstone(r.Context(), id)
+	if err != nil {
+		if core.IsInvalidInput(err) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.Printf("web: deleted tombstone: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if stone == nil {
+		http.NotFound(w, r)
+		return
+	}
+	revision, err := revisionParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if revision == 0 {
+		revision = stone.Revision
+	}
+	rev, err := s.eng.Revision(r.Context(), id, revision)
+	if err != nil {
+		log.Printf("web: deleted revision: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if rev == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.render(w, "deleted.html", deletedPageData{Tombstone: stone, Revision: rev, Project: stone.Project})
+}
+
+func revisionParam(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("revision"))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, errors.New("revision must be a positive integer")
+	}
+	return n, nil
+}
+
+func diffHasChanges(lines []diffLine) bool {
+	for _, line := range lines {
+		if line.Kind != "context" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	kind := searchKind(r.URL.Query().Get("kind"))
-	filter, err := core.FilterFromQuery(r.URL.Query())
+	filter, normalized, err := webFilterFromQuery(r.URL.Query())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -287,10 +472,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "search.html", map[string]any{
 		"Query": q, "Kind": kind, "Project": filter.Project,
 		"Tags": strings.Join(filter.Tags, ","), "Metadata": r.URL.Query().Get("metadata"),
-		"CreatedAfter":  r.URL.Query().Get("created_after"),
-		"CreatedBefore": r.URL.Query().Get("created_before"),
-		"UpdatedAfter":  r.URL.Query().Get("updated_after"),
-		"UpdatedBefore": r.URL.Query().Get("updated_before"),
+		"CreatedAfter":  normalized.Get("created_after"),
+		"CreatedBefore": normalized.Get("created_before"),
+		"UpdatedAfter":  normalized.Get("updated_after"),
+		"UpdatedBefore": normalized.Get("updated_before"),
 		"Results":       vms, "Count": len(vms),
 	})
 }
@@ -300,7 +485,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	kind := searchKind(r.URL.Query().Get("kind"))
-	filter, err := core.FilterFromQuery(r.URL.Query())
+	filter, normalized, err := webFilterFromQuery(r.URL.Query())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -328,17 +513,27 @@ func (s *Server) searchFragment(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"Query": q, "Kind": kind, "Project": filter.Project,
 		"Tags": strings.Join(filter.Tags, ","), "Metadata": r.URL.Query().Get("metadata"),
-		"CreatedAfter":  r.URL.Query().Get("created_after"),
-		"CreatedBefore": r.URL.Query().Get("created_before"),
-		"UpdatedAfter":  r.URL.Query().Get("updated_after"),
-		"UpdatedBefore": r.URL.Query().Get("updated_before"),
-		"SeeAllURL":     searchURL(q, kind, r.URL.Query()),
+		"CreatedAfter":  normalized.Get("created_after"),
+		"CreatedBefore": normalized.Get("created_before"),
+		"UpdatedAfter":  normalized.Get("updated_after"),
+		"UpdatedBefore": normalized.Get("updated_before"),
+		"SeeAllURL":     searchURL(q, kind, normalized),
 		"Results":       vms, "Count": len(vms),
 	}
 	if mode == "dropdown" {
 		s.renderFragment(w, "search_dropdown", data)
 		return
 	}
+	// Push the canonical /search URL, not the /frag/search request path.
+	reviewURL := searchURL(q, kind, normalized)
+	if limit := r.URL.Query().Get("limit"); limit != "" {
+		u, _ := url.Parse(reviewURL)
+		values := u.Query()
+		values.Set("limit", limit)
+		u.RawQuery = values.Encode()
+		reviewURL = u.String()
+	}
+	w.Header().Set("HX-Push-Url", reviewURL)
 	s.renderFragment(w, "search_results", data)
 }
 

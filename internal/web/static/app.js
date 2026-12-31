@@ -131,14 +131,6 @@ function fullsearch() {
       if (project && quickProject) quickProject.value = project.value;
       q.dispatchEvent(new Event("rerun"));
     },
-    filters() {
-      return {
-        kind: document.querySelector("[name=sp-kind]:checked").value,
-        project: document.getElementById("sp-project").value,
-        tags: document.getElementById("sp-tags").value,
-        metadata: document.getElementById("sp-metadata").value
-      };
-    },
   };
 }
 

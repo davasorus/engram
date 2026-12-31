@@ -1,9 +1,26 @@
-{{define "title"}}History: {{.Note.Title}} — engram{{end}}
+{{define "title"}}History: {{if .Note}}{{.Note.Title}}{{else}}{{.Tombstone.Title}}{{end}} — engram{{end}}
 {{define "content"}}
 <div class="history-head">
-  <h1>History <span class="dim">{{.Note.Title}}</span>{{if .Note.Project}} <span class="project-badge" title="project scope">{{.Note.Project}}</span>{{end}}</h1>
-  <a href="/note/{{.Note.ID}}">← back to note</a>
+  <h1>
+    {{if .Note}}
+    History <span class="dim">{{.Note.Title}}</span>
+    {{else}}
+    Deleted <span class="dim">{{.Tombstone.Title}}</span>
+    {{end}}
+    {{if .Project}} <span class="project-badge" title="project scope">{{.Project}}</span>{{end}}
+  </h1>
+  {{if .Note}}<a href="/note/{{.Note.ID}}">← back to note</a>{{else}}<a href="/deleted/{{.Tombstone.NoteID}}">← back to deleted note</a>{{end}}
 </div>
+
+{{if .Tombstone}}
+<p class="dim">
+  Deleted <time datetime="{{.Tombstone.DeletedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.Tombstone.DeletedAt.Format "2006-01-02 15:04:05"}}</time>
+  · final revision {{.Tombstone.Revision}}
+</p>
+<p>
+  <button type="button" class="restorebtn" data-note-id="{{.Tombstone.NoteID}}" data-revision="{{.Tombstone.Revision}}">restore final revision</button>
+</p>
+{{end}}
 
 {{if .Unavailable}}
 <p class="empty-state dim">Revision history is not available on this server.</p>
@@ -15,12 +32,12 @@
   <tbody>
   {{range .Revisions}}
     <tr>
-      <td class="rev-num">{{.Revision}}</td>
+      <td><a class="rev-link" href="/revision/{{.NoteID}}?revision={{.Revision}}">{{.Revision}}</a></td>
       <td><span class="rev-op rev-op-{{.Op}}">{{.Op}}</span></td>
       <td>{{.Title}}</td>
       <td><code class="rev-hash">{{.ContentHash}}</code></td>
       <td><time datetime="{{.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{.Created.Format "2006-01-02 15:04:05"}}</time></td>
-      <td><button type="button" class="restorebtn" data-note-id="{{.NoteID}}" data-revision="{{.Revision}}">restore</button></td>
+      <td><button type="button" class="restorebtn" data-note-id="{{.NoteID}}" data-revision="{{.Revision}}">restore</button> <a class="rev-view" href="/revision/{{.NoteID}}?revision={{.Revision}}">view</a></td>
     </tr>
   {{end}}
   </tbody>

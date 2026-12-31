@@ -179,8 +179,8 @@ func TestIndexFiltersRenderAndReachStore(t *testing.T) {
 
 	body := rec.Body.String()
 	for _, want := range []string{
-		`name="project" placeholder="project" value="p"`,
-		`name="tags" placeholder="all tags (comma-separated)" value="a,b"`,
+		`name="project"`, `value="p"`,
+		`name="tags"`, `value="a,b"`,
 		`value="` + html.EscapeString(rawMetadata) + `"`,
 	} {
 		if !strings.Contains(body, want) {
@@ -428,6 +428,74 @@ func TestSearchPagePreservesFiltersAndExposesTimeInputs(t *testing.T) {
 		if !strings.Contains(body, `name="`+name+`"`) {
 			t.Errorf("search form does not expose %s", name)
 		}
+	}
+}
+
+func TestSearchFormUsesOneHtmxTriggerAndDatetimeLocal(t *testing.T) {
+	mux := newFilterServer(t, newFilterStore(1))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/search?q=x&created_after=2026-01-01T00:00:00Z", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	form := body
+	if start := strings.Index(form, `<form class="searchpage-controls"`); start >= 0 {
+		form = form[start:]
+		if end := strings.Index(form, "</form>"); end >= 0 {
+			form = form[:end]
+		}
+	}
+	if got := strings.Count(form, `hx-get="/frag/search"`); got != 1 {
+		t.Errorf("hx-get count = %d, want one form-level trigger; form=%s", got, form)
+	}
+	for _, want := range []string{
+		`hx-trigger="submit, search, keyup changed delay:250ms from:#sp-filters, change from:#sp-filters"`,
+		`type="datetime-local" name="created_after"`,
+		`value="2026-01-01T00:00:00"`,
+		`for="sp-q"`,
+		`for="sp-project"`,
+		`for="sp-tags"`,
+		`for="sp-metadata"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("search form missing %q", want)
+		}
+	}
+}
+
+func TestSearchDatetimeLocalReachesStore(t *testing.T) {
+	store := newFilterStore(1)
+	mux := newFilterServer(t, store)
+	values := url.Values{
+		"q":              {"hello"},
+		"kind":           {"keyword"},
+		"created_after":  {"2026-01-01T02:03"},
+		"updated_before": {"2026-02-03T04:05:06"},
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/frag/search?"+values.Encode(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	wantCreated := time.Date(2026, 1, 1, 2, 3, 0, 0, time.UTC)
+	wantUpdated := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	if !store.lastKeywordFilter.CreatedAfter.Equal(wantCreated) || !store.lastKeywordFilter.UpdatedBefore.Equal(wantUpdated) {
+		t.Fatalf("keyword filter = %#v", store.lastKeywordFilter)
+	}
+	push := rec.Header().Get("HX-Push-Url")
+	if push == "" {
+		t.Fatal("missing HX-Push-Url")
+	}
+	u, err := url.Parse(push)
+	if err != nil {
+		t.Fatalf("parse HX-Push-Url %q: %v", push, err)
+	}
+	if u.Path != "/search" || u.Query().Get("q") != "hello" || u.Query().Get("created_after") != "2026-01-01T02:03:00Z" {
+		t.Errorf("HX-Push-Url = %s, want canonical /search URL with filters", push)
+	}
+	if strings.Contains(push, "/frag/") {
+		t.Errorf("HX-Push-Url leaks fragment path: %s", push)
 	}
 }
 
