@@ -9,6 +9,22 @@ package store
 
 import "testing"
 
+func TestEscapeLikePattern(t *testing.T) {
+	cases := map[string]string{
+		"plain":  "plain",
+		"%":      `\%`,
+		"a_b":    `a\_b`,
+		`a\b`:    `a\\b`,
+		"50%_x":  `50\%\_x`,
+		"both%_": `both\%\_`,
+	}
+	for in, want := range cases {
+		if got := escapeLikePattern(in); got != want {
+			t.Errorf("escapeLikePattern(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestOrEmptyMap(t *testing.T) {
 	if got := orEmptyMap(nil); got == nil || len(got) != 0 {
 		t.Errorf("orEmptyMap(nil) = %#v, want an empty non-nil map", got)

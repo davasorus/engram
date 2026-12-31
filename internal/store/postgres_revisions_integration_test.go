@@ -7,6 +7,7 @@ package store_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -532,12 +533,12 @@ func TestPostgresPurgeRevisionsRetainsLatestAndTombstoned(t *testing.T) {
 	if len(goneRevs) != 1 || goneRevs[0].Revision != 2 || goneRevs[0].Op != core.RevisionDelete {
 		t.Fatalf("deleted revisions after purge = %+v", goneRevs)
 	}
-	removed, err := eng.Revision(ctx, gone.ID, 1)
+	removedRev, err := eng.Revision(ctx, gone.ID, 1)
 	if err != nil {
 		t.Fatalf("get purged revision: %v", err)
 	}
-	if removed != nil {
-		t.Fatalf("purged revision still present: %+v", removed)
+	if removedRev != nil {
+		t.Fatalf("purged revision still present: %+v", removedRev)
 	}
 
 	// A second identical purge has nothing eligible left.
@@ -551,5 +552,30 @@ func TestPostgresPurgeRevisionsRetainsLatestAndTombstoned(t *testing.T) {
 
 	if _, err := eng.PurgeHistory(ctx, time.Time{}); err == nil {
 		t.Fatal("expected zero cutoff to be rejected")
+	}
+
+	// Concurrent automatic retention runs serialize on the store's advisory
+	// lock. Exactly one caller may remove a given eligible row.
+	var wg sync.WaitGroup
+	removed := make(chan int, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := eng.PurgeHistory(ctx, time.Now().UTC().Add(-24*time.Hour))
+			if err != nil {
+				t.Errorf("concurrent purge: %v", err)
+			}
+			removed <- n
+		}()
+	}
+	wg.Wait()
+	close(removed)
+	total := 0
+	for n := range removed {
+		total += n
+	}
+	if total != 0 {
+		t.Fatalf("concurrent purge removed %d rows after prior purge, want 0", total)
 	}
 }

@@ -94,6 +94,14 @@ leave gaps in older history. Vectors are not stored in revisions; they are
 derived index data that restore and portability import rebuild through the
 configured embedder.
 
+Changesets `030-notes-search-tsvector`, `031-search-indexes`, and
+`032-jsonb-filter-indexes` (in `db/changelog/changes/006-search-indexes.yaml`)
+add the generated weighted `search_tsv` document, the pg_trgm title index, and
+`jsonb_path_ops` GIN indexes for tags and frontmatter. `checkSchema` requires
+`search_tsv`, so an engram build that expects it cannot start against an old
+schema. The old expression-based `idx_notes_fts` index is replaced by
+`idx_notes_search_tsv`.
+
 ## Migrations run automatically, everywhere
 
 | Path | How migrations run |

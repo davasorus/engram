@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/davasorus/engram/internal/core"
 )
 
 func TestRedactDSN_HidesPassword(t *testing.T) {
@@ -247,6 +252,93 @@ func TestCLI_PrintJSON_ErrorPath(t *testing.T) {
 	code := cliPrintJSON(badWriter, map[string]string{"key": "value"})
 	if code != 1 {
 		t.Fatalf("expected exit 1 for encode error, got %d", code)
+	}
+}
+
+type purgeRecorder struct {
+	*memStore
+	mu     sync.Mutex
+	calls  int
+	before time.Time
+}
+
+func newPurgeRecorder() *purgeRecorder { return &purgeRecorder{memStore: newMem()} }
+
+func (s *purgeRecorder) PurgeRevisions(_ context.Context, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.before = before
+	return 1, nil
+}
+
+func (s *purgeRecorder) snapshot() (int, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls, s.before
+}
+
+const purgeRecorderTestRetention = 24 * time.Hour
+
+func TestHistoryRetentionInterval(t *testing.T) {
+	cases := []struct {
+		retention time.Duration
+		want      time.Duration
+	}{
+		{time.Minute, time.Minute},
+		{4 * time.Hour, time.Hour},
+		{30 * 24 * time.Hour, 24 * time.Hour},
+	}
+	for _, tc := range cases {
+		if got := historyRetentionInterval(tc.retention); got != tc.want {
+			t.Errorf("historyRetentionInterval(%s) = %s, want %s", tc.retention, got, tc.want)
+		}
+	}
+}
+
+func TestRunHistoryRetentionPurgesImmediately(t *testing.T) {
+	st := newPurgeRecorder()
+	eng := core.NewEngine(st, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runHistoryRetention(ctx, eng, purgeRecorderTestRetention)
+		close(done)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		calls, _ := st.snapshot()
+		if calls > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	calls, before := st.snapshot()
+	if calls != 1 {
+		t.Fatalf("purge calls = %d, want 1", calls)
+	}
+	want := time.Now().Add(-purgeRecorderTestRetention)
+	if delta := before.Sub(want); delta < -time.Second || delta > time.Second {
+		t.Fatalf("purge cutoff = %s, want about %s", before, want)
+	}
+	cancel()
+	<-done
+}
+
+func TestRunHistoryRetentionStopsOnContextCancel(t *testing.T) {
+	st := newPurgeRecorder()
+	eng := core.NewEngine(st, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		runHistoryRetention(ctx, eng, time.Hour)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("retention loop did not stop")
 	}
 }
 

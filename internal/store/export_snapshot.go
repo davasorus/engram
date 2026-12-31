@@ -158,7 +158,7 @@ func (p *Postgres) exportBatch(ctx context.Context, tx pgx.Tx, req core.ExportRe
 func exportNotesPage(ctx context.Context, p *Postgres, tx pgx.Tx, filter core.NoteFilter, afterID string, limit int) ([]core.Note, error) {
 	where, args, next := filterSQL(filter, 1)
 	var sb strings.Builder
-	sb.WriteString(`SELECT ` + noteColumns + ` FROM notes`)
+	sb.WriteString(`SELECT ` + noteListColumns + ` FROM notes`)
 	conditions := where
 	if afterID != "" {
 		ph := fmt.Sprintf("$%d", next)
@@ -187,7 +187,7 @@ func exportNotesByIDs(ctx context.Context, p *Postgres, tx pgx.Tx, filter core.N
 	} else {
 		where += " AND id = ANY(" + idPh + ")"
 	}
-	q := `SELECT ` + noteColumns + ` FROM notes` + where + ` ORDER BY id ASC`
+	q := `SELECT ` + noteListColumns + ` FROM notes` + where + ` ORDER BY id ASC`
 	return p.scanManyTx(ctx, tx, q, args...)
 }
 

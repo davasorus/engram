@@ -276,6 +276,14 @@ and does not affect live note content. Example: `engram purge-history -before
 `-dry-run` reports the eligible revision count without deleting, and
 `-yes` bypasses the prompt.
 
+Set `ENGRAM_HISTORY_RETENTION` (or `-history-retention`) to a Go duration to
+enable automatic retention, for example `720h` for 30 days. It is disabled by
+default. At startup and then on a schedule, engram purges revisions older than
+the configured age using the same safety rules as `purge-history`: each note's
+latest revision and any tombstone-referenced revision are always preserved,
+and live notes are never changed. The schedule runs every quarter of the
+retention window, clamped between one minute and one day.
+
 JSONL exports are versioned, line-delimited records. The default export contains
 live notes only; `include=history` adds revision records and tombstone records.
 Embeddings are deliberately excluded and regenerated on import. Markdown export

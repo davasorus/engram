@@ -109,10 +109,12 @@ portability import rebuild vectors through the configured embedder. Both
 operations may run without an embedder; the restored note then enters the
 normal missing-vector backfill path.
 
-Retention is explicit. `PurgeRevisions` deletes revisions recorded before
-a cutoff, but always preserves each note's newest revision and the revision
-referenced by its tombstone. Purging is irreversible and does not change
-live note content.
+Retention is explicit by default. `PurgeRevisions` deletes revisions recorded
+before a cutoff, but always preserves each note's newest revision and the
+revision referenced by its tombstone. Purging is irreversible and does not
+change live note content. `ENGRAM_HISTORY_RETENTION` optionally schedules
+this same purge at startup and periodically, using a Go duration such as
+`720h`; unset or zero leaves retention manual.
 
 ### Frontmatter precedence
 

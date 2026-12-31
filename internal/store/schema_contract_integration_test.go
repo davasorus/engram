@@ -47,7 +47,18 @@ func testSchemaStatements(dims int) []string {
 		`CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding_generation ON notes(embedding_generation)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body))`,
+		// Weighted keyword search document (db/changelog 006). The generated
+		// column is immutable, so the expression must match the changelog.
+		`ALTER TABLE notes ADD COLUMN IF NOT EXISTS search_tsv tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', title), 'A') ||
+    setweight(to_tsvector('english', body), 'B')
+  ) STORED`,
+		`CREATE EXTENSION IF NOT EXISTS pg_trgm`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_search_tsv ON notes USING gin (search_tsv)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_title_trgm ON notes USING gin (lower(title) gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_tags_gin ON notes USING gin (tags jsonb_path_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_frontmatter_gin ON notes USING gin (frontmatter jsonb_path_ops)`,
 		// Revision history and tombstones (db/changelog 005). Revisions have
 		// no FK to notes so history outlives deletes. Vectors are excluded
 		// because they are a derived index and are regenerated on restore.

@@ -64,6 +64,10 @@ data:
   ENGRAM_DB_MIN_CONNS: ""
   ENGRAM_DB_CONN_MAX_LIFETIME: ""
   ENGRAM_DB_CONN_MAX_IDLE_TIME: ""
+  # Optional automatic history retention (Go duration, e.g. 720h for 30
+  # days). Empty disables it. The purge preserves each note's latest
+  # revision and any tombstone-referenced revision; live notes are unaffected.
+  ENGRAM_HISTORY_RETENTION: ""
   # Database identity. Password comes from the engram-db secret (step 1) —
   # by design there is no password field in this file.
   # Both pods run with hostNetwork: true (see below) — pods share the real

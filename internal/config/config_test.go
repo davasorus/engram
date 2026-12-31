@@ -192,6 +192,7 @@ func TestDefineFlags(t *testing.T) {
 	_ = os.Unsetenv("ENGRAM_DB_MIN_CONNS")
 	_ = os.Unsetenv("ENGRAM_DB_CONN_MAX_LIFETIME")
 	_ = os.Unsetenv("ENGRAM_DB_CONN_MAX_IDLE_TIME")
+	_ = os.Unsetenv("ENGRAM_HISTORY_RETENTION")
 
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	c := DefineFlags(fs)
@@ -236,6 +237,7 @@ func TestDefineFlags(t *testing.T) {
 		"-db-min-conns", "10",
 		"-db-conn-max-lifetime", "30m",
 		"-db-conn-max-idle-time", "10m",
+		"-history-retention", "72h",
 	})
 	if err != nil {
 		t.Fatalf("flag.Parse() error: %v", err)
@@ -270,6 +272,9 @@ func TestDefineFlags(t *testing.T) {
 	}
 	if c.ConnMaxIdleTime != 10*time.Minute {
 		t.Errorf("ConnMaxIdleTime = %v; want 10m", c.ConnMaxIdleTime)
+	}
+	if c.HistoryRetention != 72*time.Hour {
+		t.Errorf("HistoryRetention = %v; want 72h", c.HistoryRetention)
 	}
 }
 
@@ -503,12 +508,13 @@ func TestDefineFlagsWithEnvDefaults(t *testing.T) {
 	_ = os.Setenv("ENGRAM_DB_MIN_CONNS", "5")
 	_ = os.Setenv("ENGRAM_DB_CONN_MAX_LIFETIME", "1h")
 	_ = os.Setenv("ENGRAM_DB_CONN_MAX_IDLE_TIME", "30m")
+	_ = os.Setenv("ENGRAM_HISTORY_RETENTION", "48h")
 	defer func() {
 		for _, k := range []string{
 			"ENGRAM_DIMS", "ENGRAM_ADDR", "ENGRAM_EMBED_MODEL",
 			"ENGRAM_COMPLETE_MODEL", "ENGRAM_DB_MAX_CONNS",
 			"ENGRAM_DB_MIN_CONNS", "ENGRAM_DB_CONN_MAX_LIFETIME",
-			"ENGRAM_DB_CONN_MAX_IDLE_TIME",
+			"ENGRAM_DB_CONN_MAX_IDLE_TIME", "ENGRAM_HISTORY_RETENTION",
 			"ENGRAM_AUTH_TOKEN", "ENGRAM_ALLOW_UNAUTHENTICATED",
 			"ENGRAM_ALLOWED_HOSTS",
 		} {
@@ -550,6 +556,45 @@ func TestDefineFlagsWithEnvDefaults(t *testing.T) {
 	if c.ConnMaxIdleTime != 30*time.Minute {
 		t.Errorf("ConnMaxIdleTime = %v; want 30m", c.ConnMaxIdleTime)
 	}
+	if c.HistoryRetention != 48*time.Hour {
+		t.Errorf("HistoryRetention = %v; want 48h", c.HistoryRetention)
+	}
+}
+
+func TestHistoryRetentionValidation(t *testing.T) {
+	t.Run("negative is rejected", func(t *testing.T) {
+		c := &Config{Addr: "127.0.0.1:8088", Dims: 768, HistoryRetention: -time.Hour}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "ENGRAM_HISTORY_RETENTION") {
+			t.Fatalf("Validate() = %v, want retention error", err)
+		}
+	})
+	t.Run("malformed env is reported", func(t *testing.T) {
+		t.Setenv("ENGRAM_HISTORY_RETENTION", "soon")
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		c := DefineFlags(fs)
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		c.Resolve()
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "ENGRAM_HISTORY_RETENTION") {
+			t.Fatalf("Validate() = %v, want malformed duration error", err)
+		}
+	})
+	t.Run("explicit flag overrides malformed env", func(t *testing.T) {
+		t.Setenv("ENGRAM_HISTORY_RETENTION", "soon")
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		c := DefineFlags(fs)
+		if err := fs.Parse([]string{"-history-retention", "24h"}); err != nil {
+			t.Fatal(err)
+		}
+		c.Resolve()
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Validate() = %v", err)
+		}
+		if c.HistoryRetention != 24*time.Hour {
+			t.Fatalf("HistoryRetention = %v, want 24h", c.HistoryRetention)
+		}
+	})
 }
 
 func TestResolveProviderAuthAndDimensions(t *testing.T) {

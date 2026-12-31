@@ -117,6 +117,8 @@ services:
       ENGRAM_DB_MIN_CONNS: "${ENGRAM_DB_MIN_CONNS:-}"
       ENGRAM_DB_CONN_MAX_LIFETIME: "${ENGRAM_DB_CONN_MAX_LIFETIME:-}"
       ENGRAM_DB_CONN_MAX_IDLE_TIME: "${ENGRAM_DB_CONN_MAX_IDLE_TIME:-}"
+      # Optional automatic history retention (Go duration; empty disables).
+      ENGRAM_HISTORY_RETENTION: "${ENGRAM_HISTORY_RETENTION:-}"
     # No healthcheck here: it's baked into the image (see Dockerfile).
     # podman-compose mistranslates exec-form `test:` arrays into a
     # `/bin/sh -c '...'` invocation, and this image (distroless/static) has

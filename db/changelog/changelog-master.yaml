@@ -24,3 +24,6 @@ databaseChangeLog:
   - include:
       file: changes/005-revisions.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/006-search-indexes.yaml
+      relativeToChangelogFile: true
