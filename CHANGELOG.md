@@ -1,0 +1,21 @@
+# Changelog
+
+## [7.0.1](https://github.com/davasorus/engram/compare/v7.0.0...v7.0.1) (2026-12-31)
+
+
+### Bug fixes
+
+* **ci:** mark compose version for release-please ([#76](https://github.com/davasorus/engram/issues/76)) ([44616d9](https://github.com/davasorus/engram/commit/44616d9f6ddafcea1defa75e1e25464facdb6087))
+
+
+### Refactors
+
+* **core:** consolidate store contract and stream exports ([#70](https://github.com/davasorus/engram/issues/70)) ([e30cb88](https://github.com/davasorus/engram/commit/e30cb88fc1cdbb33430739fd9cb159abf4c96f8a))
+
+
+### Build / CI / deps
+
+* **deps:** bump actions/setup-node from 6 to 7 ([#75](https://github.com/davasorus/engram/issues/75)) ([2818dd9](https://github.com/davasorus/engram/commit/2818dd988df38fb85e23fa19140031d57ce181a6))
+* **deps:** bump katex from 0.19.1 to 0.19.2 in the npm-minor-patch group ([#74](https://github.com/davasorus/engram/issues/74)) ([dde6877](https://github.com/davasorus/engram/commit/dde6877d5ca1c81d59b644bf6ba26e34381e9be9))
+* **deps:** bump the go-minor-patch group with 2 updates ([#73](https://github.com/davasorus/engram/issues/73)) ([e1c04f7](https://github.com/davasorus/engram/commit/e1c04f7d25b3538a3c702d6367ab67544d8bf1f2))
+* replace custom release scripts with standard tooling ([#71](https://github.com/davasorus/engram/issues/71)) ([1da75f7](https://github.com/davasorus/engram/commit/1da75f71211118d7109985dfaeaae4172cc7e6bd))
