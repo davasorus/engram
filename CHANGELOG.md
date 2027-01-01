@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.4](https://github.com/davasorus/engram/compare/v7.1.3...v7.1.4) (2027-01-01)
+
+
+### Build / CI / deps
+
+* test migration upgrades and isolate the dev database ([#91](https://github.com/davasorus/engram/issues/91)) ([5ee9704](https://github.com/davasorus/engram/commit/5ee97041446589d8f7484e8ba901caec3600116f))
+
 ## [7.1.3](https://github.com/davasorus/engram/compare/v7.1.2...v7.1.3) (2027-01-01)
 
 
