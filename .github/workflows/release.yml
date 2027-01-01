@@ -2,8 +2,8 @@ name: release
 
 # Publishing pipeline, triggered by a release-please tag. The order is
 # deliberate: CI gates the release; images are built and attested; the exact
-# versioned images are smoke-tested; only then are :latest tags promoted and
-# the GitHub release populated with binaries and deploy artifacts.
+# versioned images are smoke-tested; GoReleaser publishes the release; only
+# then, if this is the newest tag, are :latest tags promoted.
 on:
   push:
     tags:
@@ -25,7 +25,7 @@ jobs:
     secrets:
       COVERALLS_TOKEN: ${{ secrets.COVERALLS_TOKEN }}
 
-  # ---- BUILD: versioned images only; :latest is promoted after smoke. ----
+  # ---- BUILD: versioned images only; :latest is promoted after release. ----
   build:
     needs: verify
     runs-on: ubuntu-latest
@@ -37,16 +37,33 @@ jobs:
       attestations: write
     outputs:
       version: ${{ steps.version.outputs.version }}
-      engram_image: ${{ steps.engram-meta.outputs.tags }}
-      migrate_image: ${{ steps.migrate-meta.outputs.tags }}
+      engram_digest: ${{ steps.engram-image.outputs.digest }}
+      migrate_digest: ${{ steps.migrate-image.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      # Fail before publishing anything when the tag does not match the
+      # version-pinned deploy files. release-please updates these together;
+      # a hand-created or mismatched tag must not publish an image pair that
+      # no deployment file references.
       - name: version
         id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        env:
+          TAG_VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG_VERSION#v}
+          release_version=$(jq -r '.["."]' .release-please-manifest.json)
+          test "$version" = "$release_version"
+          env_version=$(sed -n 's/^ENGRAM_VERSION=\([0-9][0-9.]*\) .*/\1/p' compose/.env.example)
+          test "$version" = "$env_version"
+          for image in engram engram-migrate; do
+            kube_version=$(sed -n "s#.*ghcr.io/davasorus/${image}:\\([0-9][0-9.]*\\).*#\\1#p" kube/engram.yaml)
+            test "$version" = "$kube_version"
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v4
 
@@ -150,42 +167,23 @@ jobs:
           version: ${{ needs.build.outputs.version }}
           pull: "true"
 
-  # ---- PROMOTE: only after smoke passes. ----
-  promote:
-    needs: [build, smoke]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      packages: write
-    steps:
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Copy the already-tested manifest to :latest instead of rebuilding or
-      # moving individual platform images. This preserves both the digest and
-      # provenance of the exact pair that passed smoke.
-      - name: promote engram to latest
+      # The version tag identifies an image; -version proves the binary inside
+      # it was stamped with that same release rather than a stale build cache.
+      - name: verify image binary version
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          docker buildx imagetools create \
-            --tag ghcr.io/davasorus/engram:latest \
-            "ghcr.io/davasorus/engram:${VERSION}"
+          set -euo pipefail
+          actual=$(docker run --rm "ghcr.io/davasorus/engram:${VERSION}" -version)
+          echo "$actual"
+          [[ "$actual" == "engram ${VERSION} ("* ]] || {
+            echo "image binary version does not match ${VERSION}" >&2
+            exit 1
+          }
 
-      - name: promote migrate to latest
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          docker buildx imagetools create \
-            --tag ghcr.io/davasorus/engram-migrate:latest \
-            "ghcr.io/davasorus/engram-migrate:${VERSION}"
-
-  # ---- PUBLISH: only after both images are built, smoke-tested, and promoted. ----
+  # ---- PUBLISH: only after both images are built and smoke-tested. ----
   release:
-    needs: [build, smoke, promote]
+    needs: [build, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -215,3 +213,63 @@ jobs:
           args: release --clean --skip=docker
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---- PROMOTE: only after the GitHub release exists and tests passed. ----
+  # A failed release must not leave :latest pointing at an unpublished
+  # version, and re-running an older tag must not move :latest backwards.
+  promote:
+    needs: [build, smoke, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    # Serialize promotions so concurrent tags cannot interleave the
+    # "is this the newest tag?" check with the tag move.
+    concurrency:
+      group: promote-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: check this is the newest release tag
+        id: newest
+        run: |
+          set -euo pipefail
+          newest=$(git tag -l 'v*' | sort -V | tail -n 1)
+          echo "newest tag is $newest"
+          if [[ "$newest" != "$GITHUB_REF_NAME" ]]; then
+            echo "skipping :latest promotion for older tag $GITHUB_REF_NAME"
+            echo "promote=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "promote=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.newest.outputs.promote == 'true'
+
+      - uses: docker/login-action@v4
+        if: steps.newest.outputs.promote == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Copy the already-tested manifests by digest instead of rebuilding.
+      # This preserves both architecture manifests and provenance.
+      - name: promote tested images to latest
+        if: steps.newest.outputs.promote == 'true'
+        env:
+          ENGRAM_DIGEST: ${{ needs.build.outputs.engram_digest }}
+          MIGRATE_DIGEST: ${{ needs.build.outputs.migrate_digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag ghcr.io/davasorus/engram:latest \
+            "ghcr.io/davasorus/engram@${ENGRAM_DIGEST}"
+          docker buildx imagetools create \
+            --tag ghcr.io/davasorus/engram-migrate:latest \
+            "ghcr.io/davasorus/engram-migrate@${MIGRATE_DIGEST}"

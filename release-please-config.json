@@ -27,9 +27,7 @@
         { "type": "test", "section": "Tests" },
         { "type": "build", "section": "Build / CI / deps" },
         { "type": "ci", "section": "Build / CI / deps" },
-        { "type": "chore", "section": "Build / CI / deps" },
-        { "type": "schema", "section": "Schema / migrations" },
-        { "type": "db", "section": "Schema / migrations" }
+        { "type": "chore", "section": "Build / CI / deps" }
       ]
     }
   },

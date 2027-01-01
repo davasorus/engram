@@ -12,6 +12,7 @@ HTTP 200
 jsonpath "$.status" == "ok"
 
 GET {{base}}/api/stats
+Authorization: Bearer {{token}}
 HTTP 200
 [Asserts]
 jsonpath "$.notes_missing_vector" isInteger

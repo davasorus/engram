@@ -424,9 +424,13 @@ The tag triggers `.github/workflows/release.yml`, which:
 1. Runs the same CI workflow against the tagged commit.
 2. Builds and attests both multi-arch images.
 3. Smoke-tests the exact versioned image pair.
-4. Promotes those tested images to `latest`.
-5. Runs GoReleaser to attach binaries, checksums, SBOMs, and deploy artifacts
+4. Runs GoReleaser to attach binaries, checksums, SBOMs, and deploy artifacts
    to the existing draft, then publishes it.
+5. Promotes those tested images to `latest`, but only when the tag is the
+   newest release tag. An older re-run cannot move `latest` backwards.
+
+If any step fails, `latest` is left at the previous published release. The
+versioned images may still exist in GHCR before the release is published.
 
 The images are:
 
@@ -436,8 +440,8 @@ The images are:
   [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
 
 ```bash
-podman pull ghcr.io/davasorus/engram:0.4.0
-podman pull ghcr.io/davasorus/engram-migrate:0.4.0
+podman pull ghcr.io/davasorus/engram:7.1.0
+podman pull ghcr.io/davasorus/engram-migrate:7.1.0
 ```
 
 To upgrade a running deployment to a new release, see
