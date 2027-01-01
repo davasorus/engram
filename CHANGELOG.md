@@ -1,5 +1,18 @@
 # Changelog
 
+## [7.1.2](https://github.com/davasorus/engram/compare/v7.1.1...v7.1.2) (2027-01-01)
+
+
+### Bug fixes
+
+* **ci:** harden release pipeline and verification ([#83](https://github.com/davasorus/engram/issues/83)) ([79b1b19](https://github.com/davasorus/engram/commit/79b1b19a41dbca620a6ddc0efbec34da5f63c9f8))
+
+
+### Build / CI / deps
+
+* **deps:** bump github.com/jackc/pgx/v5 ([#86](https://github.com/davasorus/engram/issues/86)) ([77f5a35](https://github.com/davasorus/engram/commit/77f5a35f8a79534f6298f224b00ed5575d581ed6))
+* **deps:** bump katex from 0.19.2 to 0.19.4 in the npm-minor-patch group ([#85](https://github.com/davasorus/engram/issues/85)) ([7697abb](https://github.com/davasorus/engram/commit/7697abbf70a61828a3d3c05809ed1484fa6a16d9))
+
 ## [7.1.1](https://github.com/davasorus/engram/compare/v7.1.0...v7.1.1) (2027-01-01)
 
 
