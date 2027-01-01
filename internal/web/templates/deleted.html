@@ -1,0 +1,18 @@
+{{define "title"}}Deleted: {{.Tombstone.Title}} — engram{{end}}
+{{define "content"}}
+<div class="history-head">
+  <h1>Deleted <span class="dim">{{.Tombstone.Title}}</span>{{if .Tombstone.Project}} <span class="project-badge" title="project scope">{{.Tombstone.Project}}</span>{{end}}</h1>
+  <a href="/">← back to memory</a>
+</div>
+<p class="dim">
+  Deleted <time datetime="{{.Tombstone.DeletedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.Tombstone.DeletedAt.Format "2006-01-02 15:04:05"}}</time>
+  · final revision {{.Tombstone.Revision}}
+</p>
+<p>
+  <button type="button" class="restorebtn" data-note-id="{{.Tombstone.NoteID}}" data-revision="{{.Revision.Revision}}">restore revision {{.Revision.Revision}}</button>
+  <a class="dim" href="/history/{{.Tombstone.NoteID}}">history</a>
+</p>
+<h2>Final snapshot</h2>
+<div class="rendered">{{rendermdproject .Revision.Body .Revision.Project}}</div>
+{{end}}
+{{template "base" .}}

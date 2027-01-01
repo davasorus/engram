@@ -94,6 +94,23 @@ leave gaps in older history. Vectors are not stored in revisions; they are
 derived index data that restore and portability import rebuild through the
 configured embedder.
 
+Changesets `030-notes-search-tsvector`, `031-search-indexes`, and
+`032-jsonb-filter-indexes` (in `db/changelog/changes/006-search-indexes.yaml`)
+add the generated weighted `search_tsv` document, the pg_trgm title index, and
+`jsonb_path_ops` GIN indexes for tags and frontmatter. `checkSchema` requires
+`search_tsv`, so an engram build that expects it cannot start against an old
+schema. The old expression-based `idx_notes_fts` index is replaced by
+`idx_notes_search_tsv`.
+
+Changesets `033-note-chunks` and `034-note-chunk-dimensions` (in
+`db/changelog/changes/007-note-chunks.yaml`) add the derived heading-aware
+chunk index. `note_chunks` has a foreign key to `notes` with `ON DELETE
+CASCADE`, so deleting a note removes its chunks. Its `embedding` column uses
+the same `ENGRAM_DIMS` width as `notes.embedding`; changeset 034 mirrors the
+notes-width migration and clears chunk vectors on a width change, so run a
+full re-embed after changing `ENGRAM_DIMS`. `checkSchema` requires the table
+and validates its vector width, so engram fails fast against an old schema.
+
 ## Migrations run automatically, everywhere
 
 | Path | How migrations run |

@@ -1,0 +1,69 @@
+# Search and filter indexes.
+#
+# DB-1/DB-2: list and keyword queries no longer read the vector column. Keyword
+# ranking uses a stored generated tsvector with title weighted above body.
+# DB-2: pg_trgm supports the title substring match without a full table scan.
+# DB-3: jsonb_path_ops GIN indexes support tag and metadata containment filters.
+databaseChangeLog:
+  - changeSet:
+      id: 030-notes-search-tsvector
+      author: engram
+      comment: generated weighted full-text document for keyword search
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - columnExists:
+                tableName: notes
+                columnName: search_tsv
+      changes:
+        - sql:
+            sql: >
+              ALTER TABLE notes ADD COLUMN search_tsv tsvector
+              GENERATED ALWAYS AS (
+                setweight(to_tsvector('english', title), 'A') ||
+                setweight(to_tsvector('english', body), 'B')
+              ) STORED
+      rollback:
+        - sql:
+            sql: ALTER TABLE notes DROP COLUMN IF EXISTS search_tsv
+
+  - changeSet:
+      id: 031-search-indexes
+      author: engram
+      comment: replace the inline expression FTS index and add trigram title matching
+      changes:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              CREATE EXTENSION IF NOT EXISTS pg_trgm;
+              DROP INDEX IF EXISTS idx_notes_fts;
+              CREATE INDEX IF NOT EXISTS idx_notes_search_tsv ON notes USING gin (search_tsv);
+              CREATE INDEX IF NOT EXISTS idx_notes_title_trgm ON notes USING gin (lower(title) gin_trgm_ops);
+      rollback:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_notes_title_trgm;
+              DROP INDEX IF EXISTS idx_notes_search_tsv;
+              CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body));
+
+  - changeSet:
+      id: 032-jsonb-filter-indexes
+      author: engram
+      comment: GIN indexes for tag and frontmatter containment filters
+      changes:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              CREATE INDEX IF NOT EXISTS idx_notes_tags_gin ON notes USING gin (tags jsonb_path_ops);
+              CREATE INDEX IF NOT EXISTS idx_notes_frontmatter_gin ON notes USING gin (frontmatter jsonb_path_ops);
+      rollback:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_notes_frontmatter_gin;
+              DROP INDEX IF EXISTS idx_notes_tags_gin;

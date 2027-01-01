@@ -326,7 +326,11 @@ func shapeSearchResults(hits []core.SearchHit, in searchIn) []searchResult {
 			if limit <= 0 {
 				limit = defaultExcerptChars
 			}
-			result.Note.Excerpt = truncateContext(n.Body, limit)
+			source := n.Body
+			if n.Excerpt != "" {
+				source = n.Excerpt
+			}
+			result.Note.Excerpt = truncateContext(source, limit)
 		}
 		if includeLinks {
 			result.Note.Links = n.Links

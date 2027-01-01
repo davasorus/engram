@@ -171,6 +171,15 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	eng := newEngine(st, cfg)
 	mcpAdapter := emcp.NewWithVersion(eng, cfg.MCPTools, version)
 
+	// Retention runs for every server mode and stops when run returns, so a
+	// stdio session does not leave a purge goroutine behind.
+	if cfg.HistoryRetention > 0 {
+		retentionCtx, stopRetention := context.WithCancel(ctx)
+		defer stopRetention()
+		log.Printf("engram: automatic history retention enabled (older than %s)", cfg.HistoryRetention)
+		go runHistoryRetention(retentionCtx, eng, cfg.HistoryRetention)
+	}
+
 	// Stdio mode: expose ONLY the MCP server over stdin/stdout (for clients
 	// that spawn the process as a subprocess).
 	if cfg.Stdio {
@@ -230,6 +239,47 @@ func run(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			return 1
 		}
 		return 0
+	}
+}
+
+// historyRetentionInterval keeps the purge cadence proportional to the
+// retention window: short windows are checked often, long windows at most
+// daily. The startup purge handles downtime that elapsed between runs.
+func historyRetentionInterval(retention time.Duration) time.Duration {
+	interval := retention / 4
+	if interval < time.Minute {
+		interval = time.Minute
+	}
+	if interval > 24*time.Hour {
+		interval = 24 * time.Hour
+	}
+	return interval
+}
+
+// runHistoryRetention purges history once at startup and then on a schedule.
+// It never changes live notes; the store's purge predicate preserves each
+// note's newest revision and any tombstone-referenced revision.
+func runHistoryRetention(ctx context.Context, eng *core.Engine, retention time.Duration) {
+	purge := func() {
+		n, err := eng.PurgeHistory(ctx, time.Now().Add(-retention))
+		if err != nil {
+			log.Printf("history retention: %v", err)
+			return
+		}
+		if n > 0 {
+			log.Printf("history retention: purged %d revisions", n)
+		}
+	}
+	purge()
+	ticker := time.NewTicker(historyRetentionInterval(retention))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			purge()
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

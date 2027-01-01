@@ -23,7 +23,9 @@ replaces that chain with a normal service and a database.
   shared between host and container. There is nothing to coordinate or
   corrupt.
 - **Real vector search.** Embeddings live in Postgres through pgvector, with
-  an HNSW index. KNN search runs in SQL and scales past brute force.
+  an HNSW index. KNN search runs in SQL and scales past brute force. Semantic
+  retrieval combines heading-aware note chunks with whole-note vectors, so a
+  long note can be found by its best matching section.
 - **One service, two interfaces.** MCP and REST are thin adapters over one
   core engine. The two interfaces cannot drift apart.
 - **Declared stack.** engram and Postgres are both containers in compose and
@@ -276,6 +278,14 @@ and does not affect live note content. Example: `engram purge-history -before
 `-dry-run` reports the eligible revision count without deleting, and
 `-yes` bypasses the prompt.
 
+Set `ENGRAM_HISTORY_RETENTION` (or `-history-retention`) to a Go duration to
+enable automatic retention, for example `720h` for 30 days. It is disabled by
+default. At startup and then on a schedule, engram purges revisions older than
+the configured age using the same safety rules as `purge-history`: each note's
+latest revision and any tombstone-referenced revision are always preserved,
+and live notes are never changed. The schedule runs every quarter of the
+retention window, clamped between one minute and one day.
+
 JSONL exports are versioned, line-delimited records. The default export contains
 live notes only; `include=history` adds revision records and tombstone records.
 Embeddings are deliberately excluded and regenerated on import. Markdown export
@@ -365,7 +375,8 @@ that belongs to the note itself remains in the markdown body.
 - If you change the embedding model to a different width, you must migrate
   the `vector(N)` column and re-embed all notes (`POST /api/reembed?full=1`).
   Re-embedding without `full=1` backfills notes that have no vector or whose
-  vector was produced by an older embedding model/generation.
+  vector was produced by an older embedding model/generation. It also repairs
+  notes whose heading-aware chunk index is missing or stale.
 - The `pgdata` volume is the backup unit. The whole vault lives there.
 
 ## AI usage

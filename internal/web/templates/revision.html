@@ -1,0 +1,45 @@
+{{define "title"}}Revision {{.Revision.Revision}}: {{.Revision.Title}} — engram{{end}}
+{{define "content"}}
+<div class="history-head">
+  <h1>
+    Revision {{.Revision.Revision}} <span class="dim">{{.Revision.Title}}</span>
+    {{if .Revision.Project}} <span class="project-badge" title="project scope">{{.Revision.Project}}</span>{{end}}
+  </h1>
+  <div class="note-head-right">
+    {{if .Note}}<a class="historybtn" href="/history/{{.Revision.NoteID}}">history</a>{{else}}<a class="historybtn" href="/deleted/{{.Revision.NoteID}}">deleted note</a>{{end}}
+    {{if .Note}}<a class="editbtn" href="/note/{{.Revision.NoteID}}">current note</a>{{end}}
+  </div>
+</div>
+<p class="dim">
+  <span class="rev-op rev-op-{{.Revision.Op}}">{{.Revision.Op}}</span>
+  · <time datetime="{{.Revision.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{.Revision.Created.Format "2006-01-02 15:04:05"}}</time>
+  · <code>{{.Revision.ContentHash}}</code>
+</p>
+{{if .Previous}}
+  {{if .DiffTooLarge}}
+  <p class="empty-state dim">This revision is too large to diff in the browser. The complete snapshot is shown below.</p>
+  {{else if .Diff}}
+  <h2>Changes from revision {{.Previous.Revision}}</h2>
+  <div class="diff" role="region" aria-label="Changes from revision {{.Previous.Revision}}" tabindex="0">
+    <table class="diff-table">
+      <tbody>
+      {{range .Diff}}
+        <tr class="diff-{{.Kind}}">
+          <td class="diff-num">{{if .OldNo}}{{.OldNo}}{{end}}</td>
+          <td class="diff-num">{{if .NewNo}}{{.NewNo}}{{end}}</td>
+          <td class="diff-sign">{{if eq .Kind "add"}}+{{else if eq .Kind "del"}}−{{else}} {{end}}</td>
+          <td class="diff-text"><pre>{{.Text}}</pre></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{if not .DiffChanged}}<p class="dim">Only metadata changed; the body is identical.</p>{{end}}
+  {{end}}
+{{else}}
+<p class="dim">This is the first retained revision; there is no earlier snapshot to compare.</p>
+{{end}}
+<h2>Snapshot</h2>
+<div class="rendered">{{rendermdproject .Revision.Body .Revision.Project}}</div>
+{{end}}
+{{template "base" .}}

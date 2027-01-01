@@ -44,6 +44,7 @@ type Config struct {
 	_minConns            int // internal, used for flag binding
 	ConnMaxLifetime      time.Duration
 	ConnMaxIdleTime      time.Duration
+	HistoryRetention     time.Duration // automatic revision purge age; 0 disables
 	dsnFromParts         bool          // DSN was assembled from ENGRAM_DB_* and needs sslmode validation
 	fs                   *flag.FlagSet // parsed flags, used to know which env defaults were overridden
 	envBindings          []envBinding  // env-derived defaults that must not be silently ignored
@@ -76,6 +77,7 @@ func DefineFlags(fs *flag.FlagSet) *Config {
 	c.bindEnvInt(fs, "db-min-conns", "ENGRAM_DB_MIN_CONNS", 0, "min idle Postgres pool connections", &c._minConns)
 	c.bindEnvDuration(fs, "db-conn-max-lifetime", "ENGRAM_DB_CONN_MAX_LIFETIME", 0, "max lifetime of a pooled connection", &c.ConnMaxLifetime)
 	c.bindEnvDuration(fs, "db-conn-max-idle-time", "ENGRAM_DB_CONN_MAX_IDLE_TIME", 0, "max idle time of a pooled connection", &c.ConnMaxIdleTime)
+	c.bindEnvDuration(fs, "history-retention", "ENGRAM_HISTORY_RETENTION", 0, "purge history older than this duration (0 disables)", &c.HistoryRetention)
 	return c
 }
 
@@ -189,6 +191,9 @@ func (c *Config) Validate() error {
 	}
 	if c.EmbedDimensions > 0 && c.EmbedDimensions != c.Dims {
 		return fmt.Errorf("ENGRAM_EMBED_DIMENSIONS (%d) must equal ENGRAM_DIMS (%d) or be 0; otherwise writes fail with a vector-width mismatch", c.EmbedDimensions, c.Dims)
+	}
+	if c.HistoryRetention < 0 {
+		return fmt.Errorf("ENGRAM_HISTORY_RETENTION must not be negative, got %s", c.HistoryRetention)
 	}
 	for _, u := range append(append([]string{}, c.EmbedURLs...), c.CompleteURLs...) {
 		if strings.TrimSpace(u) == "" {

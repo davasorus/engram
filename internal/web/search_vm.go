@@ -29,7 +29,7 @@ func toVMs(hits []core.SearchHit) []SearchVM {
 			ID:       h.Note.ID,
 			Project:  h.Note.Project,
 			Title:    cleanTitle(h.Note.Title),
-			Excerpt:  excerpt(h.Note.Body, 160),
+			Excerpt:  searchResultExcerpt(h.Note, 160),
 			Kind:     h.Kind,
 			Score:    h.Score,
 			Strength: strengthPct(h.Score, h.Kind),
@@ -101,6 +101,14 @@ var (
 	mdNoiseRe     = regexp.MustCompile("[#*`>\\[\\]]+")
 	wsRe          = regexp.MustCompile(`\s+`)
 )
+
+// searchResultExcerpt prefers the matched section from search over the full body.
+func searchResultExcerpt(n core.Note, nchars int) string {
+	if n.Excerpt != "" {
+		return excerpt(n.Excerpt, nchars)
+	}
+	return excerpt(n.Body, nchars)
+}
 
 // excerpt produces a clean one-line snippet: drop YAML frontmatter, a leading
 // duplicated title heading, and markdown punctuation, then collapse whitespace.

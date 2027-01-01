@@ -86,7 +86,8 @@ func TestHistory_RendersRevisionRows(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		`href="/note/engram/roadmap"`,
-		`>2</td>`,
+		`href="/revision/engram/roadmap?revision=2"`,
+		`>2</a>`,
 		`rev-op-update`,
 		`rev-op-create`,
 		`Roadmap v2`,
@@ -98,6 +99,7 @@ func TestHistory_RendersRevisionRows(t *testing.T) {
 		`data-revision="2"`,
 		`data-revision="1"`,
 		`class="restorebtn"`,
+		`>view</a>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("history page missing %q", want)

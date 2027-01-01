@@ -141,7 +141,7 @@ func (p *Postgres) checkSchema(ctx context.Context) error {
 	}
 	// Verify columns this engram version depends on. Add to this list when a
 	// migration introduces a column the code requires.
-	required := []string{"id", "project", "title", "body", "embedding", "embedding_model", "embedding_generation"}
+	required := []string{"id", "project", "title", "body", "embedding", "embedding_model", "embedding_generation", "search_tsv"}
 	for _, col := range required {
 		var exists bool
 		if err := p.pool.QueryRow(ctx, `
@@ -157,7 +157,7 @@ SELECT EXISTS (
 				"(see docs/MIGRATIONS.md) before starting engram", col)
 		}
 	}
-	for _, table := range []string{"note_revisions", "note_tombstones", "embedding_meta"} {
+	for _, table := range []string{"note_revisions", "note_tombstones", "embedding_meta", "note_chunks"} {
 		var exists bool
 		if err := p.pool.QueryRow(ctx, `
 SELECT EXISTS (
@@ -191,6 +191,21 @@ WHERE attrelid = 'notes'::regclass AND attname = 'embedding'`).Scan(&width)
 		return fmt.Errorf("ENGRAM_DIMS=%d does not match notes.embedding vector(%d); "+
 			"run Liquibase with -Ddims=%d to migrate the schema before starting engram "+
 			"(changing width clears vectors)", p.dims, width, p.dims)
+	}
+	// note_chunks is a derived vector index; a width mismatch is just as
+	// fatal as the notes column and needs the same migration.
+	var chunkWidth int
+	err = p.pool.QueryRow(ctx, `
+SELECT atttypmod
+FROM pg_attribute
+WHERE attrelid = 'note_chunks'::regclass AND attname = 'embedding'`).Scan(&chunkWidth)
+	if err != nil {
+		return fmt.Errorf("schema chunk vector-width check failed: %w", err)
+	}
+	if chunkWidth != p.dims {
+		return fmt.Errorf("ENGRAM_DIMS=%d does not match note_chunks.embedding vector(%d); "+
+			"run Liquibase with -Ddims=%d to migrate the schema before starting engram "+
+			"(changing width clears vectors)", p.dims, chunkWidth, p.dims)
 	}
 	return nil
 }
@@ -276,6 +291,9 @@ ON CONFLICT (id) DO UPDATE SET
 	}
 
 	if err := replaceLinks(ctx, tx, n); err != nil {
+		return err
+	}
+	if err := replaceChunks(ctx, tx, n); err != nil {
 		return err
 	}
 	if !n.SkipRevision {
@@ -448,6 +466,9 @@ WHERE id=$1 AND title=$5 AND body=$6`,
 		return false, nil
 	}
 	if err := replaceLinks(ctx, tx, n); err != nil {
+		return false, err
+	}
+	if err := replaceChunks(ctx, tx, n); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)
@@ -843,8 +864,23 @@ WHERE r.recorded_at < $1
   )`
 
 func (p *Postgres) PurgeRevisions(ctx context.Context, before time.Time) (int, error) {
-	tag, err := p.pool.Exec(ctx, `DELETE FROM note_revisions r `+purgeEligibilitySQL, before)
+	tx, err := p.pool.Begin(ctx)
 	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Multiple engram instances may run automatic retention at once. The
+	// transaction-scoped advisory lock makes them take turns instead of
+	// scanning and deleting the same history concurrently. It does not block
+	// ordinary note writes, which only use per-note locks.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('history_retention', 0))`); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM note_revisions r `+purgeEligibilitySQL, before)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
@@ -876,10 +912,15 @@ func (p *Postgres) Get(ctx context.Context, id string) (*core.Note, error) {
 	return n, nil
 }
 
-// noteColumns is the exact column list scanOne/scanMany decode. The final
-// column is the vector rendered as text so SQL NULL can be distinguished from
-// an actual value. Every query feeding those scanners must use this list.
+// noteColumns is the full row decoded by Get, including the vector rendered
+// as text so SQL NULL can be distinguished from an actual value.
 const noteColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding::text,''),COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0)"
+
+// noteListColumns is the DB-1 list/export projection. Vectors are large
+// derived values only Get needs; list, keyword, re-embed pagination, and
+// export paths deliberately leave them in Postgres instead of reading and
+// parsing them just to discard them.
+const noteListColumns = "id,COALESCE(project,'') AS project,title,body,frontmatter,tags,content_hash,created,updated,COALESCE(embedding_model,'unknown'),COALESCE(embedding_generation,0)"
 
 func (p *Postgres) scanOne(ctx context.Context, q string, args ...any) (*core.Note, error) {
 	return scanOneRow(p.pool.QueryRow(ctx, q, args...))
@@ -1061,7 +1102,7 @@ func (p *Postgres) ListFiltered(ctx context.Context, q core.ListQuery) ([]core.N
 	}
 	where, args, next := filterSQL(q.Filter, 1)
 	var sb strings.Builder
-	sb.WriteString(`SELECT ` + noteColumns + ` FROM notes`)
+	sb.WriteString(`SELECT ` + noteListColumns + ` FROM notes`)
 	sb.WriteString(where)
 	if q.After != nil {
 		// (updated,id) keyset comparison: strictly older, or same instant
@@ -1114,7 +1155,7 @@ func (p *Postgres) ListAfter(ctx context.Context, afterID string, limit int) ([]
 		limit = 100
 	}
 	rows, err := p.pool.Query(ctx, `
-SELECT `+noteColumns+`
+SELECT `+noteListColumns+`
 FROM notes
 WHERE id > $1
 ORDER BY id ASC
@@ -1140,9 +1181,8 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 		var (
 			n        core.Note
 			fm, tags []byte
-			vector   string
 		)
-		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &vector, &n.EmbeddingModel, &n.EmbeddingGeneration); err != nil {
+		if err := rows.Scan(&n.ID, &n.Project, &n.Title, &n.Body, &fm, &tags, &n.ContentHash, &n.Created, &n.Updated, &n.EmbeddingModel, &n.EmbeddingGeneration); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(fm, &n.Frontmatter); err != nil {
@@ -1150,9 +1190,6 @@ func (p *Postgres) scanMany(rows pgx.Rows) ([]core.Note, error) {
 		}
 		if err := json.Unmarshal(tags, &n.Tags); err != nil {
 			return nil, fmt.Errorf("unmarshal tags: %w", err)
-		}
-		if err := decodeVector(vector, &n); err != nil {
-			return nil, err
 		}
 		out = append(out, n)
 	}
@@ -1460,22 +1497,24 @@ func (p *Postgres) KeywordSearchFiltered(ctx context.Context, f core.NoteFilter,
 	if limit <= 0 {
 		limit = 20
 	}
-	// The query text is $1; structured filters follow it, then LIMIT.
-	where, args, next := filterSQL(f, 2)
-	args = append([]any{q}, args...)
+	// The query text is $1 and the escaped title pattern is $2; structured
+	// filters follow them, then LIMIT. Escaping keeps % and _ literal instead
+	// of letting them turn into wildcards that match every note.
+	where, args, next := filterSQL(f, 3)
+	args = append([]any{strings.ToLower(q), "%" + escapeLikePattern(strings.ToLower(q)) + "%"}, args...)
 	limitPh := fmt.Sprintf("$%d", next)
 	args = append(args, limit)
-	base := `(to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', $1)
-   OR lower(title) LIKE '%' || lower($1) || '%')`
+	base := `(search_tsv @@ plainto_tsquery('english', $1)
+   OR lower(title) LIKE $2 ESCAPE E'\\')`
 	if where == "" {
 		where = " WHERE " + base
 	} else {
 		where += " AND " + base
 	}
 	sql := `
-SELECT ` + noteColumns + `
+SELECT ` + noteListColumns + `
 FROM notes` + where + `
-ORDER BY ts_rank(to_tsvector('english', title || ' ' || body), plainto_tsquery('english', $1)) DESC
+ORDER BY ts_rank(search_tsv, plainto_tsquery('english', $1)) DESC
 LIMIT ` + limitPh
 	rows, err := p.pool.Query(ctx, sql, args...)
 	if err != nil {
@@ -1515,6 +1554,15 @@ ORDER BY n.title`, key, idOrTitle, hint)
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+// escapeLikePattern quotes LIKE metacharacters so a user query is matched
+// literally. The query is passed through lower() on both sides, and the
+// pattern uses a backslash escape, matching the ESCAPE clause above.
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	return strings.ReplaceAll(s, `_`, `\_`)
 }
 
 func orEmptyMap(m map[string]any) map[string]any {

@@ -1261,12 +1261,24 @@ func TestSearchSummaryModeIsOptIn(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=shared&kind=keyword&include_body=false&excerpt_chars=20", nil))
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=shared&kind=keyword&include_body=false", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
 	var summary []struct {
 		Note map[string]any `json:"note"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if excerpt, _ := summary[0].Note["excerpt"].(string); excerpt == "" {
+		t.Fatal("summary missing default excerpt")
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/search?q=shared&kind=keyword&include_body=false&excerpt_chars=20", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
 		t.Fatal(err)

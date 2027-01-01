@@ -74,6 +74,9 @@ func (e *Engine) Reindex(ctx context.Context, id string) error {
 		n.EmbeddingModel = model
 		n.EmbeddingGeneration = gen
 	}
+	n.Chunks = e.embedChunksForWrite(ctx, n.Title,
+		chunksFor(n.Body, n.Vector, n.EmbeddingModel, n.EmbeddingGeneration))
+	n.ChunksSet = true
 	n.Links = parseLinks(n.Body, n.Project)
 	n.ContentHash = hashBody(n.Body)
 	n.SkipRevision = true
@@ -206,7 +209,8 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 	}
 	if identical {
 		// Same content but a missing/stale vector: repair only the derived
-		// index state. Content and timestamps stay untouched.
+		// index state. This includes the chunk index when present. Content and
+		// timestamps stay untouched.
 		v, err := e.embedder.Embed(ctx, embedText(in.Title, in.Body))
 		if err != nil {
 			// The content itself is unchanged, so don't write it again. Still
@@ -225,6 +229,9 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		existing.Vector = v
 		existing.EmbeddingModel = embedModel
 		existing.EmbeddingGeneration = embedGen
+		existing.Chunks = e.embedChunksForWrite(ctx, existing.Title,
+			chunksFor(existing.Body, v, embedModel, embedGen))
+		existing.ChunksSet = true
 		existing.SkipRevision = true
 		existing.Expect = in.Expect
 		existing.ExpectedEmbeddingModel = embedModel
@@ -274,6 +281,12 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		}
 	}
 
+	chunks, chunksSet := []NoteChunk(nil), false
+	if existing == nil || !contentUnchanged {
+		chunks = e.embedChunksForWrite(ctx, in.Title,
+			chunksFor(in.Body, vector, vectorModel, vectorGen))
+		chunksSet = true
+	}
 	n := Note{
 		ID:                  id,
 		Project:             in.Project,
@@ -283,6 +296,8 @@ func (e *Engine) Write(ctx context.Context, in WriteInput) (*Note, error) {
 		Tags:                tags,
 		Links:               parseLinks(in.Body, in.Project),
 		ContentHash:         hash,
+		Chunks:              chunks,
+		ChunksSet:           chunksSet,
 		Vector:              vector,
 		EmbeddingModel:      vectorModel,
 		EmbeddingGeneration: vectorGen,
@@ -823,14 +838,73 @@ func (e *Engine) SearchFiltered(ctx context.Context, f NoteFilter, query string,
 	return hits, nil
 }
 
-// semanticSearch runs vector retrieval. Project-only calls use the original
-// store method so scoping and backend-specific behavior stay unchanged;
-// richer filters use the filtered variant.
+// semanticSearch runs vector retrieval. The heading-aware chunk index and
+// the note-level vector are both queried: chunk hits provide a precise
+// matching-section excerpt, while the note vector protects recall for
+// queries best answered by the whole note. Results are merged best-per-note
+// and sorted by score. Stores without ChunkStore use note vectors only.
 func (e *Engine) semanticSearch(ctx context.Context, f NoteFilter, query []float32, limit int) ([]SearchHit, error) {
-	if onlyProjectFilter(f) {
-		return e.store.SearchSemantic(ctx, f.Project, query, limit)
+	var chunkHits []SearchHit
+	if chunks, ok := e.store.(ChunkStore); ok {
+		hits, err := chunks.SearchChunks(ctx, f, query, limit)
+		if err != nil {
+			return nil, err
+		}
+		chunkHits = hits
 	}
-	return e.store.SearchSemanticFiltered(ctx, f, query, limit)
+	var noteHits []SearchHit
+	var err error
+	if onlyProjectFilter(f) {
+		noteHits, err = e.store.SearchSemantic(ctx, f.Project, query, limit)
+	} else {
+		noteHits, err = e.store.SearchSemanticFiltered(ctx, f, query, limit)
+	}
+	if err != nil {
+		if len(chunkHits) > 0 {
+			return chunkHits, nil
+		}
+		return nil, err
+	}
+	if len(chunkHits) == 0 {
+		return noteHits, nil
+	}
+	return mergeChunkAndNoteHits(chunkHits, noteHits, limit), nil
+}
+
+// mergeChunkAndNoteHits deduplicates by note ID. A note vector and a chunk
+// vector live in different score distributions, so the chunk score only
+// decides ranking; the returned excerpt always comes from the best matching
+// section when a chunk exists. The output is ordered by descending score.
+func mergeChunkAndNoteHits(chunkHits, noteHits []SearchHit, limit int) []SearchHit {
+	byID := make(map[string]SearchHit, len(chunkHits)+len(noteHits))
+	for _, h := range noteHits {
+		byID[h.Note.ID] = h
+	}
+	for _, h := range chunkHits {
+		if existing, ok := byID[h.Note.ID]; !ok {
+			byID[h.Note.ID] = h
+		} else {
+			if h.Score > existing.Score {
+				existing.Score = h.Score
+			}
+			existing.Note.Excerpt = h.Note.Excerpt
+			byID[h.Note.ID] = existing
+		}
+	}
+	out := make([]SearchHit, 0, len(byID))
+	for _, h := range byID {
+		out = append(out, h)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Note.ID < out[j].Note.ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func (e *Engine) keyword(ctx context.Context, f NoteFilter, query string, limit int) ([]SearchHit, error) {
@@ -904,6 +978,11 @@ func (e *Engine) hybrid(ctx context.Context, f NoteFilter, query string, limit i
 			f = &fused{note: n}
 			byID[n.ID] = f
 			order = append(order, n.ID)
+		}
+		// Preserve a semantic match's section excerpt even when the
+		// keyword side contributed the note first.
+		if f.note.Excerpt == "" && n.Excerpt != "" {
+			f.note.Excerpt = n.Excerpt
 		}
 		f.score += 1.0 / float64(hybridRRFK+rank)
 	}
@@ -1036,7 +1115,8 @@ func (e *Engine) Summarize(ctx context.Context, id string) (string, error) {
 func (e *Engine) Reembed(ctx context.Context, full bool) (int, error) {
 	// Re-embedding must observe a model change even when this process has
 	// not written or searched since startup; otherwise stale vectors would
-	// not be selected for the cheap missing/stale backfill.
+	// not be selected for the cheap missing/stale backfill. It also repairs
+	// notes whose derived heading-aware chunk index is absent or stale.
 	if _, _, err := e.embeddingState(ctx); err != nil {
 		return 0, fmt.Errorf("resolve embedding state: %w", err)
 	}
@@ -1096,6 +1176,9 @@ func (e *Engine) reembedVector(ctx context.Context, note Note) (bool, error) {
 	note.Vector = v
 	note.EmbeddingModel = e.embedModel
 	note.EmbeddingGeneration = e.embedGen
+	note.Chunks = e.embedChunksForWrite(ctx, note.Title,
+		chunksFor(note.Body, v, e.embedModel, e.embedGen))
+	note.ChunksSet = true
 	note.ExpectedEmbeddingModel = e.embedModel
 	note.Links = parseLinks(note.Body, note.Project)
 	return e.store.UpdateVector(ctx, note)
@@ -1105,7 +1188,7 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 	if _, _, err := e.embeddingState(ctx); err != nil {
 		return 0, fmt.Errorf("resolve embedding state: %w", err)
 	}
-	ids, err := e.store.MissingVectorIDs(ctx)
+	ids, err := e.missingReembedIDs(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -1148,6 +1231,39 @@ func (e *Engine) reembedMissing(ctx context.Context) (int, error) {
 		return n, err
 	}
 	return n, nil
+}
+
+// missingReembedIDs combines notes with a missing/stale note vector and
+// notes whose derived chunk index is absent or stale. MissingChunkIDs is
+// optional so simple Store implementations keep working.
+func (e *Engine) missingReembedIDs(ctx context.Context) ([]string, error) {
+	ids, err := e.store.MissingVectorIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	chunks, ok := e.store.(ChunkStore)
+	if !ok {
+		return ids, nil
+	}
+	chunkIDs, err := chunks.MissingChunkIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(ids)+len(chunkIDs))
+	out := make([]string, 0, len(ids)+len(chunkIDs))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range chunkIDs {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 const reembedConcurrency = 10
@@ -1279,4 +1395,45 @@ func hashBody(body string) string {
 // embedText combines title and body so the title contributes to the embedding.
 func embedText(title, body string) string {
 	return title + "\n\n" + body
+}
+
+// chunksFor splits title/body into heading-aware sections and prepares
+// chunk vectors. For a single-chunk note the note-level vector is reused;
+// multi-chunk notes must be embedded per chunk by the caller.
+func chunksFor(body string, noteVector []float32, model string, generation int64) []NoteChunk {
+	chunks := SplitNoteChunks(body)
+	if len(chunks) == 0 {
+		return nil
+	}
+	if len(chunks) == 1 {
+		chunks[0].Vector = append([]float32(nil), noteVector...)
+		chunks[0].Model = model
+		chunks[0].Generation = generation
+		return chunks
+	}
+	return chunks
+}
+
+// embedChunksForWrite returns chunks only if every chunk embedding succeeds.
+// Any failure drops the whole chunk index so stale/partial chunks are never
+// written; the note's fallback vector remains the degraded semantic path.
+func (e *Engine) embedChunksForWrite(ctx context.Context, title string, chunks []NoteChunk) []NoteChunk {
+	if len(chunks) <= 1 {
+		// Empty body means there is no chunk index; leave it empty. A
+		// non-empty single-chunk note already carries the note vector.
+		return chunks
+	}
+	out := make([]NoteChunk, len(chunks))
+	copy(out, chunks)
+	for i := range out {
+		v, err := e.embedder.Embed(ctx, ChunkVectorText(title, out[i]))
+		if err != nil {
+			log.Printf("core: embed chunk %d of %q: %v; saving without chunk index", i, title, err)
+			return nil
+		}
+		out[i].Vector = v
+		out[i].Model = e.embedModel
+		out[i].Generation = e.embedGen
+	}
+	return out
 }

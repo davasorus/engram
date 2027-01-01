@@ -47,7 +47,18 @@ func testSchemaStatements(dims int) []string {
 		`CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding_generation ON notes(embedding_generation)`,
 		`CREATE INDEX IF NOT EXISTS idx_notes_embedding ON notes USING hnsw (embedding vector_cosine_ops)`,
-		`CREATE INDEX IF NOT EXISTS idx_notes_fts ON notes USING gin (to_tsvector('english', title || ' ' || body))`,
+		// Weighted keyword search document (db/changelog 006). The generated
+		// column is immutable, so the expression must match the changelog.
+		`ALTER TABLE notes ADD COLUMN IF NOT EXISTS search_tsv tsvector
+  GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', title), 'A') ||
+    setweight(to_tsvector('english', body), 'B')
+  ) STORED`,
+		`CREATE EXTENSION IF NOT EXISTS pg_trgm`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_search_tsv ON notes USING gin (search_tsv)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_title_trgm ON notes USING gin (lower(title) gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_tags_gin ON notes USING gin (tags jsonb_path_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_notes_frontmatter_gin ON notes USING gin (frontmatter jsonb_path_ops)`,
 		// Revision history and tombstones (db/changelog 005). Revisions have
 		// no FK to notes so history outlives deletes. Vectors are excluded
 		// because they are a derived index and are regenerated on restore.
@@ -78,6 +89,21 @@ func testSchemaStatements(dims int) []string {
 		`CREATE INDEX IF NOT EXISTS idx_note_revisions_note_revision ON note_revisions(note_id, revision DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_note_revisions_recorded_at ON note_revisions(recorded_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_note_tombstones_deleted_at ON note_tombstones(deleted_at)`,
+		// Derived heading-aware chunk index (db/changelog 007). ON DELETE
+		// CASCADE means deleting a note always removes its chunks.
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS note_chunks (
+  note_id TEXT NOT NULL,
+  ordinal INT NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  embedding vector(%d),
+  embedding_model TEXT NOT NULL DEFAULT 'unknown',
+  embedding_generation BIGINT NOT NULL DEFAULT 0,
+  CONSTRAINT pk_note_chunks PRIMARY KEY (note_id, ordinal),
+  CONSTRAINT fk_note_chunks_note FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE)`, dims),
+		`CREATE INDEX IF NOT EXISTS idx_note_chunks_note ON note_chunks(note_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_note_chunks_embedding ON note_chunks USING hnsw (embedding vector_cosine_ops)`,
 	}
 }
 
@@ -160,7 +186,7 @@ func schemaFingerprint(ctx context.Context, cfg *pgx.ConnConfig) ([]string, erro
 	}
 	defer func() { _ = conn.Close(ctx) }()
 
-	tables := []string{"notes", "links", "embedding_meta", "note_revisions", "note_tombstones"}
+	tables := []string{"notes", "links", "embedding_meta", "note_revisions", "note_tombstones", "note_chunks"}
 	queries := []struct {
 		name string
 		sql  string
