@@ -9,9 +9,11 @@ on:
   # in public repositories that have no Actions event policy allowing it,
   # which makes the workflow fail at startup before any job is created.
   #
-  # workflow_run executes the trusted default-branch copy of this file. Only
-  # the Dependabot manifests are read from the PR; PR scripts and workflows
-  # are never executed, and the PAT is limited to the final push step.
+  # workflow_run executes the trusted default-branch copy of this file. The
+  # unprivileged ci workflow builds the candidate asset tree from the
+  # Dependabot manifests. This workflow only downloads and commits that
+  # artifact; it never executes PR code, and the PAT is limited to the final
+  # push step.
   workflow_run:
     workflows: ["ci"]
     types: [completed]
@@ -33,20 +35,15 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      # Resolve the PR from the workflow run's head branch and SHA, then
-      # require it to be a same-repository Dependabot PR at that exact SHA.
-      # The pull_requests array on workflow_run is not reliable, so query the
-      # API instead.
+      # Require a same-repository Dependabot PR at the exact workflow-run
+      # head SHA; head branches and PR numbers alone are not sufficient.
       - name: Resolve Dependabot PR
         id: pr
         env:
@@ -73,30 +70,79 @@ jobs:
           fi
           echo "found=true" >>"${GITHUB_OUTPUT}"
 
-      # Copy only the dependency manifests from the PR. The vendoring script
-      # and all other executed code come from the trusted default branch.
-      - name: Refresh vendored assets
+      # The candidate was produced by the unprivileged ci run for this exact
+      # workflow-run head SHA. The artifact name includes that SHA so a
+      # different run cannot substitute its output.
+      - name: Check candidate artifact
+        id: artifact
         if: steps.pr.outputs.found == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "${HEAD_SHA}"
-          git show "${HEAD_SHA}:package.json" > package.json
-          git show "${HEAD_SHA}:package-lock.json" > package-lock.json
-          npm ci --ignore-scripts
-          node scripts/vendor-web-assets.mjs
+          artifact_name="vendored-assets-${HEAD_SHA}"
+          found="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.name == "'"${artifact_name}"'" and .expired == false)] | length')"
+          if [[ "${found}" == 0 ]]; then
+            echo "candidate artifact not found; skipping"
+            echo "found=false" >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "found=true" >>"${GITHUB_OUTPUT}"
 
-      # A PAT (not GITHUB_TOKEN) so the push starts a fresh CI run on the new
-      # head commit; GITHUB_TOKEN-created pushes do not trigger workflows.
-      # Only this final step receives the PAT.
+      - name: Download candidate artifact
+        if: steps.artifact.outputs.found == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: vendored-assets-${{ github.event.workflow_run.head_sha }}
+          path: ${{ runner.temp }}/vendored-assets
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # Validate the artifact before it enters the commit. These bytes come
+      # from an untrusted CI run, so only regular files and directories are
+      # accepted; no artifact content is ever executed. We intentionally do
+      # not hardcode the vendored filename set here: package upgrades may
+      # legitimately add or remove assets (for example, KaTeX fonts).
       - name: Commit refreshed assets
-        if: steps.pr.outputs.found == 'true'
+        if: steps.artifact.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PAT }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          CANDIDATE: ${{ runner.temp }}/vendored-assets
         run: |
           set -euo pipefail
+          for required in \
+            htmx.min.js \
+            alpine.min.js \
+            mermaid.min.js \
+            katex/katex.min.js \
+            katex/katex.min.css; do
+            test -f "${CANDIDATE}/${required}"
+            test ! -L "${CANDIDATE}/${required}"
+          done
+          test -d "${CANDIDATE}/katex/fonts"
+          test ! -L "${CANDIDATE}/katex/fonts"
+
+          while IFS= read -r -d '' path; do
+            rel="${path#"${CANDIDATE}/"}"
+            if [[ -L "${path}" ]]; then
+              echo "artifact contains a symlink: ${rel}" >&2
+              exit 1
+            fi
+            if [[ ! -f "${path}" && ! -d "${path}" ]]; then
+              echo "unexpected artifact entry: ${rel}" >&2
+              exit 1
+            fi
+          done < <(find "${CANDIDATE}" -mindepth 1 -print0)
+
+          rm -rf internal/web/static
+          mkdir -p internal/web/static
+          cp -a "${CANDIDATE}/." internal/web/static/
+
           if [[ -z "$(git status --porcelain -- internal/web/static)" ]]; then
             echo "vendored assets already current"
             exit 0

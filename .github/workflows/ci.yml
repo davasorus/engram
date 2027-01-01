@@ -71,16 +71,48 @@ jobs:
       # Re-vendor everything and fail on any diff. This covers htmx, alpine,
       # mermaid, and KaTeX through the single package.json manifest instead
       # of a separate bespoke drift script.
-      - name: vendored assets are current
+      #
+      # Generation is separate from the drift check so Dependabot PRs also
+      # publish the candidate tree even when this check fails. The
+      # privileged refresh workflow only downloads and commits that artifact;
+      # it never runs npm or PR-provided code.
+      - name: generate vendored assets
+        id: generate-vendored-assets
         run: |
           npm ci
           npm run assets
+
+      - name: detect vendored asset drift
+        id: drift
+        run: |
           if [[ -n "$(git status --porcelain -- internal/web/static)" ]]; then
+            echo "changed=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "changed=false" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: vendored assets are current
+        run: |
+          if [[ "${{ steps.drift.outputs.changed }}" == "true" ]]; then
             echo "vendored assets are stale; run 'npm run assets' and commit the result" >&2
             git status --short -- internal/web/static
             git diff -- internal/web/static
             exit 1
           fi
+
+      - name: upload refreshed assets candidate
+        if: >-
+          always() &&
+          steps.generate-vendored-assets.outcome == 'success' &&
+          steps.drift.outputs.changed == 'true' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.user.login == 'dependabot[bot]'
+        uses: actions/upload-artifact@v7
+        with:
+          name: vendored-assets-${{ github.event.pull_request.head.sha }}
+          path: internal/web/static
+          retention-days: 1
+          if-no-files-found: error
 
       # release-please updates these together through extra-files. Enforce
       # the invariant here so a missed extra-file or hand edit fails in CI,
