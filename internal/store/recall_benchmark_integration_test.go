@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,9 +21,9 @@ import (
 )
 
 // TestRecallBenchmark compares note-level retrieval with heading-aware chunk
-// retrieval against a real embedding provider and a throwaway 1024-dim
-// pgvector container. It is intentionally opt-in: CI has no provider and the
-// normal tests use deterministic fake embedders.
+// retrieval against a real embedding provider and a throwaway pgvector
+// container. It is intentionally opt-in: CI has no provider and the normal
+// tests use deterministic fake embedders.
 //
 // Run with the same gateway config as the local stack:
 //
@@ -103,11 +102,13 @@ func TestRecallBenchmark(t *testing.T) {
 		if err != nil {
 			t.Fatalf("baseline search: %v", err)
 		}
-		chunks, err := st.SearchChunks(ctx, core.NoteFilter{Project: "recall"}, query, k)
+		// Measure the shipped semantic-search path, including its chunk/note
+		// merge and excerpt selection, rather than duplicating merge logic in
+		// the benchmark. A divergence here would make the result misleading.
+		combined, err := eng.Search(ctx, "recall", fixture.Query, k, "semantic")
 		if err != nil {
-			t.Fatalf("chunk search: %v", err)
+			t.Fatalf("engine search: %v", err)
 		}
-		combined := recallMerge(chunks, baseline, k)
 
 		baseOK := recallAtK(baseline, fixture.WantID, k)
 		chunkOK := recallAtK(combined, fixture.WantID, k)
@@ -174,28 +175,30 @@ func recallTopics() []recallTopic {
 }
 
 func recallFixtures() []recallQuery {
-	// All sections stay in the same broad topic area, while the answer is a
-	// single short section among many longer ones. The note-level vector is
-	// therefore dominated by non-answer text; chunk retrieval has a chance to
-	// surface the precise section.
+	// Each note is a long runbook with one short answer section and many
+	// unrelated filler sections. Titles and filler are deliberately identical
+	// across notes so the note-level vector is diluted by non-answer text.
+	// Chunk retrieval can surface the precise section without that dilution.
+	// This is a synthetic needle-in-a-runbook benchmark, not a sample of the
+	// operator's vault or a guarantee of a fixed production recall gain.
 	topics := recallTopics()
 	out := make([]recallQuery, 0, len(topics))
 	for i, topic := range topics {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# %s\n\n", topic.title)
+		b.WriteString("# Operations runbook\n\n")
 		for j := 0; j < 12; j++ {
 			if j == i%12 {
 				fmt.Fprintf(&b, "## Detailed finding\n\n%s: %s.\n\n", topic.subject, topic.detail)
 				continue
 			}
-			fmt.Fprintf(&b, "## %s operations %d\n\n", topic.subject, j+1)
+			fmt.Fprintf(&b, "## Routine operations %d\n\n", j+1)
 			for k := 0; k < 5; k++ {
-				fmt.Fprintf(&b, "%s runbook note %d.%d: routine %s handling, review, and operational follow-up. ", topic.subject, j+1, k+1, topic.title)
+				b.WriteString("Routine service checks, deployment follow-up, ownership review, and standard operating procedures. ")
 			}
 			b.WriteString("\n\n")
 		}
 		out = append(out, recallQuery{
-			Title:  topic.title,
+			Title:  "Operations runbook",
 			Query:  topic.query,
 			WantID: fmt.Sprintf("recall/note-%02d", i),
 			Body:   b.String(),
@@ -221,29 +224,6 @@ func recallRatio(got, total int) float64 {
 		return 0
 	}
 	return float64(got) / float64(total)
-}
-
-// recallMerge mirrors Engine.semanticSearch's merge without exporting the
-// internal helper: note-level hits first, then chunk hits replace on ties.
-func recallMerge(chunkHits, noteHits []core.SearchHit, limit int) []core.SearchHit {
-	byID := make(map[string]core.SearchHit, len(chunkHits)+len(noteHits))
-	for _, h := range noteHits {
-		byID[h.Note.ID] = h
-	}
-	for _, h := range chunkHits {
-		if existing, ok := byID[h.Note.ID]; !ok || h.Score >= existing.Score {
-			byID[h.Note.ID] = h
-		}
-	}
-	out := make([]core.SearchHit, 0, len(byID))
-	for _, h := range byID {
-		out = append(out, h)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out
 }
 
 // Keep the benchmark's query set large enough to catch retrieval regressions
