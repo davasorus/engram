@@ -12,10 +12,12 @@
 #
 # NOT covered by dependabot (no ecosystem for raw k8s manifests):
 #   - kube/engram.yaml — its pgvector image must be kept in sync with
-#     compose/compose.yml by hand when a compose PR lands.
-#   - `with: version:` pins inside workflow steps (e.g. goreleaser-action's
-#     `version: "~> v2"`) — dependabot bumps the *action* ref only. Tool
-#     binaries that can be Go modules belong in tools/go.mod instead.
+#     compose/compose.yml by hand when a compose PR lands; CI enforces it
+#     via the "compose and kube use the same pgvector digest" check.
+#   - `with: version:` pins inside workflow steps. Dependabot bumps action
+#     refs only, so the GoReleaser version is repeated in ci.yml and
+#     release.yml and must be changed in both places together. Tool binaries
+#     that can be Go modules belong in tools/go.mod instead.
 #   - the `go` directive in go.mod (toolchain) — tracked via the golang
 #     builder image bump in the Dockerfile instead.
 #

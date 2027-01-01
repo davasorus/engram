@@ -28,6 +28,7 @@ integration:
 
 lint:
 	go tool -modfile=tools/go.mod golangci-lint run ./...
+	go tool -modfile=tools/go.mod golangci-lint run --build-tags integration ./...
 
 fmt:
 	gofmt -w .
@@ -41,4 +42,9 @@ assets:
 
 drift:
 	npm ci && npm run assets
-	git diff --exit-code -- internal/web/static
+	@if [ -n "$$(git status --porcelain -- internal/web/static)" ]; then \
+		git status --short -- internal/web/static; \
+		git diff -- internal/web/static; \
+		echo "vendored assets are stale" >&2; \
+		exit 1; \
+	fi
