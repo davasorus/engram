@@ -426,8 +426,9 @@ The tag triggers `.github/workflows/release.yml`, which:
 3. Smoke-tests the exact versioned image pair.
 4. Runs GoReleaser to attach binaries, checksums, SBOMs, and deploy artifacts
    to the existing draft, then publishes it.
-5. Promotes those tested images to `latest`, but only when the tag is the
-   newest release tag. An older re-run cannot move `latest` backwards.
+5. Promotes those tested images to `latest` and marks the GitHub release as
+   latest, but only when the tag is the newest release tag. An older re-run
+   cannot move `latest` backwards.
 
 If any step fails, `latest` is left at the previous published release. The
 versioned images may still exist in GHCR before the release is published.

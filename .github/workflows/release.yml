@@ -222,7 +222,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write # mark the GitHub release as latest
       packages: write
     # Serialize promotions so concurrent tags cannot interleave the
     # "is this the newest tag?" check with the tag move.
@@ -273,3 +273,11 @@ jobs:
           docker buildx imagetools create \
             --tag ghcr.io/davasorus/engram-migrate:latest \
             "ghcr.io/davasorus/engram-migrate@${MIGRATE_DIGEST}"
+
+      # GoReleaser publishes with make_latest: false, so the GitHub release
+      # marker is moved here, under the same newest-tag check as the images.
+      - name: mark the GitHub release as latest
+        if: steps.newest.outputs.promote == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest
