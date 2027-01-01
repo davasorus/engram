@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.0](https://github.com/davasorus/engram/compare/v7.0.2...v7.1.0) (2027-01-01)
+
+
+### Features
+
+* add chunk retrieval, search indexes, and history retention ([#79](https://github.com/davasorus/engram/issues/79)) ([8bc6c0a](https://github.com/davasorus/engram/commit/8bc6c0a55f9e41a5da3de5e7c9a860510d44a14f))
+
 ## [7.0.2](https://github.com/davasorus/engram/compare/v7.0.1...v7.0.2) (2026-12-31)
 
 
