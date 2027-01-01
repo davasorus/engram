@@ -189,7 +189,7 @@ spec:
       # host/port aligned with ENGRAM_DB_HOST/ENGRAM_DB_PORT in engram-config.
       initContainers:
         - name: migrate
-          image: ghcr.io/davasorus/engram-migrate:7.1.0 # x-release-please-version
+          image: ghcr.io/davasorus/engram-migrate:7.1.1 # x-release-please-version
           imagePullPolicy: Always
           args:
             - "--changelog-file=changelog/changelog-master.yaml"
@@ -212,7 +212,7 @@ spec:
               value: "$(ENGRAM_DB_PASSWORD)"
       containers:
         - name: engram
-          image: ghcr.io/davasorus/engram:7.1.0 # x-release-please-version
+          image: ghcr.io/davasorus/engram:7.1.1 # x-release-please-version
           imagePullPolicy: Always
           envFrom:
             - configMapRef: { name: engram-config }
