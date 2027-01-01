@@ -407,6 +407,10 @@ func (m *memStore) UpdateVector(_ context.Context, n core.Note) (bool, error) {
 	cur.Vector = append([]float32(nil), n.Vector...)
 	cur.EmbeddingModel = n.EmbeddingModel
 	cur.EmbeddingGeneration = n.EmbeddingGeneration
+	if n.ChunksSet {
+		cur.Chunks = append([]core.NoteChunk(nil), n.Chunks...)
+		cur.ChunksSet = true
+	}
 	cur.Links = append([]string(nil), n.Links...)
 	m.notes[n.ID] = cur
 	return true, nil

@@ -274,6 +274,15 @@ func shapeSearchSummaries(hits []core.SearchHit, excerptChars int) []searchHitSu
 		notes[i] = h.Note
 	}
 	shaped := shapeNoteSummaries(notes, excerptChars)
+	limit := excerptChars
+	if limit <= 0 {
+		limit = 200
+	}
+	for i, h := range hits {
+		if h.Note.Excerpt != "" {
+			shaped[i].Excerpt = excerptText(h.Note.Excerpt, limit)
+		}
+	}
 	out := make([]searchHitSummary, len(hits))
 	for i, h := range hits {
 		out[i] = searchHitSummary{Note: shaped[i], Score: h.Score, Kind: h.Kind}

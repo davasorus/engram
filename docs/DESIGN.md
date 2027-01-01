@@ -156,18 +156,21 @@ resurrect it on the next patch.
   tries that one first next time. This lets a secondary provider stand in
   when the primary is down, for example when a local LM Studio instance
   restarts.
-- **Semantic search**: the engine embeds the query, ranks all note vectors
-  by cosine similarity, and returns the top-k results with scores,
-  resolvable to full markdown.
+- **Semantic search**: the engine embeds the query and queries both the
+  heading-aware chunk index and whole-note vectors. Chunk hits provide the
+  best matching section as the excerpt; whole-note vectors protect recall for
+  queries better answered by the full note. Results are merged best-per-note,
+  ranked by cosine similarity, and resolvable to full markdown.
 - **Keyword search**: Postgres GIN full-text search acts as a complementary
   exact-match path.
 - **Sync**: because content lives in the database, the write path updates
   the body, hash, and vector atomically. There is no separate file to
   drift. A reembed operation can rebuild vectors, for example after you
   change embedding models. By default, `POST /api/reembed` only backfills
-  notes with no vector yet (written while the embedder was down); add
-  `?full=1` to rebuild every note's vector unconditionally, for example
-  after a model change. The CLI mirrors this with `engram reembed [-full]`.
+  notes with no vector yet (written while the embedder was down) and notes
+  whose chunk index is missing or stale; add `?full=1` to rebuild every
+  note's vector and chunk index unconditionally, for example after a model
+  change. The CLI mirrors this with `engram reembed [-full]`.
 - **Cross-link suggestions**: `mem_suggest_links` (and
   `GET /api/notes/{id}/suggestions`) reuse the note's own vector to find
   other notes that are semantically close but not yet linked. This gives

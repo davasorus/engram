@@ -23,7 +23,9 @@ replaces that chain with a normal service and a database.
   shared between host and container. There is nothing to coordinate or
   corrupt.
 - **Real vector search.** Embeddings live in Postgres through pgvector, with
-  an HNSW index. KNN search runs in SQL and scales past brute force.
+  an HNSW index. KNN search runs in SQL and scales past brute force. Semantic
+  retrieval combines heading-aware note chunks with whole-note vectors, so a
+  long note can be found by its best matching section.
 - **One service, two interfaces.** MCP and REST are thin adapters over one
   core engine. The two interfaces cannot drift apart.
 - **Declared stack.** engram and Postgres are both containers in compose and
@@ -373,7 +375,8 @@ that belongs to the note itself remains in the markdown body.
 - If you change the embedding model to a different width, you must migrate
   the `vector(N)` column and re-embed all notes (`POST /api/reembed?full=1`).
   Re-embedding without `full=1` backfills notes that have no vector or whose
-  vector was produced by an older embedding model/generation.
+  vector was produced by an older embedding model/generation. It also repairs
+  notes whose heading-aware chunk index is missing or stale.
 - The `pgdata` volume is the backup unit. The whole vault lives there.
 
 ## AI usage

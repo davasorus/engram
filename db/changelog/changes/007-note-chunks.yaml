@@ -1,0 +1,117 @@
+# Heading-aware semantic chunks.
+#
+# Each note's body remains the source of truth. note_chunks is a derived
+# embedding index: a write replaces all of a note's chunks in the same
+# transaction, and deletes cascade. Search groups chunk hits by note and the
+# best matching chunk becomes the returned excerpt.
+#
+# Liquibase supplies ${dims} from ENGRAM_DIMS (changes/003). Changeset 034
+# keeps the derived chunk column on that width; 033 deliberately creates it
+# at the fixed initial width used by 001 so its checksum stays stable.
+databaseChangeLog:
+  - changeSet:
+      id: 033-note-chunks
+      author: engram
+      comment: derived heading-aware chunks with their own embedding index
+      preConditions:
+        - onFail: MARK_RAN
+        - not:
+            - tableExists:
+                tableName: note_chunks
+      changes:
+        - createTable:
+            tableName: note_chunks
+            columns:
+              - column:
+                  name: note_id
+                  type: TEXT
+                  constraints:
+                    nullable: false
+                    references: notes(id)
+                    foreignKeyName: fk_note_chunks_note
+                    deleteCascade: true
+              - column:
+                  name: ordinal
+                  type: INT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: heading
+                  type: TEXT
+                  defaultValue: ""
+                  constraints:
+                    nullable: false
+              - column:
+                  name: text
+                  type: TEXT
+                  constraints:
+                    nullable: false
+              - column:
+                  name: content_hash
+                  type: TEXT
+                  defaultValue: ""
+                  constraints:
+                    nullable: false
+              - column:
+                  name: embedding_model
+                  type: TEXT
+                  defaultValue: "unknown"
+                  constraints:
+                    nullable: false
+              - column:
+                  name: embedding_generation
+                  type: BIGINT
+                  defaultValueNumeric: 0
+                  constraints:
+                    nullable: false
+        - addPrimaryKey:
+            tableName: note_chunks
+            columnNames: note_id, ordinal
+            constraintName: pk_note_chunks
+        - sql:
+            sql: ALTER TABLE note_chunks ADD COLUMN embedding vector(768)
+        - sql:
+            sql: CREATE INDEX idx_note_chunks_embedding ON note_chunks USING hnsw (embedding vector_cosine_ops)
+        - createIndex:
+            tableName: note_chunks
+            indexName: idx_note_chunks_note
+            columns:
+              - column: { name: note_id }
+      rollback:
+        - dropTable: { tableName: note_chunks }
+
+  # A width change clears notes vectors in changeset 020, so the derived
+  # chunk vectors must be cleared and resized in lockstep. This mirrors the
+  # notes.embedding ALTER and leaves chunk text available for a full re-embed.
+  - changeSet:
+      id: 034-note-chunk-dimensions
+      author: engram
+      comment: keep derived chunk vectors aligned with the configured ENGRAM_DIMS value
+      runOnChange: true
+      preConditions:
+        - onFail: MARK_RAN
+        - tableExists:
+            tableName: note_chunks
+        - sqlCheck:
+            expectedResult: "1"
+            sql: >
+              SELECT count(*) FROM pg_attribute
+              WHERE attrelid = 'note_chunks'::regclass
+                AND attname = 'embedding'
+                AND atttypmod <> ${dims}
+      changes:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_note_chunks_embedding;
+              ALTER TABLE note_chunks ALTER COLUMN embedding TYPE vector(${dims}) USING NULL;
+              CREATE INDEX idx_note_chunks_embedding ON note_chunks USING hnsw (embedding vector_cosine_ops);
+      rollback:
+        - sql:
+            splitStatements: true
+            stripComments: true
+            sql: |
+              DROP INDEX IF EXISTS idx_note_chunks_embedding;
+              ALTER TABLE note_chunks ALTER COLUMN embedding TYPE vector(768) USING NULL;
+              CREATE INDEX idx_note_chunks_embedding ON note_chunks USING hnsw (embedding vector_cosine_ops);

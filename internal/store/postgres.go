@@ -157,7 +157,7 @@ SELECT EXISTS (
 				"(see docs/MIGRATIONS.md) before starting engram", col)
 		}
 	}
-	for _, table := range []string{"note_revisions", "note_tombstones", "embedding_meta"} {
+	for _, table := range []string{"note_revisions", "note_tombstones", "embedding_meta", "note_chunks"} {
 		var exists bool
 		if err := p.pool.QueryRow(ctx, `
 SELECT EXISTS (
@@ -191,6 +191,21 @@ WHERE attrelid = 'notes'::regclass AND attname = 'embedding'`).Scan(&width)
 		return fmt.Errorf("ENGRAM_DIMS=%d does not match notes.embedding vector(%d); "+
 			"run Liquibase with -Ddims=%d to migrate the schema before starting engram "+
 			"(changing width clears vectors)", p.dims, width, p.dims)
+	}
+	// note_chunks is a derived vector index; a width mismatch is just as
+	// fatal as the notes column and needs the same migration.
+	var chunkWidth int
+	err = p.pool.QueryRow(ctx, `
+SELECT atttypmod
+FROM pg_attribute
+WHERE attrelid = 'note_chunks'::regclass AND attname = 'embedding'`).Scan(&chunkWidth)
+	if err != nil {
+		return fmt.Errorf("schema chunk vector-width check failed: %w", err)
+	}
+	if chunkWidth != p.dims {
+		return fmt.Errorf("ENGRAM_DIMS=%d does not match note_chunks.embedding vector(%d); "+
+			"run Liquibase with -Ddims=%d to migrate the schema before starting engram "+
+			"(changing width clears vectors)", p.dims, chunkWidth, p.dims)
 	}
 	return nil
 }
@@ -276,6 +291,9 @@ ON CONFLICT (id) DO UPDATE SET
 	}
 
 	if err := replaceLinks(ctx, tx, n); err != nil {
+		return err
+	}
+	if err := replaceChunks(ctx, tx, n); err != nil {
 		return err
 	}
 	if !n.SkipRevision {
@@ -448,6 +466,9 @@ WHERE id=$1 AND title=$5 AND body=$6`,
 		return false, nil
 	}
 	if err := replaceLinks(ctx, tx, n); err != nil {
+		return false, err
+	}
+	if err := replaceChunks(ctx, tx, n); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)

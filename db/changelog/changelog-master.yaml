@@ -27,3 +27,6 @@ databaseChangeLog:
   - include:
       file: changes/006-search-indexes.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/007-note-chunks.yaml
+      relativeToChangelogFile: true

@@ -36,6 +36,13 @@ type Note struct {
 	// Excerpt is response-only summary text used when a caller requests
 	// summaries instead of full bodies. It is never persisted.
 	Excerpt string `json:"excerpt,omitempty"`
+	// Chunks is the derived heading-aware embedding index for this note.
+	// It is internal and never serialized to API responses.
+	Chunks []NoteChunk `json:"-"`
+	// ChunksSet tells a ChunkStore that Chunks is authoritative for this
+	// write, including when it is empty. When false, a content-unchanged
+	// write may preserve the existing chunk index.
+	ChunksSet bool `json:"-"`
 	// Vector is not serialized to JSON by default; it is an internal index.
 	Vector []float32 `json:"-"`
 	// EmbeddingModel and EmbeddingGeneration identify the vector generation
@@ -238,6 +245,18 @@ type Health struct {
 	Notes         int    `json:"notes"`
 	MissingVector int    `json:"missing_vectors"`
 	Embedder      string `json:"embedder,omitempty"` // "ok", "down", or omitted without probe
+}
+
+// ChunkStore is the optional heading-aware semantic-index capability. A
+// Store that implements it keeps derived note_chunks rows alongside notes.
+// The engine uses it when available and otherwise falls back to the note
+// vector, so basic Store implementations (and old deployments) remain
+// valid. Production stores should implement it.
+type ChunkStore interface {
+	// SearchChunks returns the best chunk per note for a query vector.
+	SearchChunks(ctx context.Context, f NoteFilter, query []float32, limit int) ([]SearchHit, error)
+	// MissingChunkIDs returns notes whose chunk index is absent or stale.
+	MissingChunkIDs(ctx context.Context) ([]string, error)
 }
 
 // Store is the complete persistence contract. The Postgres implementation

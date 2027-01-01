@@ -102,6 +102,15 @@ add the generated weighted `search_tsv` document, the pg_trgm title index, and
 schema. The old expression-based `idx_notes_fts` index is replaced by
 `idx_notes_search_tsv`.
 
+Changesets `033-note-chunks` and `034-note-chunk-dimensions` (in
+`db/changelog/changes/007-note-chunks.yaml`) add the derived heading-aware
+chunk index. `note_chunks` has a foreign key to `notes` with `ON DELETE
+CASCADE`, so deleting a note removes its chunks. Its `embedding` column uses
+the same `ENGRAM_DIMS` width as `notes.embedding`; changeset 034 mirrors the
+notes-width migration and clears chunk vectors on a width change, so run a
+full re-embed after changing `ENGRAM_DIMS`. `checkSchema` requires the table
+and validates its vector width, so engram fails fast against an old schema.
+
 ## Migrations run automatically, everywhere
 
 | Path | How migrations run |
