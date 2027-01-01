@@ -86,7 +86,7 @@ func TestPostgresChunksCascadeOnDeleteAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	var count int
 	if err := conn.QueryRow(ctx, `SELECT COUNT(*) FROM note_chunks WHERE note_id='n'`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("chunks = %d, %v", count, err)
@@ -120,7 +120,7 @@ func TestPostgresChunkReembedAndStaleDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	if _, err := conn.Exec(ctx, `UPDATE note_chunks SET content_hash='stale' WHERE note_id=$1`, n.ID); err != nil {
 		t.Fatal(err)
 	}

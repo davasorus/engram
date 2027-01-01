@@ -12,12 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/davasorus/engram/internal/core"
-	"github.com/davasorus/engram/internal/embed"
-	"github.com/davasorus/engram/internal/store"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/davasorus/engram/internal/core"
+	"github.com/davasorus/engram/internal/embed"
+	"github.com/davasorus/engram/internal/store"
 )
 
 // TestRecallBenchmark compares note-level retrieval with heading-aware chunk
@@ -78,7 +79,7 @@ func TestRecallBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	eng := core.NewEngine(st, embedder)
 
 	fixtures := recallFixtures()
