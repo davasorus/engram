@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.1](https://github.com/davasorus/engram/compare/v7.1.0...v7.1.1) (2027-01-01)
+
+
+### Tests
+
+* verify production chunk retrieval in recall benchmark ([#81](https://github.com/davasorus/engram/issues/81)) ([28421aa](https://github.com/davasorus/engram/commit/28421aa1d4ce879264316834d75f31232d74f7e5))
+
 ## [7.1.0](https://github.com/davasorus/engram/compare/v7.0.2...v7.1.0) (2027-01-01)
 
 
