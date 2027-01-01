@@ -94,7 +94,7 @@ jobs:
           env_version=$(sed -n 's/^ENGRAM_VERSION=\([0-9][0-9.]*\) .*/\1/p' compose/.env.example)
           test "$env_version" = "$release_version"
           for image in engram engram-migrate; do
-            kube_version=$(sed -n "s#.*ghcr.io/davasorus/${image}:\\\\([0-9][0-9.]*\\\\).*#\\\\1#p" kube/engram.yaml)
+            kube_version=$(sed -n "s#.*ghcr.io/davasorus/${image}:\([0-9][0-9.]*\).*#\1#p" kube/engram.yaml)
             test "$kube_version" = "$release_version"
           done
           echo "all deploy pins match release $release_version"
