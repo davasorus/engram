@@ -128,6 +128,12 @@ When you work on engram itself, use the dev overlay to build both images
 locally instead of pulling them. Note the capital-C filename:
 `Compose.dev.yml`.
 
+The dev stack keeps its database in its own volume (`pgdata-dev`), separate
+from your real notes. A draft migration that reaches a real database leaves a
+checksum that the released migration does not match, and later upgrades then
+fail. Do not run a locally built migration image against data you keep. The
+dev database starts empty; to work with realistic data, restore a dump into it.
+
 ```bash
 cd /path/to/engram
 
@@ -138,6 +144,10 @@ podman build -f db/Dockerfile -t engram-migrate:local .
 # Recreate the stack (run down first; the same podman-compose caveat applies).
 podman-compose -f compose/compose.yml -f compose/Compose.dev.yml down
 podman-compose -f compose/compose.yml -f compose/Compose.dev.yml up -d
+
+# Return to the released stack and your real database.
+podman-compose -f compose/compose.yml -f compose/Compose.dev.yml down
+podman-compose -f compose/compose.yml up -d
 ```
 
 If you changed baked-in assets, such as templates, static files, or the

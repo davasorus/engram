@@ -116,7 +116,7 @@ and validates its vector width, so engram fails fast against an old schema.
 | Path | How migrations run |
 |------|--------------------|
 | **compose** (prod) | a `migrate` service (the migration image) runs `liquibase update`, then exits. |
-| **compose dev** (`Compose.dev.yml`) | same, but builds the migration image from source locally instead of pulling. |
+| **compose dev** (`Compose.dev.yml`) | same, but builds the migration image from source locally instead of pulling, and uses its own database volume (`pgdata-dev`). |
 | **kube** | an `initContainer` named `migrate` on the engram Deployment runs `liquibase update` before the engram container starts. |
 | **integration tests** | apply the schema directly (`applySchema` in `postgres_integration_test.go`); the tests exercise the store's query paths without the Liquibase JVM. |
 | **local `go run` against a bare DB** | not automatic, by design. engram fails fast and tells you to run migrations. Use compose, or run the migration image by hand (see below). |
@@ -125,6 +125,11 @@ Liquibase applies only changesets not already recorded in
 `databasechangelog`; preconditions skip changesets whose objects already
 exist. This behavior is idempotent, so the migrate step runs safely on
 every startup and applies whatever is new.
+
+Never edit a released changeset: Liquibase rejects the checksum change on
+every database that already applied it. Add a new changeset instead. CI
+enforces this by migrating a database with the latest released image and then
+upgrading it with the image under test.
 
 ### A caveat on `podman-compose` ordering
 

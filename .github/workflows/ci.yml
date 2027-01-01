@@ -317,6 +317,28 @@ jobs:
           cache-from: type=gha,scope=engram-migrate
           cache-to: type=gha,mode=max,scope=engram-migrate
 
+      # Liquibase rejects a released changeset that was later edited. Build a
+      # database with the latest released image, then upgrade it with this one.
+      # The non-default width catches a literal swapped for ${dims} or back.
+      - name: upgrade from the latest release
+        env:
+          LIQUIBASE_COMMAND_URL: jdbc:postgresql://127.0.0.1:5432/engram_upgrade
+          LIQUIBASE_COMMAND_USERNAME: engram
+          LIQUIBASE_COMMAND_PASSWORD: engram
+        run: |
+          set -euo pipefail
+          docker exec engram-db-ci createdb -U engram engram_upgrade
+          for image in ghcr.io/davasorus/engram-migrate:latest engram-migrate:ci; do
+            echo "migrating with $image"
+            docker run --rm --network host \
+              -e LIQUIBASE_COMMAND_URL \
+              -e LIQUIBASE_COMMAND_USERNAME \
+              -e LIQUIBASE_COMMAND_PASSWORD \
+              "$image" \
+              --changelog-file=changelog/changelog-master.yaml \
+              update -Ddims=1024
+          done
+
       - name: fresh install, idempotent rerun, width change and back
         env:
           PGPASSWORD: engram

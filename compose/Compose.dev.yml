@@ -1,7 +1,14 @@
 # Development overlay: build engram AND the migration image from local source
 # instead of pulling the published GHCR images. Usage (from compose/):
 #   podman-compose -f compose.yml -f Compose.dev.yml up -d --build
+#
+# The dev stack has its own database volume (pgdata-dev), so unreleased
+# migrations never run against your real notes. It reuses the container names
+# and ports, so run `down` before switching between the two stacks.
 services:
+  db:
+    volumes:
+      - pgdata-dev:/var/lib/postgresql/data
   migrate:
     build:
       context: ..
@@ -12,3 +19,6 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: engram:local
+
+volumes:
+  pgdata-dev:
