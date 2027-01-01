@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/felixge/httpsnoop v1.1.0
-	github.com/jackc/pgx/v5 v5.14.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/pgvector/pgvector-go v0.4.1
 	github.com/testcontainers/testcontainers-go v0.45.0
