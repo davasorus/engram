@@ -1,5 +1,18 @@
 # Changelog
 
+## [7.1.3](https://github.com/davasorus/engram/compare/v7.1.2...v7.1.3) (2027-01-01)
+
+
+### Bug fixes
+
+* **ci:** mark the newest GitHub release as latest ([#90](https://github.com/davasorus/engram/issues/90)) ([e4ff6b4](https://github.com/davasorus/engram/commit/e4ff6b4225dc5f39815bf394ac631b6ea6797a79))
+* **ci:** repair vendored-asset refresh automation ([#87](https://github.com/davasorus/engram/issues/87)) ([2c2ccca](https://github.com/davasorus/engram/commit/2c2cccab018256dd77709fec0f7ca316c4c56622))
+
+
+### Build / CI / deps
+
+* **deps:** bump actions/download-artifact from 7 to 8 ([#89](https://github.com/davasorus/engram/issues/89)) ([1ce85dd](https://github.com/davasorus/engram/commit/1ce85dda6c17ea337af88d60ed1a3d8728b141e6))
+
 ## [7.1.2](https://github.com/davasorus/engram/compare/v7.1.1...v7.1.2) (2027-01-01)
 
 

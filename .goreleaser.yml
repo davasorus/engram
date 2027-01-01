@@ -57,7 +57,8 @@ release:
   #
   # release-please creates the draft from the tag being released. Disable
   # GoReleaser's automatic "latest" marker so re-running an older tag cannot
-  # make that older release the repository's latest one.
+  # make that older release the repository's latest one. The promote job in
+  # release.yml marks the release latest when its tag is the newest.
   make_latest: false
   extra_files:
     - glob: compose/compose.yml
