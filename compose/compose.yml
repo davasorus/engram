@@ -4,7 +4,7 @@
 #   Docker:  docker compose  -f compose/compose.yml up -d
 #
 # Pulls the published image. To build from source: the dev overlay
-# podman-compose -f compose.yml -f compose.dev.yml up -d --build
+# podman-compose -f compose.yml -f Compose.dev.yml up -d --build
 #
 # Persistence is the Postgres volume (pgdata) — that's your backup unit.
 #
